@@ -51,5 +51,5 @@
   <!-- Wordmark -->
   <text x="315" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="44" font-weight="800" letter-spacing="-0.8" fill="url(#titleGrad)">Tsukinokan-Sglang</text>
   <text x="317" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16" font-weight="500" fill="#94a3b8">Tsukinokan Studio · High-Speed Inference Runtime for &lt; SM89 &amp; Legacy NVIDIA GPUs</text>
-  <text x="317" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#60a5fa">tsukinokan-sglang.tsukinokan.com  |  ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4</text>
+  <text x="317" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#60a5fa">tsukinokan-sglang.tsukinokan.com  |  ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest</text>
 </svg>

@@ -45,7 +45,7 @@
 
 - **Project Website:** <https://tsukinokan-sglang.tsukinokan.com/>
 - **Tsukinokan Studio:** <https://tsukinokan.com/>
-- **Container Image:** `ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4`
+- **Container Image:** `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`
 
 ---
 
@@ -70,7 +70,7 @@
 
 ## Topology Auto-Tuning
 
-In `dev`, `scripts/preflight_check.py` and `scripts/run_qwen4_rtx30.sh` (`AUTO_TOPOLOGY=1`) automatically parse `nvidia-smi topo -m`:
+On `main`, topology auto-tuning is merged directly into the branch: `scripts/preflight_check.py` and `scripts/run_qwen4_rtx30.sh` (`AUTO_TOPOLOGY=1`) automatically parse `nvidia-smi topo -m`:
 
 - **`pairwise_nvlink`** (e.g. 4-GPU systems with `0↔1` and `2↔3` NVLink bridges): recommends `TP=2 + ATTN_DP_SIZE=2 + EP=4`, reorders `CUDA_VISIBLE_DEVICES` to keep NVLink pairs contiguous, sets `NCCL_P2P_LEVEL=NVL`, and keeps intra-NVLink CustomAllReduce enabled.
 - **`pcie_only`** (e.g. 4-GPU PCIe-only Ampere systems): checks cross-NUMA `SYS` links, enables `NCCL_SHM_DISABLE=0`, disables CustomAllReduce when `TP > 2`, and applies `NCCL_P2P_DISABLE=1` + `NCCL_CUMEM_ENABLE=0` only when `ATTN_DP_SIZE > 1`.
@@ -86,7 +86,7 @@ git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git
 cd Tsukinokan-Sglang
 
 # Pull the prebuilt SM86 image
-docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4
+docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
 
 # Launch with persistent /root/.cache &amp; fp8_e4m3 KV
 MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
@@ -103,6 +103,5 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 ## Repository Branches
 
-- **`main`**: Upstream tracking + project website (`website/`, auto-deployed to <https://tsukinokan-sglang.tsukinokan.com/>)
-- **`dev`**: Active Qwen4 SM86 &amp; topology optimizations (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4`)
+- **`main`**: `< SM89` optimizations (FP8 PLE bitwise decode, fused QSA paged decode, IEEE FP8 E4M3FN, topology auto-tuning) + project website (`website/`, auto-deployed to <https://tsukinokan-sglang.tsukinokan.com/>) (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`)
 - **`v100`**: Tesla V100 (SM70) branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`)

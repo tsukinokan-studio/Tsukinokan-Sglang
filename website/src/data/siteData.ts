@@ -1,17 +1,41 @@
 export type Lang = "zh" | "en";
 
-export type DeployMode = "docker" | "script" | "source" | "preflight";
+export type DeployMode = "uv" | "pip" | "docker" | "script" | "preflight";
+export type CudaVersion = "cu129" | "cu130";
 export type GpuProfile = "sm86_4x" | "ampere";
 export type ContextProfile = "1m_fp8" | "1m_hicache" | "256k_bf16" | "128k_bf16";
 export type ParallelProfile = "tp4_ep4" | "dp2_tp2_ep4" | "tp4_ep4_mtp";
 
+export const RELEASE_VERSION = "v0.0.1";
+export const RELEASE_WHL_URL = `https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/${RELEASE_VERSION}/sglang-${RELEASE_VERSION.slice(1)}-py3-none-any.whl`;
+
 export function buildInstallCommand(opts: {
   deploy: DeployMode;
+  cuda: CudaVersion;
   gpu: GpuProfile;
   context: ContextProfile;
   parallel: ParallelProfile;
 }): string {
-  const { deploy, gpu, context, parallel } = opts;
+  const { deploy, cuda, gpu, context, parallel } = opts;
+
+  if (deploy === "uv") {
+    return [
+      `uv pip install "${RELEASE_WHL_URL}" \\`,
+      "  sglang-kernel \\",
+      `  --extra-index-url https://sgl-project.github.io/whl/${cuda}/ \\`,
+      `  --extra-index-url https://download.pytorch.org/whl/${cuda} \\`,
+      "  --index-strategy unsafe-best-match",
+    ].join("\n");
+  }
+
+  if (deploy === "pip") {
+    return [
+      `pip install "${RELEASE_WHL_URL}" \\`,
+      "  sglang-kernel \\",
+      `  --extra-index-url https://sgl-project.github.io/whl/${cuda}/ \\`,
+      `  --extra-index-url https://download.pytorch.org/whl/${cuda}`,
+    ].join("\n");
+  }
 
   if (deploy === "preflight") {
     const kvFlag =
@@ -24,16 +48,6 @@ export function buildInstallCommand(opts: {
       "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
       "cd Tsukinokan-Sglang",
       `python3 scripts/preflight_check.py --tp ${tp} --ep ${ep} ${kvFlag}`,
-    ].join("\n");
-  }
-
-  if (deploy === "source") {
-    return [
-      "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
-      "cd Tsukinokan-Sglang",
-      "docker build -t ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4 .",
-      "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
-      "  scripts/run_qwen4_rtx30.sh",
     ].join("\n");
   }
 
@@ -70,7 +84,7 @@ export function buildInstallCommand(opts: {
     context === "1m_fp8" || context === "1m_hicache" ? "fp8_e4m3" : "bfloat16";
 
   const dockerLines = [
-    "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4",
+    "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest",
     "",
     "docker run -d --name tsukinokan-sglang-qwen4 \\",
     "  --gpus all --ipc=host --ulimit memlock=-1 --restart=always \\",
@@ -95,7 +109,7 @@ export function buildInstallCommand(opts: {
 
   dockerLines.push(
     "  -p 19080:19080 \\",
-    "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4 \\",
+    "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest \\",
     "  python3 -m sglang.launch_server \\",
     "    --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
     "    --served-model-name Qwen4-35B-A3B \\",
@@ -381,20 +395,20 @@ export const BLOG_POSTS: BlogPost[] = [
     titleZh: "Tsukinokan-Sglang < SM89：FP8 位级解码与融合 QSA 快路径",
     titleEn: "Tsukinokan-Sglang < SM89: FP8 Bitwise Decode & Fused QSA",
     summaryZh:
-      "针对缺少硬件 fp8e4nv 的 < SM89 老架构显卡，qwen4_exp.py 的 FP8 PLE 位级解码彻底消除编译报错；Fused Split-KV QSA Paged Decode 将单层延迟从 0.22–0.24ms 降至 0.047–0.056ms（3.96×–4.87× 提速），并即将支持纯 PCIe 与两两 NVLink 拓扑自适应。",
+      "针对缺少硬件 fp8e4nv 的 < SM89 老架构显卡，qwen4_exp.py 的 FP8 PLE 位级解码彻底消除编译报错；Fused Split-KV QSA Paged Decode 将单层延迟从 0.22–0.24ms 降至 0.047–0.056ms（3.96×–4.87× 提速）；纯 PCIe 与两两 NVLink 拓扑自适应已合并至 `main`。",
     summaryEn:
-      "Built for < SM89 GPUs lacking hardware fp8e4nv, qwen4_exp.py eliminates FP8 compilation errors while Fused Split-KV QSA Paged Decode cuts per-layer latency from 0.22–0.24ms to 0.047–0.056ms (3.96×–4.87× faster), alongside topology-aware tuning for PCIe-only and pairwise-NVLink rigs.",
+      "Built for < SM89 GPUs lacking hardware fp8e4nv, qwen4_exp.py eliminates FP8 compilation errors while Fused Split-KV QSA Paged Decode cuts per-layer latency from 0.22–0.24ms to 0.047–0.056ms (3.96×–4.87× faster). Topology auto-tuning for PCIe-only and pairwise-NVLink rigs is now merged into `main`.",
     highlightsZh: [
       "FP8 PLE bitwise decode（python/sglang/srt/models/qwen4_exp.py）：在 < SM89 GPU 上完成 IEEE 754 E4M3FN → fp32 → bf16 位级解码。",
       "Fused Split-KV QSA Paged Decode：移除逐层 compact_kv 显存拷贝，单层降至 0.047–0.056ms（3.96×–4.87×）。",
       "解锁 --kv-cache-dtype fp8_e4m3，并保持位级一致的 decode 语义。",
-      "拓扑自适应 launcher：非 NVLink 与 pairwise-NVLink 拓扑自动匹配 --tp 2 --attn-dp-size 2 与 NCCL_P2P_LEVEL=NVL。",
+      "拓扑自适应 launcher 已合并至 `main`：非 NVLink 与 pairwise-NVLink 拓扑自动匹配 --tp 2 --attn-dp-size 2 与 NCCL_P2P_LEVEL=NVL。",
     ],
     highlightsEn: [
       "FP8 PLE bitwise decode in qwen4_exp.py performs IEEE 754 E4M3FN → fp32 → bf16 decoding on < SM89 GPUs.",
       "Fused Split-KV QSA Paged Decode removes per-layer compact_kv scratch copies, cutting latency to 0.047–0.056ms (3.96×–4.87×).",
       "Unlocks --kv-cache-dtype fp8_e4m3 with bitwise-consistent decode semantics.",
-      "Topology-aware launcher automatically tunes --tp 2 --attn-dp-size 2 and NCCL_P2P_LEVEL=NVL for pairwise-NVLink rigs.",
+      "Topology-aware launcher is merged into `main` and automatically tunes --tp 2 --attn-dp-size 2 and NCCL_P2P_LEVEL=NVL for pairwise-NVLink rigs.",
     ],
     code: [
       "# Pairwise-NVLink example",

@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "tsukinokan-sglang-website",
+  "name": "tsukinokan-sglang-tsukinokan-com",
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "routes": [

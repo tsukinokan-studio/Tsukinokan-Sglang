@@ -45,7 +45,7 @@
 
 - **公式サイト:** <https://tsukinokan-sglang.tsukinokan.com/>
 - **Tsukinokan Studio:** <https://tsukinokan.com/>
-- **コンテナイメージ:** `ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4`
+- **コンテナイメージ:** `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`
 
 ---
 
@@ -70,7 +70,7 @@
 
 ## マルチGPUトポロジー自動最適化
 
-`dev` ブランチでは `scripts/preflight_check.py` と `scripts/run_qwen4_rtx30.sh`（`AUTO_TOPOLOGY=1`）が `nvidia-smi topo -m` を自動解析します：
+`main` ブランチにはトポロジー自動最適化が直接マージされています：`scripts/preflight_check.py` と `scripts/run_qwen4_rtx30.sh`（`AUTO_TOPOLOGY=1`）が `nvidia-smi topo -m` を自動解析します：
 
 - **`pairwise_nvlink`**（例：4 GPU で `0↔1` と `2↔3` が NVLink 接続）：`TP=2 + ATTN_DP_SIZE=2 + EP=4` を自動推奨し、NVLink ペアが隣接するよう `CUDA_VISIBLE_DEVICES` を並び替え、`NCCL_P2P_LEVEL=NVL` と NVLink 内 CustomAllReduce を維持します。
 - **`pcie_only`**（例：4× SM86 PCIe 構成）：NUMA 跨ぎ（`SYS`）を検出し、`NCCL_SHM_DISABLE=0`、`TP > 2` 時の CustomAllReduce 無効化、`ATTN_DP_SIZE > 1` 時のみの `NCCL_P2P_DISABLE=1` / `NCCL_CUMEM_ENABLE=0` を自動設定します。
@@ -86,7 +86,7 @@ git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git
 cd Tsukinokan-Sglang
 
 # ビルド済み SM86 イメージを取得
-docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4
+docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
 
 # 永続 /root/.cache + fp8_e4m3 KV で起動
 MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
@@ -103,6 +103,5 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 ## ブランチ構成
 
-- **`main`**：アップストリーム追従 + 公式サイト（`website/`、<https://tsukinokan-sglang.tsukinokan.com/> へ自動デプロイ）
-- **`dev`**：Qwen4 SM86・トポロジー最適化ブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4` を自動ビルド）
+- **`main`**：`< SM89` 最適化（FP8 PLE ビットデコード、融合 QSA paged decode、IEEE FP8 E4M3FN、トポロジー自動最適化）+ 公式サイト（`website/`、<https://tsukinokan-sglang.tsukinokan.com/> へ自動デプロイ）（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest` を自動ビルド）
 - **`v100`**：Tesla V100（SM70）向けブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド）

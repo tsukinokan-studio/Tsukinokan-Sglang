@@ -1,0 +1,57 @@
+name: Release Wheel (.whl)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.0.1)'
+        required: true
+        default: 'v0.0.1'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-whl:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip setuptools>=61.0 setuptools-scm>=8.0 wheel
+
+      - name: Build pure-Python wheel
+        env:
+          SGLANG_BUILD_RUST_EXTS: none
+        run: |
+          TAG_NAME="${{ github.ref_name }}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG_NAME="${{ inputs.version }}"
+          fi
+          export SETUPTOOLS_SCM_PRETEND_VERSION="${TAG_NAME#v}"
+          mkdir -p dist_whl
+          python -m pip wheel --no-build-isolation --no-deps --wheel-dir dist_whl python/
+          ls -lh dist_whl/sglang-*.whl
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          name: Tsukinokan-Sglang ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist_whl/*.whl
+            scripts/run_qwen4_rtx30.sh
+            scripts/preflight_check.py

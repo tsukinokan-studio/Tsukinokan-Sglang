@@ -35,11 +35,21 @@ Environment:
   API_KEY                    Optional server API key. Defaults to EMPTY, or
                              SGLANG_API_KEY when that variable is set. The key is
                              passed only when non-empty and not EMPTY.
-  TP_SIZE                    Tensor-parallel size. Default: 4
+  AUTO_TOPOLOGY              0 or 1. Default: 1. When enabled, probe nvidia-smi
+                             topology and auto-tune TP/attention-DP/GPU order.
+                             Pairwise NVLink uses TP=2 per island with
+                             NCCL_P2P_LEVEL=NVL; PCIe-only keeps cross-GPU P2P
+                             disabled for attention DP.
+  TP_SIZE                    Tensor-parallel size. Default: 4, or 2 when
+                             AUTO_TOPOLOGY detects pairwise NVLink.
   EP_SIZE                    Expert-parallel size. Default: 4
-  ATTN_DP_SIZE               Attention data-parallel size. Default: 1
-                             Values greater than 1 add --attn-dp-size and set
+  ATTN_DP_SIZE               Attention data-parallel size. Default: 1, or the
+                             NVLink-pair count with AUTO_TOPOLOGY pairwise mode.
+                             PCIe-only values greater than 1 set
                              NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0.
+  CUDA_VISIBLE_DEVICES       GPU order exposed to the container. AUTO_TOPOLOGY
+                             pairwise mode reorders pairs contiguously unless
+                             this variable is set explicitly.
   CONTEXT_LENGTH             Context length. Default: 1048576 (1M)
   KV_CACHE_DTYPE             fp8_e4m3, fp8_e5m2, or bfloat16.
                              Default: fp8_e4m3
@@ -71,8 +81,14 @@ Examples:
   CONTEXT_LENGTH=131072 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
   CONTEXT_LENGTH=262144 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
 
-  # Attention data parallelism on four GPUs.
-  ATTN_DP_SIZE=2 scripts/run_qwen4_rtx30.sh
+  # Automatic topology tuning (default): 4x PCIe or two NVLink pairs.
+  scripts/run_qwen4_rtx30.sh
+
+  # Disable topology probing and use the legacy 4-way TP profile.
+  AUTO_TOPOLOGY=0 scripts/run_qwen4_rtx30.sh
+
+  # Attention data parallelism on four PCIe GPUs.
+  AUTO_TOPOLOGY=0 ATTN_DP_SIZE=2 scripts/run_qwen4_rtx30.sh
 
   # Optional MTP/NEXTN hook; checkpoint and image support are required.
   ENABLE_MTP=1 scripts/run_qwen4_rtx30.sh
@@ -105,6 +121,24 @@ require_decimal() {
     exit 2
   fi
 }
+
+AUTO_TOPOLOGY="${AUTO_TOPOLOGY:-1}"
+TP_SIZE_EXPLICIT=0
+EP_SIZE_EXPLICIT=0
+ATTN_DP_SIZE_EXPLICIT=0
+CUDA_VISIBLE_DEVICES_EXPLICIT=0
+if [[ -n "${TP_SIZE+x}" ]]; then
+  TP_SIZE_EXPLICIT=1
+fi
+if [[ -n "${EP_SIZE+x}" ]]; then
+  EP_SIZE_EXPLICIT=1
+fi
+if [[ -n "${ATTN_DP_SIZE+x}" ]]; then
+  ATTN_DP_SIZE_EXPLICIT=1
+fi
+if [[ -n "${CUDA_VISIBLE_DEVICES+x}" ]]; then
+  CUDA_VISIBLE_DEVICES_EXPLICIT=1
+fi
 
 MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B}"
@@ -174,6 +208,142 @@ case "$ENABLE_MTP" in
     ;;
 esac
 
+case "$AUTO_TOPOLOGY" in
+  0|1)
+    ;;
+  *)
+    printf 'Invalid AUTO_TOPOLOGY: expected 0 or 1, got %q\n' "$AUTO_TOPOLOGY" >&2
+    exit 2
+    ;;
+esac
+
+TOPOLOGY_MODE="unknown"
+RECOMMENDED_TP_SIZE=""
+RECOMMENDED_ATTN_DP_SIZE=""
+RECOMMENDED_EP_SIZE=""
+RECOMMENDED_CUDA_VISIBLE_DEVICES=""
+RECOMMENDED_NCCL_P2P_LEVEL=""
+DISABLE_CUSTOM_ALL_REDUCE=1
+NCCL_P2P_LEVEL=""
+NCCL_SHM_DISABLE=""
+NCCL_P2P_DISABLE=""
+NCCL_CUMEM_ENABLE=""
+
+if [[ "$AUTO_TOPOLOGY" == "1" ]] \
+  && command -v python3 >/dev/null 2>&1 \
+  && command -v nvidia-smi >/dev/null 2>&1; then
+  TOPOLOGY_JSON=""
+  TOPOLOGY_STATUS=0
+  set +e
+  TOPOLOGY_JSON="$(python3 scripts/preflight_check.py --json 2>/dev/null)"
+  TOPOLOGY_STATUS=$?
+  set -e
+
+  if [[ -n "$TOPOLOGY_JSON" ]]; then
+    TOPOLOGY_FIELDS=""
+    if ! TOPOLOGY_FIELDS="$(
+      printf '%s' "$TOPOLOGY_JSON" | python3 -c '
+import json
+import sys
+
+payload = json.load(sys.stdin)
+topology = payload.get("topology") or {}
+nvidia_smi = topology.get("nvidia_smi") or {}
+launch = topology.get("recommended_launch") or {}
+
+
+def field(mapping, key):
+    value = mapping.get(key)
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return str(value)
+
+
+print(
+    "\t".join(
+        [
+            field(nvidia_smi, "mode") or "unknown",
+            field(launch, "tp_size"),
+            field(launch, "attn_dp_size"),
+            field(launch, "ep_size"),
+            field(launch, "cuda_visible_devices"),
+            field(launch, "nccl_p2p_level"),
+            field(launch, "nccl_p2p_disable"),
+            field(launch, "disable_custom_all_reduce"),
+        ]
+    )
+)
+' 2>/dev/null
+    )"; then
+      TOPOLOGY_FIELDS=""
+    fi
+
+    if [[ -n "$TOPOLOGY_FIELDS" ]]; then
+      IFS=$'\t' read -r \
+        TOPOLOGY_MODE \
+        RECOMMENDED_TP_SIZE \
+        RECOMMENDED_ATTN_DP_SIZE \
+        RECOMMENDED_EP_SIZE \
+        RECOMMENDED_CUDA_VISIBLE_DEVICES \
+        RECOMMENDED_NCCL_P2P_LEVEL \
+        RECOMMENDED_NCCL_P2P_DISABLE \
+        RECOMMENDED_DISABLE_CUSTOM_ALL_REDUCE <<< "$TOPOLOGY_FIELDS"
+    fi
+  fi
+
+  if [[ $TOPOLOGY_STATUS -ne 0 && -z "$TOPOLOGY_JSON" ]]; then
+    printf 'AUTO_TOPOLOGY: preflight probe failed; using legacy launch defaults\n' >&2
+  fi
+fi
+
+case "$TOPOLOGY_MODE" in
+  pairwise_nvlink)
+    if [[ "$TP_SIZE_EXPLICIT" -eq 0 && "$ATTN_DP_SIZE_EXPLICIT" -eq 0 ]] \
+      && [[ -n "$RECOMMENDED_TP_SIZE" && -n "$RECOMMENDED_ATTN_DP_SIZE" ]]; then
+      TP_SIZE="$RECOMMENDED_TP_SIZE"
+      ATTN_DP_SIZE="$RECOMMENDED_ATTN_DP_SIZE"
+      if [[ "$EP_SIZE_EXPLICIT" -eq 0 ]]; then
+        EP_SIZE="${RECOMMENDED_EP_SIZE:-4}"
+      fi
+      if [[ "$CUDA_VISIBLE_DEVICES_EXPLICIT" -eq 0 && -n "$RECOMMENDED_CUDA_VISIBLE_DEVICES" ]]; then
+        CUDA_VISIBLE_DEVICES="$RECOMMENDED_CUDA_VISIBLE_DEVICES"
+      fi
+    fi
+    NCCL_P2P_LEVEL="${RECOMMENDED_NCCL_P2P_LEVEL:-NVL}"
+    if (( TP_SIZE <= 2 )); then
+      DISABLE_CUSTOM_ALL_REDUCE=0
+    else
+      DISABLE_CUSTOM_ALL_REDUCE=1
+    fi
+    printf 'AUTO_TOPOLOGY: pairwise NVLink; TP=%s ATTN_DP=%s EP=%s CUDA_VISIBLE_DEVICES=%s NCCL_P2P_LEVEL=%s\n' \
+      "$TP_SIZE" "$ATTN_DP_SIZE" "$EP_SIZE" "$CUDA_VISIBLE_DEVICES" "$NCCL_P2P_LEVEL" >&2
+    ;;
+  full_nvlink)
+    DISABLE_CUSTOM_ALL_REDUCE=0
+    printf 'AUTO_TOPOLOGY: full NVLink; custom all-reduce remains enabled\n' >&2
+    ;;
+  pcie_only)
+    NCCL_SHM_DISABLE=0
+    if (( TP_SIZE > 2 )); then
+      DISABLE_CUSTOM_ALL_REDUCE=1
+    else
+      DISABLE_CUSTOM_ALL_REDUCE=0
+    fi
+    printf 'AUTO_TOPOLOGY: PCIe-only; TP=%s NCCL_SHM_DISABLE=0\n' "$TP_SIZE" >&2
+    ;;
+  *)
+    DISABLE_CUSTOM_ALL_REDUCE=1
+    ;;
+esac
+
+if [[ "$TOPOLOGY_MODE" != "pairwise_nvlink" && "$TOPOLOGY_MODE" != "full_nvlink" ]] \
+  && (( ATTN_DP_SIZE > 1 )); then
+  NCCL_P2P_DISABLE=1
+  NCCL_CUMEM_ENABLE=0
+  printf 'ATTN_DP_SIZE=%s: setting NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0\n' "$ATTN_DP_SIZE" >&2
+fi
 if [[ ! -d "$MODEL_DIR" ]]; then
   printf 'MODEL_DIR does not exist: %s\n' "$MODEL_DIR" >&2
   exit 1
@@ -204,12 +374,14 @@ SERVER_ARGS=(
   --linear-attn-prefill-backend triton
   --linear-attn-decode-backend triton
   --mamba-ssm-dtype bfloat16
-  --disable-custom-all-reduce
   --trust-remote-code
   --mem-fraction-static "$MEM_FRACTION_STATIC"
   --reasoning-parser qwen4
 )
 
+if (( DISABLE_CUSTOM_ALL_REDUCE )); then
+  SERVER_ARGS+=(--disable-custom-all-reduce)
+fi
 if [[ -n "$TOOL_CALL_PARSER" && "$TOOL_CALL_PARSER" != "none" ]]; then
   SERVER_ARGS+=(--tool-call-parser "$TOOL_CALL_PARSER")
 fi
@@ -254,14 +426,24 @@ DOCKER_ARGS=(
   -v "${CACHE_DIR}:/root/.cache"
 )
 
-if (( ATTN_DP_SIZE > 1 )); then
-  export NCCL_P2P_DISABLE=1
-  export NCCL_CUMEM_ENABLE=0
-  DOCKER_ARGS+=(
-    -e "NCCL_P2P_DISABLE=${NCCL_P2P_DISABLE}"
-    -e "NCCL_CUMEM_ENABLE=${NCCL_CUMEM_ENABLE}"
-  )
-  printf 'ATTN_DP_SIZE=%s: setting NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0\n' "$ATTN_DP_SIZE" >&2
+if [[ -n "$NCCL_P2P_LEVEL" ]]; then
+  export NCCL_P2P_LEVEL
+  DOCKER_ARGS+=(-e "NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL}")
+fi
+
+if [[ -n "$NCCL_SHM_DISABLE" ]]; then
+  export NCCL_SHM_DISABLE
+  DOCKER_ARGS+=(-e "NCCL_SHM_DISABLE=${NCCL_SHM_DISABLE}")
+fi
+
+if [[ -n "$NCCL_P2P_DISABLE" ]]; then
+  export NCCL_P2P_DISABLE
+  DOCKER_ARGS+=(-e "NCCL_P2P_DISABLE=${NCCL_P2P_DISABLE}")
+fi
+
+if [[ -n "$NCCL_CUMEM_ENABLE" ]]; then
+  export NCCL_CUMEM_ENABLE
+  DOCKER_ARGS+=(-e "NCCL_CUMEM_ENABLE=${NCCL_CUMEM_ENABLE}")
 fi
 
 if [[ "$ENABLE_HICACHE" == "1" ]]; then
