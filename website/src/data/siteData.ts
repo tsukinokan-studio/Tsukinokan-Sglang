@@ -4,9 +4,6 @@ export type { Lang };
 
 export type DeployMode = "uv" | "pip" | "docker" | "script" | "preflight";
 export type CudaVersion = "cu129" | "cu130";
-export type GpuProfile = "sm86_4x" | "ampere";
-export type ContextProfile = "1m_fp8" | "1m_hicache" | "256k_bf16" | "128k_bf16";
-export type ParallelProfile = "tp4_ep4" | "dp2_tp2_ep4" | "tp4_ep4_mtp";
 
 export const RELEASE_VERSION = "v0.0.1";
 export const RELEASE_WHL_URL = `https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/${RELEASE_VERSION}/sglang-${RELEASE_VERSION.slice(1)}-py3-none-any.whl`;
@@ -14,128 +11,73 @@ export const RELEASE_WHL_URL = `https://github.com/tsukinokan-studio/Tsukinokan-
 export function buildInstallCommand(opts: {
   deploy: DeployMode;
   cuda: CudaVersion;
-  gpu: GpuProfile;
-  context: ContextProfile;
-  parallel: ParallelProfile;
 }): string {
-  const { deploy, cuda, gpu, context, parallel } = opts;
+  const { deploy, cuda } = opts;
 
   if (deploy === "uv" || deploy === "pip") {
     const installer = deploy === "uv" ? "uv pip install" : "pip install";
-    const indexStrategy =
-      deploy === "uv" ? " --index-strategy unsafe-best-match" : "";
 
     if (cuda === "cu130") {
-      return `${installer} "${RELEASE_WHL_URL}" sglang-kernel --extra-index-url https://sgl-project.github.io/whl/cu130/ --extra-index-url https://download.pytorch.org/whl/cu130${indexStrategy}`;
+      const lines = [
+        `${installer} \\`,
+        `  "${RELEASE_WHL_URL}" \\`,
+        "  sglang-kernel \\",
+        "  --extra-index-url https://sgl-project.github.io/whl/cu130/ \\",
+        deploy === "uv"
+          ? "  --extra-index-url https://download.pytorch.org/whl/cu130 \\"
+          : "  --extra-index-url https://download.pytorch.org/whl/cu130",
+      ];
+      if (deploy === "uv") {
+        lines.push("  --index-strategy unsafe-best-match");
+      }
+      return lines.join("\n");
     }
 
-    return `${installer} "sglang[all]" --extra-index-url https://sgl-project.github.io/whl/cu129/ --extra-index-url https://download.pytorch.org/whl/cu129${indexStrategy} && ${installer} --no-deps --force-reinstall "${RELEASE_WHL_URL}"`;
+    const lines = [
+      `${installer} "sglang[all]" \\`,
+      "  --extra-index-url https://sgl-project.github.io/whl/cu129/ \\",
+      deploy === "uv"
+        ? "  --extra-index-url https://download.pytorch.org/whl/cu129 \\"
+        : "  --extra-index-url https://download.pytorch.org/whl/cu129",
+    ];
+    if (deploy === "uv") {
+      lines.push("  --index-strategy unsafe-best-match");
+    }
+    return [
+      ...lines,
+      "",
+      `${installer} --no-deps --force-reinstall \\`,
+      `  "${RELEASE_WHL_URL}"`,
+    ].join("\n");
   }
 
   if (deploy === "preflight") {
-    const kvFlag =
-      context === "1m_fp8" || context === "1m_hicache"
-        ? "--kv-cache-dtype fp8_e4m3"
-        : "--kv-cache-dtype bfloat16";
-    const tp = gpu === "sm86_4x" ? 4 : 4;
-    const ep = parallel === "dp2_tp2_ep4" ? 4 : 4;
     return [
       "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
       "cd Tsukinokan-Sglang",
-      `python3 scripts/preflight_check.py --tp ${tp} --ep ${ep} ${kvFlag}`,
+      "python3 scripts/preflight_check.py",
     ].join("\n");
   }
 
   if (deploy === "script") {
-    const envs: string[] = [];
-    if (context === "1m_hicache") {
-      envs.push("ENABLE_HICACHE=1", "HICACHE_SIZE=10");
-    } else if (context === "256k_bf16") {
-      envs.push("CONTEXT_LENGTH=262144", "KV_CACHE_DTYPE=bfloat16");
-    } else if (context === "128k_bf16") {
-      envs.push("CONTEXT_LENGTH=131072", "KV_CACHE_DTYPE=bfloat16");
-    }
-    if (parallel === "dp2_tp2_ep4") {
-      envs.push("ATTN_DP_SIZE=2");
-    } else if (parallel === "tp4_ep4_mtp") {
-      envs.push("ENABLE_MTP=1");
-    }
-    const prefix = envs.length ? `${envs.join(" ")} ` : "";
     return [
       "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
       "cd Tsukinokan-Sglang",
-      `${prefix}scripts/run_qwen4_rtx30.sh`,
+      "scripts/launch.sh",
     ].join("\n");
   }
 
-  // Docker (GHCR)
-  const ctxLen =
-    context === "256k_bf16"
-      ? "262144"
-      : context === "128k_bf16"
-        ? "131072"
-        : "1048576";
-  const kvDtype =
-    context === "1m_fp8" || context === "1m_hicache" ? "fp8_e4m3" : "bfloat16";
-
-  const dockerLines = [
+  return [
     "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest",
     "",
-    "docker run -d --name tsukinokan-sglang-qwen4 \\",
-    "  --gpus all --ipc=host --ulimit memlock=-1 --restart=always \\",
-    "  -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \\",
-    "  -e NCCL_IB_DISABLE=1 \\",
-  ];
-
-  if (parallel === "dp2_tp2_ep4") {
-    dockerLines.push(
-      "  -e NCCL_P2P_DISABLE=1 -e NCCL_CUMEM_ENABLE=0 \\"
-    );
-  }
-
-  dockerLines.push(
-    "  -v /path/to/models:/models \\",
-    "  -v /path/to/sglang_cache:/root/.cache \\"
-  );
-
-  if (context === "1m_hicache") {
-    dockerLines.push("  -v /path/to/hicache:/hicache \\");
-  }
-
-  dockerLines.push(
+    "docker run --gpus all --ipc=host \\",
     "  -p 19080:19080 \\",
+    "  -v /path/to/models:/models \\",
     "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest \\",
     "  python3 -m sglang.launch_server \\",
     "    --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
-    "    --served-model-name Qwen4-35B-A3B \\",
-    "    --tp 4 --ep 4 --host 0.0.0.0 --port 19080 \\",
-    `    --context-length ${ctxLen} --kv-cache-dtype ${kvDtype} \\`,
-    "    --mem-fraction-static 0.78 --mamba-full-memory-ratio 0.25 \\"
-  );
-
-  if (parallel === "dp2_tp2_ep4") {
-    dockerLines.push("    --attn-dp-size 2 \\");
-  }
-  if (context === "1m_hicache") {
-    dockerLines.push(
-      "    --enable-hierarchical-cache --hicache-size 10 \\",
-      "    --hicache-write-policy write_through \\",
-      "    --hicache-storage-backend file \\",
-      "    --hicache-storage-backend-config '{\"path\":\"/hicache\"}' \\"
-    );
-  }
-  if (parallel === "tp4_ep4_mtp") {
-    dockerLines.push(
-      "    --speculative-algorithm NEXTN --speculative-num-steps 3 \\",
-      "    --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \\"
-    );
-  }
-
-  dockerLines.push(
-    `    --cuda-graph-max-bs-prefill ${gpu === "sm86_4x" ? "2048" : "4096"} --tool-call-parser qwen4`
-  );
-
-  return dockerLines.join("\n");
+    "    --host 0.0.0.0 --port 19080",
+  ].join("\n");
 }
 
 export interface BenchmarkRow {
@@ -237,11 +179,11 @@ export const DOC_SECTIONS: DocSection[] = [
     titleEn: "1. Quick Start & One-Click Launcher",
     bodyZh: [
       "Tsukinokan-Sglang 为 < SM89（Ampere SM86 及老架构 NVIDIA GPU）提供开箱即用的高性能推理镜像与启动脚本，彻底解决缺少原生 fp8e4nv 指令导致的报错问题。",
-      "推荐使用仓库内置的 scripts/run_qwen4_rtx30.sh，默认启用 fp8_e4m3 KV Cache，并持久化挂载 /root/.cache 避免每次重启重复编译 TileLang/Triton 内核。",
+      "推荐使用仓库内置的 scripts/launch.sh，默认启用 fp8_e4m3 KV Cache，并持久化挂载 /root/.cache 避免每次重启重复编译 TileLang/Triton 内核。",
     ],
     bodyEn: [
       "Tsukinokan-Sglang provides a ready-to-run runtime image and launcher for < SM89 (Ampere SM86 and legacy NVIDIA GPUs), resolving native fp8e4nv errors while delivering faster kernels.",
-      "Use scripts/run_qwen4_rtx30.sh to launch with fp8_e4m3 KV cache and persistent /root/.cache JIT caching.",
+      "Use scripts/launch.sh to launch with fp8_e4m3 KV cache and persistent /root/.cache JIT caching.",
     ],
     code: [
       "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
@@ -249,10 +191,44 @@ export const DOC_SECTIONS: DocSection[] = [
       "",
       "# 默认 fp8_e4m3 KV + 持久化 /root/.cache 启动",
       "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
-      "  scripts/run_qwen4_rtx30.sh",
+      "  scripts/launch.sh",
       "",
       "# 开启 HiCache（主机内存 + NVMe 持久化）",
-      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh",
+      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
+    ].join("\n"),
+  },
+  {
+    id: "topology-parallelism",
+    titleZh: "快速开始 · 拓扑与并行示例",
+    titleEn: "Quick Start · Topology & Parallelism Examples",
+    bodyZh: [
+      "四卡 SM86 机器优先使用 TP4 + EP4，保持 MoE 专家完整并启用专家并行。",
+      "纯 PCIe 或两两 NVLink 拓扑可使用 DP2 + TP2 + EP4；遇到 NCCL CUDA 205 时同时设置 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0。",
+      "需要跨重启复用 KV 时启用 HiCache：ENABLE_HICACHE=1 HICACHE_SIZE=10。让启动脚本自动选择拓扑可设置 AUTO_TOPOLOGY=1。",
+    ],
+    bodyEn: [
+      "On a four-GPU SM86 machine, prefer TP4 + EP4 so MoE experts stay intact while expert parallelism is enabled.",
+      "For PCIe-only or pairwise-NVLink topologies, use DP2 + TP2 + EP4; if NCCL raises CUDA error 205, also set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0.",
+      "Enable HiCache for KV reuse across restarts with ENABLE_HICACHE=1 HICACHE_SIZE=10. Set AUTO_TOPOLOGY=1 to let the launcher choose the topology automatically.",
+    ],
+    code: [
+      "# TP4 + EP4",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 4 --ep 4 --host 0.0.0.0 --port 19080",
+      "",
+      "# DP2 + TP2 + EP4",
+      "NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0 \\",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 2 --attn-dp-size 2 --ep 4 \\",
+      "  --host 0.0.0.0 --port 19080",
+      "",
+      "# HiCache",
+      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
+      "",
+      "# Automatic topology",
+      "AUTO_TOPOLOGY=1 scripts/launch.sh",
     ].join("\n"),
   },
   {
@@ -313,11 +289,11 @@ export const DOC_SECTIONS: DocSection[] = [
     titleZh: "6. 自检与常见排障",
     titleEn: "6. Preflight & Troubleshooting",
     bodyZh: [
-      "消费级 PCIe 多卡运行 --attn-dp-size 2 创建 2 卡 NCCL 子通信域时可能触发 205 CUDA_ERROR_MAP_FAILED。请设置 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0（scripts/run_qwen4_rtx30.sh 会在 ATTN_DP_SIZE > 1 时自动注入）。",
+      "消费级 PCIe 多卡运行 --attn-dp-size 2 创建 2 卡 NCCL 子通信域时可能触发 205 CUDA_ERROR_MAP_FAILED。请设置 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0（scripts/launch.sh 会在 ATTN_DP_SIZE > 1 时自动注入）。",
       "运行 scripts/preflight_check.py 可在启动前自动校验 SM 架构、TP/EP 对齐与 KV 精度支持。",
     ],
     bodyEn: [
-      "When running --attn-dp-size 2 on consumer PCIe GPUs, set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0 to prevent CUDA error 205 (CUDA_ERROR_MAP_FAILED). scripts/run_qwen4_rtx30.sh handles this automatically when ATTN_DP_SIZE > 1.",
+      "When running --attn-dp-size 2 on consumer PCIe GPUs, set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0 to prevent CUDA error 205 (CUDA_ERROR_MAP_FAILED). scripts/launch.sh handles this automatically when ATTN_DP_SIZE > 1.",
       "Run scripts/preflight_check.py before launch to validate SM capability, TP/EP alignment, and KV cache dtype support.",
     ],
     code: [
@@ -380,7 +356,7 @@ export const BLOG_POSTS: BlogPost[] = [
       "# Hugging Face: https://huggingface.co/TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE",
       "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
       "ENABLE_HICACHE=1 HICACHE_SIZE=10 \\",
-      "  scripts/run_qwen4_rtx30.sh",
+      "  scripts/launch.sh",
     ].join("\n"),
   },
   {

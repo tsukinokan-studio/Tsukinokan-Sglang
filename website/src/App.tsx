@@ -13,12 +13,9 @@ import {
 import { LANGUAGES, Lang, UI_STRINGS } from "./data/i18n";
 import {
   BLOG_POSTS,
-  ContextProfile,
   CudaVersion,
   DeployMode,
   DOC_SECTIONS,
-  GpuProfile,
-  ParallelProfile,
   RELEASE_VERSION,
   buildInstallCommand,
 } from "./data/siteData";
@@ -61,11 +58,11 @@ function AdBanner({ label, slotKey }: { label: string; slotKey: string }) {
     }
   }, [slotKey]);
 
+  const ariaLabel =
+    label === "ADVERTISEMENT" ? "Advertisement" : label.replace(/^AD \u00b7 /, "");
+
   return (
-    <aside
-      className="ad-zone"
-      aria-label={label}
-    >
+    <aside className="ad-zone" aria-label={ariaLabel}>
       <div className="ad-zone-header">
         <span className="ad-zone-badge">
           {label}
@@ -287,16 +284,14 @@ export default function App() {
 
   const [deploy, setDeploy] = useState<DeployMode>("uv");
   const [cuda, setCuda] = useState<CudaVersion>("cu130");
-  const [gpu, setGpu] = useState<GpuProfile>("sm86_4x");
-  const [context, setContext] = useState<ContextProfile>("1m_hicache");
-  const [parallel, setParallel] = useState<ParallelProfile>("tp4_ep4");
 
   const command = useMemo(
-    () => buildInstallCommand({ deploy, cuda, gpu, context, parallel }),
-    [deploy, cuda, gpu, context, parallel]
+    () => buildInstallCommand({ deploy, cuda }),
+    [deploy, cuda]
   );
 
   const isPythonPkg = deploy === "uv" || deploy === "pip";
+
   const t = UI_STRINGS[lang];
   const contentIsZh = lang === "zh-CN" || lang === "zh-TW";
 
@@ -466,7 +461,7 @@ export default function App() {
                         ["uv", `Python (uv) · ${RELEASE_VERSION}`],
                         ["pip", "Python (pip)"],
                         ["docker", "Docker"],
-                        ["script", "run_qwen4_rtx30.sh"],
+                        ["script", "launch.sh"],
                         ["preflight", "Preflight"],
                       ] as const
                     ).map(([key, label]) => (
@@ -482,14 +477,14 @@ export default function App() {
                   </div>
                 </div>
 
-                {isPythonPkg ? (
+                {isPythonPkg && (
                   <div className="selector-row">
                     <span className="selector-label">{t.cudaLabel}</span>
                     <div className="pill-group">
                       {(
                         [
-                          ["cu129", "CUDA 12.9"],
                           ["cu130", "CUDA 13.0"],
+                          ["cu129", "CUDA 12.9"],
                         ] as const
                       ).map(([key, label]) => (
                         <button
@@ -503,74 +498,6 @@ export default function App() {
                       ))}
                     </div>
                   </div>
-                ) : (
-                  <>
-                    <div className="selector-row">
-                      <span className="selector-label">{t.gpuLabel}</span>
-                      <div className="pill-group">
-                        {(
-                          [
-                            ["sm86_4x", "4× SM86 (Ampere)"],
-                            ["ampere", "Other < SM89 / Legacy"],
-                          ] as const
-                        ).map(([key, label]) => (
-                          <button
-                            key={key}
-                            type="button"
-                            className={`pill-btn ${gpu === key ? "active" : ""}`}
-                            onClick={() => setGpu(key)}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="selector-row">
-                      <span className="selector-label">{t.ctxLabel}</span>
-                      <div className="pill-group">
-                        {(
-                          [
-                            ["1m_hicache", "1M · FP8 E4M3 + HiCache"],
-                            ["1m_fp8", "1M · FP8 E4M3"],
-                            ["256k_bf16", "256K · BF16"],
-                            ["128k_bf16", "128K · BF16"],
-                          ] as const
-                        ).map(([key, label]) => (
-                          <button
-                            key={key}
-                            type="button"
-                            className={`pill-btn ${context === key ? "active" : ""}`}
-                            onClick={() => setContext(key)}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="selector-row">
-                      <span className="selector-label">{t.parallelLabel}</span>
-                      <div className="pill-group">
-                        {(
-                          [
-                            ["tp4_ep4", "TP4 + EP4"],
-                            ["dp2_tp2_ep4", "DP2 + TP2 + EP4"],
-                            ["tp4_ep4_mtp", "TP4 + EP4 + NEXTN MTP"],
-                          ] as const
-                        ).map(([key, label]) => (
-                          <button
-                            key={key}
-                            type="button"
-                            className={`pill-btn ${parallel === key ? "active" : ""}`}
-                            onClick={() => setParallel(key)}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </>
                 )}
 
                 <div className="command-divider" />

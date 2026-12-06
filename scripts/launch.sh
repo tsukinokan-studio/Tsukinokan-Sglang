@@ -1,36 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Qwen4-35B-A3B launcher for 4x RTX 3080 20GB (SM86).
+# Launcher for < SM89 / Ampere & legacy multi-GPU servers.
 # The default profile uses a 1M context window, FP8 KV cache, and persistent
 # TileLang/Triton/FlashInfer JIT caches. Use 128K/256K overrides for faster
 # short-context serving, or enable HiCache for a file-backed hierarchical cache.
 #
 # Examples:
 #   1M + HiCache:
-#     ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh
+#     ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh
 #   128K / 256K high-speed:
-#     CONTEXT_LENGTH=131072 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
-#     CONTEXT_LENGTH=262144 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
+#     CONTEXT_LENGTH=131072 KV_CACHE_DTYPE=bfloat16 scripts/launch.sh
+#     CONTEXT_LENGTH=262144 KV_CACHE_DTYPE=bfloat16 scripts/launch.sh
 #   Attention data parallelism:
-#     ATTN_DP_SIZE=2 scripts/run_qwen4_rtx30.sh
+#     ATTN_DP_SIZE=2 scripts/launch.sh
 #   MTP/NEXTN hook:
-#     ENABLE_MTP=1 scripts/run_qwen4_rtx30.sh
+#     ENABLE_MTP=1 scripts/launch.sh
 
 usage() {
   cat <<'EOF'
-Usage: scripts/run_qwen4_rtx30.sh [SGLang server args...]
+Usage: scripts/launch.sh [SGLang server args...]
 
-Launch Qwen4-35B-A3B with SGLang on 4x RTX 3080 20GB (SM86).
+Launch Qwen4-35B-A3B with SGLang on < SM89 / Ampere multi-GPU servers.
 Additional arguments are forwarded to sglang.launch_server.
 
 Environment:
   MODEL_DIR                  Local model directory mounted at /models.
                              Default: ./models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE
   CONTAINER_NAME             Docker container name.
-                             Default: tsukinokan-sglang-qwen4
+                             Default: tsukinokan-sglang
   IMAGE                      Container image. SGLANG_IMAGE_NAME is also accepted.
-                             Default: ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4
+                             Default: ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
   PORT                       Host/container API port. Default: 19080
   API_KEY                    Optional server API key. Defaults to EMPTY, or
                              SGLANG_API_KEY when that variable is set. The key is
@@ -72,26 +72,26 @@ Environment:
 
 Examples:
   # Default 1M profile with persistent JIT caches.
-  scripts/run_qwen4_rtx30.sh
+  scripts/launch.sh
 
   # 1M profile with file-backed HiCache (~40 GB total host RAM across TP=4).
-  ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh
+  ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh
 
   # Faster 128K or 256K profiles.
-  CONTEXT_LENGTH=131072 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
-  CONTEXT_LENGTH=262144 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
+  CONTEXT_LENGTH=131072 KV_CACHE_DTYPE=bfloat16 scripts/launch.sh
+  CONTEXT_LENGTH=262144 KV_CACHE_DTYPE=bfloat16 scripts/launch.sh
 
   # Automatic topology tuning (default): 4x PCIe or two NVLink pairs.
-  scripts/run_qwen4_rtx30.sh
+  scripts/launch.sh
 
   # Disable topology probing and use the legacy 4-way TP profile.
-  AUTO_TOPOLOGY=0 scripts/run_qwen4_rtx30.sh
+  AUTO_TOPOLOGY=0 scripts/launch.sh
 
   # Attention data parallelism on four PCIe GPUs.
-  AUTO_TOPOLOGY=0 ATTN_DP_SIZE=2 scripts/run_qwen4_rtx30.sh
+  AUTO_TOPOLOGY=0 ATTN_DP_SIZE=2 scripts/launch.sh
 
   # Optional MTP/NEXTN hook; checkpoint and image support are required.
-  ENABLE_MTP=1 scripts/run_qwen4_rtx30.sh
+  ENABLE_MTP=1 scripts/launch.sh
 EOF
 }
 
@@ -142,8 +142,8 @@ fi
 
 MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B}"
-CONTAINER_NAME="${CONTAINER_NAME:-tsukinokan-sglang-qwen4}"
-IMAGE="${IMAGE:-${SGLANG_IMAGE_NAME:-ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4}}"
+CONTAINER_NAME="${CONTAINER_NAME:-tsukinokan-sglang}"
+IMAGE="${IMAGE:-${SGLANG_IMAGE_NAME:-ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest}}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-19080}"
 API_KEY="${API_KEY:-${SGLANG_API_KEY:-EMPTY}}"

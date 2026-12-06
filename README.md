@@ -40,7 +40,7 @@
 **Tsukinokan-Sglang** is an SGLang distribution built to make **`< SM89` NVIDIA GPUs (Ampere SM86 and older architectures)** run faster and error-free on models like **`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`**.
 
 - Three verified SM86 Triton/QSA patches (fixing `< SM89` `fp8e4nv` errors via software IEEE 754 FP8 E4M3FN decoding + `3.96×–4.87×` faster fused QSA decode)
-- Production launcher (`scripts/run_qwen4_rtx30.sh`) with persistent `/root/.cache` JIT caching and HiCache L2/L3 (Host RAM + NVMe)
+- Production launcher (`scripts/launch.sh`) with persistent `/root/.cache` JIT caching and HiCache L2/L3 (Host RAM + NVMe)
 - Topology-aware preflight &amp; launch tuning (`scripts/preflight_check.py`) for PCIe-only and pairwise-NVLink multi-GPU servers
 
 - **Project Website:** <https://tsukinokan-sglang.tsukinokan.com/>
@@ -70,7 +70,7 @@
 
 ## Topology Auto-Tuning
 
-On `main`, topology auto-tuning is merged directly into the branch: `scripts/preflight_check.py` and `scripts/run_qwen4_rtx30.sh` (`AUTO_TOPOLOGY=1`) automatically parse `nvidia-smi topo -m`:
+On `main`, topology auto-tuning is merged directly into the branch: `scripts/preflight_check.py` and `scripts/launch.sh` (`AUTO_TOPOLOGY=1`) automatically parse `nvidia-smi topo -m`:
 
 - **`pairwise_nvlink`** (e.g. 4-GPU systems with `0↔1` and `2↔3` NVLink bridges): recommends `TP=2 + ATTN_DP_SIZE=2 + EP=4`, reorders `CUDA_VISIBLE_DEVICES` to keep NVLink pairs contiguous, sets `NCCL_P2P_LEVEL=NVL`, and keeps intra-NVLink CustomAllReduce enabled.
 - **`pcie_only`** (e.g. 4-GPU PCIe-only Ampere systems): checks cross-NUMA `SYS` links, enables `NCCL_SHM_DISABLE=0`, disables CustomAllReduce when `TP > 2`, and applies `NCCL_P2P_DISABLE=1` + `NCCL_CUMEM_ENABLE=0` only when `ATTN_DP_SIZE > 1`.
@@ -90,10 +90,10 @@ docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
 
 # Launch with persistent /root/.cache &amp; fp8_e4m3 KV
 MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
-  scripts/run_qwen4_rtx30.sh
+  scripts/launch.sh
 
 # Or with 40GB RAM + NVMe HiCache
-ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh
+ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh
 
 # Run preflight checker
 python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3

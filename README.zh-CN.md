@@ -40,7 +40,7 @@
 **Tsukinokan-Sglang** 专为 **`< SM89` 老架构 NVIDIA GPU（Ampere SM86 及更早架构）** 打造，彻底解决原版 SGLang 在缺少 `fp8e4nv` 硬件指令的老卡上的报错问题，并大幅提升 **`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`** 的推理速度：
 
 - 内置 3 项实机验证的 `< SM89` 补丁（软件 IEEE 754 FP8 E4M3FN 解码防报错 + 融合 QSA 算子 **`3.96×–4.87×`** 提速）
-- 开箱即用的生产启动脚本（`scripts/run_qwen4_rtx30.sh`），支持持久化 `/root/.cache` JIT 缓存与 HiCache（内存 + NVMe）混合缓存
+- 开箱即用的生产启动脚本（`scripts/launch.sh`），支持持久化 `/root/.cache` JIT 缓存与 HiCache（内存 + NVMe）混合缓存
 - 拓扑自适应与环境自检工具（`scripts/preflight_check.py`），自动适配纯 PCIe 多卡与两两 NVLink 多卡设备
 
 - **项目官网：** <https://tsukinokan-sglang.tsukinokan.com/>
@@ -70,7 +70,7 @@
 
 ## 多卡拓扑自适应
 
-`main` 分支已直接合并拓扑自适应：`scripts/preflight_check.py` 与 `scripts/run_qwen4_rtx30.sh`（默认 `AUTO_TOPOLOGY=1`）会自动解析 `nvidia-smi topo -m`：
+`main` 分支已直接合并拓扑自适应：`scripts/preflight_check.py` 与 `scripts/launch.sh`（默认 `AUTO_TOPOLOGY=1`）会自动解析 `nvidia-smi topo -m`：
 
 - **两两 NVLink（如 4 卡 `0↔1`、`2↔3` 桥接）**：自动推荐 `TP=2 + ATTN_DP_SIZE=2 + EP=4`，自动重排 `CUDA_VISIBLE_DEVICES` 让 NVLink 配对相邻，设置 `NCCL_P2P_LEVEL=NVL` 保留 NVLink 内核 P2P，并放行 `CustomAllReduce`。
 - **纯 PCIe 多卡（如 4× SM86 PCIe）**：检测跨 NUMA（`SYS`）连接，开启 `NCCL_SHM_DISABLE=0`，在 `TP > 2` 时禁用 `CustomAllReduce`，并仅在开启 `ATTN_DP_SIZE > 1` 时自动注入 `NCCL_P2P_DISABLE=1` 与 `NCCL_CUMEM_ENABLE=0`。
@@ -90,10 +90,10 @@ docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
 
 # 默认持久化 /root/.cache 与 fp8_e4m3 KV 启动
 MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
-  scripts/run_qwen4_rtx30.sh
+  scripts/launch.sh
 
 # 开启 40GB 主机内存 + NVMe HiCache
-ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh
+ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh
 
 # 运行启动前自检
 python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3

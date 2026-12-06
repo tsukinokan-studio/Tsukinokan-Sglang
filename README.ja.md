@@ -40,7 +40,7 @@
 **Tsukinokan-Sglang** は、**`< SM89` 世代の NVIDIA GPU（Ampere SM86 およびそれ以前のアーキテクチャ）** で発生する SGLang のハードウェア `fp8e4nv` エラーを解消し、**`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`** などのモデルをより高速に動作させる推論ディストリビューションです。
 
 - 実機検証済みの 3 つの `< SM89` パッチ（ソフトウェア IEEE 754 FP8 E4M3FN デコードと融合 QSA カーネルによる **`3.96×–4.87×`** 高速化）
-- 本番用起動スクリプト（`scripts/run_qwen4_rtx30.sh`）、永続 `/root/.cache` JIT キャッシュ、HiCache L2/L3（ホスト RAM + NVMe）対応
+- 本番用起動スクリプト（`scripts/launch.sh`）、永続 `/root/.cache` JIT キャッシュ、HiCache L2/L3（ホスト RAM + NVMe）対応
 - PCIe 専用構成やペアワイズ NVLink 構成を自動判別するプリフライト &amp; トポロジー最適化（`scripts/preflight_check.py`）
 
 - **公式サイト:** <https://tsukinokan-sglang.tsukinokan.com/>
@@ -70,7 +70,7 @@
 
 ## マルチGPUトポロジー自動最適化
 
-`main` ブランチにはトポロジー自動最適化が直接マージされています：`scripts/preflight_check.py` と `scripts/run_qwen4_rtx30.sh`（`AUTO_TOPOLOGY=1`）が `nvidia-smi topo -m` を自動解析します：
+`main` ブランチにはトポロジー自動最適化が直接マージされています：`scripts/preflight_check.py` と `scripts/launch.sh`（`AUTO_TOPOLOGY=1`）が `nvidia-smi topo -m` を自動解析します：
 
 - **`pairwise_nvlink`**（例：4 GPU で `0↔1` と `2↔3` が NVLink 接続）：`TP=2 + ATTN_DP_SIZE=2 + EP=4` を自動推奨し、NVLink ペアが隣接するよう `CUDA_VISIBLE_DEVICES` を並び替え、`NCCL_P2P_LEVEL=NVL` と NVLink 内 CustomAllReduce を維持します。
 - **`pcie_only`**（例：4× SM86 PCIe 構成）：NUMA 跨ぎ（`SYS`）を検出し、`NCCL_SHM_DISABLE=0`、`TP > 2` 時の CustomAllReduce 無効化、`ATTN_DP_SIZE > 1` 時のみの `NCCL_P2P_DISABLE=1` / `NCCL_CUMEM_ENABLE=0` を自動設定します。
@@ -90,10 +90,10 @@ docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
 
 # 永続 /root/.cache + fp8_e4m3 KV で起動
 MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
-  scripts/run_qwen4_rtx30.sh
+  scripts/launch.sh
 
 # 40GB RAM + NVMe HiCache を有効化
-ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh
+ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh
 
 # 起動前チェックを実行
 python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3

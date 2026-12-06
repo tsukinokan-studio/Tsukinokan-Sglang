@@ -34,9 +34,6 @@ export interface UIStrings {
   viewDocs: string;
   pkgLabel: string;
   cudaLabel: string;
-  gpuLabel: string;
-  ctxLabel: string;
-  parallelLabel: string;
   runCmd: string;
   copy: string;
   copied: string;
@@ -63,22 +60,19 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     navBlog: "Blog",
     heroTitle: "Start an SM86 inference server in seconds",
     heroSubtitle:
-      "Choose your deployment method, GPU architecture, and context strategy to generate an optimized SGLang launch command for Ampere SM86 and older NVIDIA GPUs.",
+      "Choose an installation method and CUDA version to generate a clean SGLang setup command for Ampere SM86 and older NVIDIA GPUs.",
     step1Title: "Pull the GHCR image or clone the repository",
     step1Desc:
       "Includes SM86 FP8/QSA patches and persistent JIT cache support.",
-    step2Title: "Launch the TP=4 + EP=4 server",
+    step2Title: "Launch the inference server",
     step2Desc:
-      "Keeps Marlin INT4 quantization aligned and supports HiCache RAM/NVMe persistence.",
+      "Starts the OpenAI-compatible server on port 19080 with the selected installation method.",
     step3Title: "Connect to the OpenAI-compatible API",
     step3Desc:
       "Listens on port 19080 by default and supports Qwen4 tool calling and reasoning parsers.",
     viewDocs: "View Documentation",
     pkgLabel: "Package",
     cudaLabel: "CUDA Version",
-    gpuLabel: "GPU Profile",
-    ctxLabel: "Context & KV",
-    parallelLabel: "Parallel / MTP",
     runCmd: "Run command",
     copy: "Copy",
     copied: "Copied",
@@ -99,7 +93,7 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     blogSub:
       "Release notes for model weights, SM86 runtime optimizations, and reproducible consumer-GPU benchmarks.",
     launchCmd: "Launch command",
-    adLabel: "Sponsored Advertisement",
+    adLabel: "ADVERTISEMENT",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
   },
   "zh-CN": {
@@ -108,21 +102,18 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     navBlog: "博客",
     heroTitle: "数秒内启动 SM86 推理服务",
     heroSubtitle:
-      "选择部署方式、显卡架构与上下文策略，一键生成适用于 Ampere SM86 及更早 NVIDIA 显卡的 SGLang 优化启动命令。",
+      "选择安装方式与 CUDA 版本，一键生成适用于 Ampere SM86 及更早 NVIDIA 显卡的 SGLang 安装命令。",
     step1Title: "拉取 GHCR 镜像或克隆仓库",
     step1Desc: "内置 SM86 FP8/QSA 补丁，并支持持久化 JIT 缓存。",
-    step2Title: "启动 TP=4 + EP=4 服务",
+    step2Title: "启动推理服务",
     step2Desc:
-      "保持 Marlin INT4 量化对齐，并支持 HiCache 内存与 NVMe 持久化。",
+      "使用所选安装方式启动 OpenAI 兼容服务，默认监听 19080 端口。",
     step3Title: "接入 OpenAI 兼容 API",
     step3Desc:
       "默认监听 19080 端口，支持 Qwen4 工具调用与推理标签解析。",
     viewDocs: "查看完整文档",
     pkgLabel: "安装方式",
     cudaLabel: "CUDA 版本",
-    gpuLabel: "显卡规格",
-    ctxLabel: "上下文与 KV",
-    parallelLabel: "并行 / MTP",
     runCmd: "运行命令",
     copy: "复制",
     copied: "已复制",
@@ -143,7 +134,7 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     blogSub:
       "模型权重、SM86 运行时优化与可复现消费级显卡基准的发布说明。",
     launchCmd: "启动命令",
-    adLabel: "赞助商广告",
+    adLabel: "AD · 广告",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
   },
   "zh-TW": {
@@ -152,21 +143,18 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     navBlog: "部落格",
     heroTitle: "數秒內啟動 SM86 推論服務",
     heroSubtitle:
-      "選擇部署方式、顯示卡架構與上下文策略，一鍵產生適用於 Ampere SM86 及更早 NVIDIA 顯示卡的 SGLang 最佳化啟動指令。",
+      "選擇安裝方式與 CUDA 版本，一鍵產生適用於 Ampere SM86 及更早 NVIDIA 顯示卡的 SGLang 安裝指令。",
     step1Title: "拉取 GHCR 映像或複製儲存庫",
     step1Desc: "內建 SM86 FP8/QSA 修補程式，並支援持久化 JIT 快取。",
-    step2Title: "啟動 TP=4 + EP=4 服務",
+    step2Title: "啟動推理服務",
     step2Desc:
-      "維持 Marlin INT4 量化對齊，並支援 HiCache 記憶體與 NVMe 持久化。",
+      "使用所選安裝方式啟動 OpenAI 相容服務，預設監聽 19080 埠。",
     step3Title: "連接 OpenAI 相容 API",
     step3Desc:
       "預設監聽 19080 連接埠，支援 Qwen4 工具呼叫與推理標籤解析。",
     viewDocs: "查看完整文件",
     pkgLabel: "安裝方式",
     cudaLabel: "CUDA 版本",
-    gpuLabel: "顯示卡規格",
-    ctxLabel: "上下文與 KV",
-    parallelLabel: "平行 / MTP",
     runCmd: "執行指令",
     copy: "複製",
     copied: "已複製",
@@ -187,7 +175,7 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     blogSub:
       "模型權重、SM86 執行階段最佳化與可重現消費級顯示卡基準的發布說明。",
     launchCmd: "啟動指令",
-    adLabel: "贊助商廣告",
+    adLabel: "AD · 廣告",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
   },
   ja: {
@@ -196,22 +184,19 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     navBlog: "ブログ",
     heroTitle: "数秒で SM86 推論サーバーを起動",
     heroSubtitle:
-      "デプロイ方法、GPU アーキテクチャ、コンテキスト戦略を選択すると、Ampere SM86 および旧世代 NVIDIA GPU 向けに最適化された SGLang 起動コマンドを生成します。",
+      "インストール方法と CUDA バージョンを選択すると、Ampere SM86 および旧世代 NVIDIA GPU 向けの SGLang セットアップコマンドを生成します。",
     step1Title: "GHCR イメージを取得、またはリポジトリをクローン",
     step1Desc:
       "SM86 向け FP8/QSA パッチと永続 JIT キャッシュを同梱しています。",
-    step2Title: "TP=4 + EP=4 サーバーを起動",
+    step2Title: "推論サーバーを起動",
     step2Desc:
-      "Marlin INT4 量子化のアラインメントを保ち、HiCache の RAM/NVMe 永続化に対応します。",
+      "選択したインストール方法で OpenAI 互換サーバーを起動し、デフォルトでポート 19080 を使用します。",
     step3Title: "OpenAI 互換 API に接続",
     step3Desc:
       "既定でポート 19080 をリッスンし、Qwen4 のツール呼び出しと推論パーサーをサポートします。",
     viewDocs: "ドキュメントを見る",
     pkgLabel: "インストール方法",
     cudaLabel: "CUDA バージョン",
-    gpuLabel: "GPU プロファイル",
-    ctxLabel: "コンテキストと KV",
-    parallelLabel: "並列化 / MTP",
     runCmd: "実行コマンド",
     copy: "コピー",
     copied: "コピーしました",
@@ -232,7 +217,7 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     blogSub:
       "モデル重み、SM86 ランタイム最適化、再現可能なコンシューマー GPU ベンチマークのリリースノート。",
     launchCmd: "起動コマンド",
-    adLabel: "スポンサー広告",
+    adLabel: "広告",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
   },
   "pt-BR": {
@@ -241,22 +226,19 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     navBlog: "Blog",
     heroTitle: "Inicie um servidor de inferência SM86 em segundos",
     heroSubtitle:
-      "Escolha a forma de implantação, a arquitetura da GPU e a estratégia de contexto para gerar um comando de inicialização do SGLang otimizado para Ampere SM86 e GPUs NVIDIA mais antigas.",
+      "Escolha o método de instalação e a versão do CUDA para gerar um comando de configuração do SGLang para Ampere SM86 e GPUs NVIDIA mais antigas.",
     step1Title: "Baixe a imagem GHCR ou clone o repositório",
     step1Desc:
       "Inclui patches FP8/QSA para SM86 e suporte a cache JIT persistente.",
-    step2Title: "Inicie o servidor TP=4 + EP=4",
+    step2Title: "Inicie o servidor de inferência",
     step2Desc:
-      "Mantém o alinhamento da quantização Marlin INT4 e oferece persistência HiCache em RAM/NVMe.",
+      "Inicia o servidor compatível com OpenAI na porta 19080 usando o método de instalação selecionado.",
     step3Title: "Conecte-se à API compatível com OpenAI",
     step3Desc:
       "Escuta na porta 19080 por padrão e oferece suporte a chamadas de ferramentas e parsers de raciocínio do Qwen4.",
     viewDocs: "Ver documentação",
     pkgLabel: "Instalação",
     cudaLabel: "Versão do CUDA",
-    gpuLabel: "Perfil da GPU",
-    ctxLabel: "Contexto e KV",
-    parallelLabel: "Paralelismo / MTP",
     runCmd: "Executar comando",
     copy: "Copiar",
     copied: "Copiado",
@@ -277,7 +259,7 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     blogSub:
       "Notas de versão sobre pesos de modelos, otimizações do runtime SM86 e benchmarks reproduzíveis em GPUs de consumidor.",
     launchCmd: "Comando de inicialização",
-    adLabel: "Publicidade patrocinada",
+    adLabel: "ANÚNCIO",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
   },
   es: {
@@ -286,22 +268,19 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     navBlog: "Blog",
     heroTitle: "Inicia un servidor de inferencia SM86 en segundos",
     heroSubtitle:
-      "Elige el método de despliegue, la arquitectura de GPU y la estrategia de contexto para generar un comando de inicio de SGLang optimizado para Ampere SM86 y GPUs NVIDIA más antiguas.",
+      "Elige el método de instalación y la versión de CUDA para generar un comando de configuración de SGLang para Ampere SM86 y GPUs NVIDIA más antiguas.",
     step1Title: "Descarga la imagen de GHCR o clona el repositorio",
     step1Desc:
       "Incluye parches FP8/QSA para SM86 y compatibilidad con caché JIT persistente.",
-    step2Title: "Inicia el servidor TP=4 + EP=4",
+    step2Title: "Inicia el servidor de inferencia",
     step2Desc:
-      "Mantiene la alineación de la cuantización Marlin INT4 y admite persistencia HiCache en RAM/NVMe.",
+      "Inicia el servidor compatible con OpenAI en el puerto 19080 usando el método de instalación seleccionado.",
     step3Title: "Conéctate a la API compatible con OpenAI",
     step3Desc:
       "Escucha en el puerto 19080 de forma predeterminada y admite llamadas a herramientas y analizadores de razonamiento de Qwen4.",
     viewDocs: "Ver documentación",
     pkgLabel: "Instalación",
     cudaLabel: "Versión de CUDA",
-    gpuLabel: "Perfil de GPU",
-    ctxLabel: "Contexto y KV",
-    parallelLabel: "Paralelismo / MTP",
     runCmd: "Ejecutar comando",
     copy: "Copiar",
     copied: "Copiado",
@@ -322,7 +301,7 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     blogSub:
       "Notas de versión sobre pesos de modelos, optimizaciones del runtime SM86 y benchmarks reproducibles en GPUs de consumo.",
     launchCmd: "Comando de inicio",
-    adLabel: "Publicidad patrocinada",
+    adLabel: "ANUNCIO",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
   },
   id: {
@@ -331,22 +310,19 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     navBlog: "Blog",
     heroTitle: "Jalankan server inferensi SM86 dalam hitungan detik",
     heroSubtitle:
-      "Pilih metode deployment, arsitektur GPU, dan strategi konteks untuk membuat perintah peluncuran SGLang yang dioptimalkan untuk Ampere SM86 dan GPU NVIDIA lama.",
+      "Pilih metode instalasi dan versi CUDA untuk membuat perintah penyiapan SGLang untuk Ampere SM86 dan GPU NVIDIA lama.",
     step1Title: "Tarik image GHCR atau kloning repositori",
     step1Desc:
       "Menyertakan patch FP8/QSA untuk SM86 dan dukungan cache JIT persisten.",
-    step2Title: "Jalankan server TP=4 + EP=4",
+    step2Title: "Jalankan server inferensi",
     step2Desc:
-      "Menjaga keselarasan kuantisasi Marlin INT4 dan mendukung persistensi HiCache di RAM/NVMe.",
+      "Menjalankan server yang kompatibel dengan OpenAI pada port 19080 menggunakan metode instalasi yang dipilih.",
     step3Title: "Hubungkan ke API yang kompatibel dengan OpenAI",
     step3Desc:
       "Mendengarkan port 19080 secara default dan mendukung pemanggilan alat serta parser penalaran Qwen4.",
     viewDocs: "Lihat Dokumentasi",
     pkgLabel: "Metode Instalasi",
     cudaLabel: "Versi CUDA",
-    gpuLabel: "Profil GPU",
-    ctxLabel: "Konteks & KV",
-    parallelLabel: "Paralel / MTP",
     runCmd: "Perintah jalankan",
     copy: "Salin",
     copied: "Tersalin",
@@ -367,7 +343,7 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     blogSub:
       "Catatan rilis tentang bobot model, optimasi runtime SM86, dan benchmark GPU konsumen yang dapat direproduksi.",
     launchCmd: "Perintah peluncuran",
-    adLabel: "Iklan Bersponsor",
+    adLabel: "IKLAN",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
   },
   ko: {
@@ -376,22 +352,19 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     navBlog: "블로그",
     heroTitle: "몇 초 만에 SM86 추론 서버 시작",
     heroSubtitle:
-      "배포 방식, GPU 아키텍처, 컨텍스트 전략을 선택하면 Ampere SM86 및 이전 NVIDIA GPU에 최적화된 SGLang 시작 명령을 생성합니다.",
+      "설치 방식과 CUDA 버전을 선택하면 Ampere SM86 및 이전 NVIDIA GPU용 SGLang 설정 명령을 생성합니다.",
     step1Title: "GHCR 이미지를 받거나 저장소를 클론하세요",
     step1Desc:
       "SM86 FP8/QSA 패치와 영구 JIT 캐시 지원이 포함되어 있습니다.",
-    step2Title: "TP=4 + EP=4 서버를 시작하세요",
+    step2Title: "추론 서버 시작",
     step2Desc:
-      "Marlin INT4 양자화 정렬을 유지하고 HiCache RAM/NVMe 영구 저장을 지원합니다.",
+      "선택한 설치 방식으로 OpenAI 호환 서버를 시작하며 기본 포트는 19080입니다.",
     step3Title: "OpenAI 호환 API에 연결하세요",
     step3Desc:
       "기본적으로 19080 포트에서 수신하며 Qwen4 도구 호출과 추론 파서를 지원합니다.",
     viewDocs: "문서 보기",
     pkgLabel: "설치 방식",
     cudaLabel: "CUDA 버전",
-    gpuLabel: "GPU 프로필",
-    ctxLabel: "컨텍스트 및 KV",
-    parallelLabel: "병렬화 / MTP",
     runCmd: "실행 명령",
     copy: "복사",
     copied: "복사됨",
@@ -412,7 +385,7 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     blogSub:
       "모델 가중치, SM86 런타임 최적화, 재현 가능한 소비자용 GPU 벤치마크에 대한 릴리스 노트입니다.",
     launchCmd: "시작 명령",
-    adLabel: "후원 광고",
+    adLabel: "광고",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
   },
 };
