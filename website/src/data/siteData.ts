@@ -61,19 +61,21 @@ export function buildInstallCommand(opts: {
 
   if (deploy === "script") {
     return [
-      "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+      "# Qwen4 requires dev branch (as of 2026/12/07 Tokyo time, upstream sglang main does not yet support Qwen4)",
+      "git clone -b dev https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
       "cd Tsukinokan-Sglang",
       "scripts/launch.sh",
     ].join("\n");
   }
 
   return [
-    "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest",
+    "# Qwen4 requires :dev (as of 2026/12/07 Tokyo time, upstream sglang main/v1.0.0 does not yet support Qwen4)",
+    "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev",
     "",
     "docker run --gpus all --ipc=host \\",
     "  -p 19080:19080 \\",
     "  -v /path/to/models:/models \\",
-    "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest \\",
+    "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \\",
     "  python3 -m sglang.launch_server \\",
     "    --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
     "    --host 0.0.0.0 --port 19080",
@@ -340,12 +342,14 @@ export const BLOG_POSTS: BlogPost[] = [
       "FP8 PLE offload：约 20GB PLE 权重常驻锁页主机内存，大幅减轻多卡显存压力。",
       "配合 --tp 4 --ep 4 保持量化分组对齐，推理 100% 连贯且吞吐更高。",
       "完美适配 Tsukinokan-Sglang 的 < SM89 软件 FP8 位解码与融合 QSA 快路径。",
+      "截至 2026/12/07 东京时间，上游 sglang main 暂不支持 Qwen4，请拉取 dev 分支或 :dev 镜像。",
     ],
     highlightsEn: [
       "4-bit AutoRound with group_size=128, preserving all 256 MoE experts and moe_intermediate_size=512.",
       "FP8 PLE offload keeps ~20GB PLE weights in pinned host RAM, reducing multi-GPU VRAM pressure.",
       "Runs cleanly with --tp 4 --ep 4 to preserve quantization-group alignment.",
       "Natively accelerated by Tsukinokan-Sglang's < SM89 FP8 bitwise decode and fused QSA kernels.",
+      "As of 2026/12/07 (Tokyo time), upstream sglang main does not yet support Qwen4 — please pull the dev branch or :dev image.",
     ],
     link: {
       labelZh: "前往 Hugging Face 下载模型",
