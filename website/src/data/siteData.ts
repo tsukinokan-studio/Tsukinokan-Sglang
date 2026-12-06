@@ -275,16 +275,17 @@ export const DOC_SECTIONS: DocSection[] = [
   },
   {
     id: "mtp-guide",
-    titleZh: "5. MTP (NEXTN) 投机采样取舍指南",
-    titleEn: "5. MTP (NEXTN) Trade-offs",
+    titleZh: "5. MTP (NEXTN) 取舍与自动阈值参数",
+    titleEn: "5. MTP (NEXTN) & Auto-Threshold Flag",
     bodyZh: [
-      "单路（C1）开启 NEXTN MTP (steps=3) 可显著提升单路生成速度（平均接受 2.26–2.37 tokens）。",
-      "但在多并发场景下，MoE 路由激活密度与无效草稿校验会导致总吞吐下降，且额外占用显存。建议：纯单路低并发可设 ENABLE_MTP=1；多并发网关默认保持关闭。",
+      "单路（C1）开启 NEXTN MTP (steps=3) 可显著提升单路生成速度（实测从 115 tok/s 提至 ~160 tok/s）；但 8/16 并发下 verify 开销会拉低总吞吐。",
+      "新增 --speculative-adaptive-max-bs N（或 ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh）：并发 < N 自动开启 MTP，并发 >= N 自动退化为 0 步关闭 MTP（SM86 推荐设为 5，兼顾单并发提速与高并发 ~1005 tok/s 吞吐；注：MTP 权重仍常驻显存）。",
     ],
     bodyEn: [
-      "Enabling NEXTN MTP (steps=3) significantly boosts single-stream (C1) decode (2.26–2.37 avg accept).",
-      "However, at higher concurrency, higher MoE expert activation and rejected draft verify work reduce total throughput and consume extra VRAM. Keep MTP off for multi-concurrency serving.",
+      "Enabling NEXTN MTP (steps=3) boosts single-stream (C1) decode from ~115 tok/s to ~160 tok/s, while at c=8/16 draft verification reduces aggregate throughput.",
+      "Use --speculative-adaptive-max-bs N (or ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh): automatically runs MTP when batch_size < N and drops drafting to 0 steps when batch_size >= N (recommended N=5 for SM86; MTP weights remain resident in VRAM).",
     ],
+    code: "ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh",
   },
   {
     id: "troubleshooting",
