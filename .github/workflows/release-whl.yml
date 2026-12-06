@@ -53,5 +53,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist_whl/*.whl
-            scripts/run_qwen4_rtx30.sh
+            scripts/launch.sh
             scripts/preflight_check.py

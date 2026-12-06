@@ -1,4 +1,4 @@
-name: Build and Publish SGLang RTX30 Image
+name: Build and Publish SGLang Image
 
 on:
   push:
@@ -41,7 +41,7 @@ jobs:
             python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py \
             python/sglang/srt/layers/attention/qsa/sparse_attn.py \
             scripts/preflight_check.py
-          bash -n scripts/run_qwen4_rtx30.sh
+          bash -n scripts/launch.sh
           python3 scripts/preflight_check.py --simulate-sm 70 --tp 4 --json >/dev/null
           python3 scripts/preflight_check.py --simulate-sm 86 --tp 4 --kv-cache-dtype fp8_e4m3 --json >/dev/null
 

@@ -2,7 +2,7 @@ ARG BASE_IMAGE=lmsysorg/sglang@sha256:b947d019f7e5bff4a22208398ef01175f24a55b29c
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsukinokan-Sglang" \
-      org.opencontainers.image.description="SGLang qwen4 optimized for NVIDIA RTX 30-series (SM86 / Ampere) with FP8 PLE bit-decode, QSA Triton decode fallback, and TP+EP launcher." \
+      org.opencontainers.image.description="Tsukinokan-Sglang optimized for < SM89 (Ampere & legacy NVIDIA GPUs) with FP8 PLE bit-decode, fused QSA decode, and topology auto-tuning." \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.url="https://tsukinokan.com/"
 
