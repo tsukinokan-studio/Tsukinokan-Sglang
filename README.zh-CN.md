@@ -60,6 +60,9 @@
 ### 3. IEEE FP8 E4M3FN 解码与 Split-KV 算子（`python/sglang/srt/layers/attention/qsa/sparse_attn.py`）
 通过整数 bitcast 实现精确的 IEEE 754 FP8 E4M3FN → fp32 解码（`_decode_fp8_e4m3fn`），在 SM86 上解锁 `--kv-cache-dtype fp8_e4m3`；单层微基准降至 **`0.047–0.056 ms`/层**（相比 5-op 路径提速 **`3.96×–4.87×`**）。
 
+### 4. 按并发阈值自动开关 MTP（`--speculative-adaptive-max-bs N`）
+传入 `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5`（或 `ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh`）后，并发 `< N` 自动开启 MTP（如 `c=1` 提速至 `~160 tok/s`），并发 `>= N` 自动退化为 `0` 步关闭 MTP（保住 `c=16` 的 `~1005 tok/s` 高吞吐，避免算力饱和掉速）。*注：MTP 权重仍常驻显存。*
+
 ---
 
 ## 为什么必须开启 `--tp 4 --ep 4`
@@ -107,6 +110,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**：`< SM89` 优化（FP8 PLE 位级解码、融合 QSA paged decode、IEEE FP8 E4M3FN、拓扑自适应）+ 项目官网（`website/`，自动部署至 <https://tsukinokan-sglang.tsukinokan.com/>）（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`）
 - **`dev`**：Qwen4 与 Day-0 新模型预览分支（基于上游 `qwen4` 基础镜像 + SM86 补丁，自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`）
-- **`v100`**：Tesla V100（SM70）适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`）
+- **`v100`**：Tesla V100（SM70）适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`）—— **实验性 / 尚未在真实 V100 硬件上充分测试**
 
 > **关于上游与 Fork 网络的说明：** 本仓库基于 [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）构建并持续跟进上游主线。未出现在 GitHub 官方 Fork 网络中只是建库时忘记通过 Fork 按钮创建，并非故意脱离；由于镜像包和发布流水线已上线，便直接沿用当前仓库了。

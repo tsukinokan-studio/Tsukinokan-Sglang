@@ -60,6 +60,9 @@
 ### 3. IEEE FP8 E4M3FN デコード &amp; Split-KV カーネル（`python/sglang/srt/layers/attention/qsa/sparse_attn.py`）
 整数ビットキャストによる正確な IEEE 754 FP8 E4M3FN → fp32 デコード（`_decode_fp8_e4m3fn`）を実装し、SM86 で `--kv-cache-dtype fp8_e4m3` を解禁。単層マイクロベンチマークで **`0.047–0.056 ms`/層**（従来比 **`3.96×–4.87×`** 高速化）を達成しています。
 
+### 4. バッチサイズ自動 MTP（`--speculative-adaptive-max-bs N`）
+`--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5`（または `ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh`）を指定すると、`batch_size < N` では自動的に MTP を有効化し（例：`c=1` で `~160 tok/s`）、`batch_size >= N` ではドラフトを `0` ステップに落として高スループット（例：`c=16` で `~1005 tok/s`）を維持します。*注：MTP 重み自体は VRAM に常駐します。*
+
 ---
 
 ## なぜ `--tp 4 --ep 4` が必須なのか
@@ -107,6 +110,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**：`< SM89` 最適化（FP8 PLE ビットデコード、融合 QSA paged decode、IEEE FP8 E4M3FN、トポロジー自動最適化）+ 公式サイト（`website/`、<https://tsukinokan-sglang.tsukinokan.com/> へ自動デプロイ）（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest` を自動ビルド）
 - **`dev`**：Qwen4・Day-0 モデル対応ブランチ（上流 `qwen4` ベース + SM86 パッチ、`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev` を自動ビルド）
-- **`v100`**：Tesla V100（SM70）向けブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド）
+- **`v100`**：Tesla V100（SM70）向けブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド）— **実験的 / 実機 V100 での十分なテスト未完了**
 
 > **アップストリームと Fork ネットワークについて：** 本リポジトリは [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）をベースにしており、引き続き上流の変更を追従しています。GitHub の Fork ネットワークに属していないのは、リポジトリ作成時に Fork ボタンから作成し忘れたためであり意図的なものではありません。すでにパッケージやリリースが稼働しているため、このまま維持しています。

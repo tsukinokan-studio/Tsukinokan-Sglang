@@ -9,6 +9,10 @@ LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsuk
 COPY python/sglang/srt/models/qwen4_exp.py /sgl-workspace/sglang/python/sglang/srt/models/qwen4_exp.py
 COPY python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py /sgl-workspace/sglang/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
 COPY python/sglang/srt/layers/attention/qsa/sparse_attn.py /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py
+COPY python/sglang/srt/arg_groups/fields/spec.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/fields/spec.py
+COPY python/sglang/srt/arg_groups/field_order.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py
+COPY python/sglang/srt/arg_groups/speculative_hook.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py
+COPY python/sglang/srt/speculative/adaptive_spec_params.py /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py
 COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
 
 RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
@@ -16,4 +20,8 @@ RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
       /sgl-workspace/sglang/python/sglang/srt/models/qwen4_exp.py \
       /sgl-workspace/sglang/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py \
       /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py \
+      /sgl-workspace/sglang/python/sglang/srt/arg_groups/fields/spec.py \
+      /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py \
+      /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py \
+      /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py \
       /usr/local/bin/tsukinokan-preflight

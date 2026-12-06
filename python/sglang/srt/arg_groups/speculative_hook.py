@@ -288,6 +288,29 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 "DP spec/prefill coordination requires single-layer EAGLE, EAGLE3 or DSPARK"
             )
 
+    if cfg.speculative_adaptive_max_bs is not None:
+        max_bs = int(cfg.speculative_adaptive_max_bs)
+        if max_bs < 1:
+            raise ValueError(
+                f"--speculative-adaptive-max-bs must be >= 1, got {max_bs}."
+            )
+        if cfg.speculative_adaptive_config is not None:
+            raise ValueError(
+                "--speculative-adaptive-max-bs cannot be combined with --speculative-adaptive-config."
+            )
+        steps = cfg.speculative_num_steps if cfg.speculative_num_steps is not None else 3
+        resolution_kwargs = dict(
+            speculative_adaptive=True,
+            speculative_adaptive_config=f"max_bs:{max_bs}:{steps}",
+        )
+        if cfg.speculative_num_steps is None and max_bs > 1:
+            resolution_kwargs["speculative_num_steps"] = steps
+        declare_resolution(
+            server_args,
+            "handle_speculative_decoding.adaptive_max_bs",
+            **resolution_kwargs,
+        )
+
     if cfg.speculative_adaptive:
         _maybe_disable_adaptive(server_args)
         if cfg.speculative_adaptive:
