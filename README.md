@@ -103,7 +103,10 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 ## Repository Branches
 
+> **Notice (as of 2026/12/07, Tokyo time):** Upstream `sgl-project/sglang` `main` (`v1.0.0`) does not yet support Qwen4. If you are running Qwen4 (`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`), please pull the **`dev`** branch (`git clone -b dev ...`) or **`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`**.
+
 - **`main`**: `< SM89` optimizations (FP8 PLE bitwise decode, fused QSA paged decode, IEEE FP8 E4M3FN, topology auto-tuning) + project website (`website/`, auto-deployed to <https://tsukinokan-sglang.tsukinokan.com/>) (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`)
+- **`dev`**: Qwen4 & Day-0 upstream preview branch (pinned to upstream `qwen4` base + SM86 patches; builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`)
 - **`v100`**: Tesla V100 (SM70) branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`)
 
 > **Note on Upstream & Fork Network:** This repository is built directly on top of [`sgl-project/sglang`](https://github.com/sgl-project/sglang) (Apache-2.0) and continues to track upstream SGLang. It is not in the GitHub Fork network simply because we forgot to create it via the Fork button when initializing the repo—not intentionally detached, and since packages and releases are already live, we kept it as-is.
