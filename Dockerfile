@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=lmsysorg/sglang@sha256:b947d019f7e5bff4a22208398ef01175f24a55b29ca3c2cb338f72d2f9cf7be5
+ARG BASE_IMAGE=lmsysorg/sglang:v1.0.0@sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsukinokan-Sglang" \
