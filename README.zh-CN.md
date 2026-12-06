@@ -105,3 +105,5 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**：`< SM89` 优化（FP8 PLE 位级解码、融合 QSA paged decode、IEEE FP8 E4M3FN、拓扑自适应）+ 项目官网（`website/`，自动部署至 <https://tsukinokan-sglang.tsukinokan.com/>）（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`）
 - **`v100`**：Tesla V100（SM70）适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`）
+
+> **关于上游与 Fork 网络的说明：** 本仓库基于 [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）构建并持续跟进上游主线。未出现在 GitHub 官方 Fork 网络中只是建库时忘记通过 Fork 按钮创建，并非故意脱离；由于镜像包和发布流水线已上线，便直接沿用当前仓库了。
