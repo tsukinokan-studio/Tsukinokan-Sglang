@@ -1,4 +1,6 @@
-export type Lang = "zh" | "en";
+import type { Lang } from "./i18n";
+
+export type { Lang };
 
 export type DeployMode = "uv" | "pip" | "docker" | "script" | "preflight";
 export type CudaVersion = "cu129" | "cu130";
@@ -18,23 +20,16 @@ export function buildInstallCommand(opts: {
 }): string {
   const { deploy, cuda, gpu, context, parallel } = opts;
 
-  if (deploy === "uv") {
-    return [
-      `uv pip install "${RELEASE_WHL_URL}" \\`,
-      "  sglang-kernel \\",
-      `  --extra-index-url https://sgl-project.github.io/whl/${cuda}/ \\`,
-      `  --extra-index-url https://download.pytorch.org/whl/${cuda} \\`,
-      "  --index-strategy unsafe-best-match",
-    ].join("\n");
-  }
+  if (deploy === "uv" || deploy === "pip") {
+    const installer = deploy === "uv" ? "uv pip install" : "pip install";
+    const indexStrategy =
+      deploy === "uv" ? " --index-strategy unsafe-best-match" : "";
 
-  if (deploy === "pip") {
-    return [
-      `pip install "${RELEASE_WHL_URL}" \\`,
-      "  sglang-kernel \\",
-      `  --extra-index-url https://sgl-project.github.io/whl/${cuda}/ \\`,
-      `  --extra-index-url https://download.pytorch.org/whl/${cuda}`,
-    ].join("\n");
+    if (cuda === "cu130") {
+      return `${installer} "${RELEASE_WHL_URL}" sglang-kernel --extra-index-url https://sgl-project.github.io/whl/cu130/ --extra-index-url https://download.pytorch.org/whl/cu130${indexStrategy}`;
+    }
+
+    return `${installer} "sglang[all]" --extra-index-url https://sgl-project.github.io/whl/cu129/ --extra-index-url https://download.pytorch.org/whl/cu129${indexStrategy} && ${installer} --no-deps --force-reinstall "${RELEASE_WHL_URL}"`;
   }
 
   if (deploy === "preflight") {
