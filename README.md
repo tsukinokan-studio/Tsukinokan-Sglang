@@ -1,120 +1,108 @@
-# SGLang: Fast inference for LLMs and multimodal models
+<div align="center">
 
-<p align="center" id="sglangtop">
-<img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="SGLang" width="400">
+<p>
+  <img src="assets/tsukinokan-banner.svg" alt="Tsukinokan-Sglang" width="760" />
 </p>
 
-<p align="center">
-  <a href="https://pypi.org/project/sglang/"><img src="https://img.shields.io/pypi/v/sglang?style=flat&amp;label=PyPI&amp;labelColor=555555&amp;color=orange" alt="PyPI version"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-green?style=flat&amp;labelColor=555555" alt="License: Apache 2.0"></a>
-  <a href="https://pypistats.org/packages/sglang"><img src="https://img.shields.io/pypi/dm/sglang?style=flat&amp;label=Downloads&amp;labelColor=555555&amp;color=blue" alt="PyPI downloads per month"></a>
+<h1>Tsukinokan-Sglang</h1>
+
+<p><strong>Make &lt; SM89 &amp; Legacy NVIDIA GPUs Fast Again · High-Speed SGLang Distribution</strong></p>
+
+<p>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/"><img src="https://img.shields.io/badge/Website-tsukinokan--sglang.tsukinokan.com-60a5fa?style=flat-square" alt="Website"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-3b82f6?style=flat-square" alt="License"></a>
 </p>
 
-<p align="center">
-  <a href="https://docs.sglang.io/">Docs</a> |
-  <a href="https://cookbook.sglang.io/">Cookbook</a> |
-  <a href="https://www.sglang.io/">Website</a> |
-  <a href="https://lmsys.org/blog/">Blog</a> |
-  <a href="https://slack.sglang.io/">Slack</a>
+<p>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">🌙 Website &amp; One-Click Installer</a> ·
+  <a href="#quick-start">⚡ Quick Start</a> ·
+  <a href="#core-sm86-optimizations">🛠️ SM86 Kernels</a> ·
+  <a href="#topology-auto-tuning">🔀 Topology</a> ·
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 Parameters &amp; Docs</a>
 </p>
 
-SGLang is an open-source inference framework for large language, vision-language, and diffusion models, optimized for agentic workloads, large-scale serving, and RL rollouts. [SGLang Diffusion](https://docs.sglang.io/docs/sglang-diffusion) is its built-in engine for image, video, audio, and action generation, included in this repository and the `sglang` Python package.
+<p>
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a>
+</p>
 
-👋 Get started below, or meet the community at [SGLang Events](https://www.sglang.io/events), including meetups, developer meetings, workshops, and office hours.
+</div>
 
-> **[SGLang Summit 2026: Meet the builders of open AI](https://www.sglang.io/summit)**<br>
-> **Our flagship annual gathering · November 12–13 · San Francisco**
+---
+
+> 🌙 **Interactive Installer, Full Parameters &amp; Model Releases**
 >
-> Go deep on inference, training, and AI hardware through technical talks, live demos, and hands-on workshops. Bring your deployment challenges and meet the engineers and researchers building the stack.
+> Visit our official site **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)** for the interactive **Get Started in Seconds** command builder, complete CLI parameter &amp; Doc reference, and release notes for **`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`**.
 
-## Get Started
+---
 
-Pull the Docker image, which includes SGLang and its dependencies:
+## Overview
 
-```bash
-docker pull lmsysorg/sglang:latest
-```
+**Tsukinokan-Sglang** is an SGLang distribution built to make **`< SM89` NVIDIA GPUs (Ampere SM86 and older architectures)** run faster and error-free on models like **`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`**.
 
-Alternatively, install SGLang in an activated Python environment with uv:
+- Three verified SM86 Triton/QSA patches (fixing `< SM89` `fp8e4nv` errors via software IEEE 754 FP8 E4M3FN decoding + `3.96×–4.87×` faster fused QSA decode)
+- Production launcher (`scripts/run_qwen4_rtx30.sh`) with persistent `/root/.cache` JIT caching and HiCache L2/L3 (Host RAM + NVMe)
+- Topology-aware preflight &amp; launch tuning (`scripts/preflight_check.py`) for PCIe-only and pairwise-NVLink multi-GPU servers
 
-```bash
-uv pip install --prerelease=allow sglang
-```
+- **Project Website:** <https://tsukinokan-sglang.tsukinokan.com/>
+- **Tsukinokan Studio:** <https://tsukinokan.com/>
+- **Container Image:** `ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4`
 
-Next, launch your model:
+---
 
-- [Quickstart](https://docs.sglang.io/docs/get-started/quickstart): Run your first model and send a request.
-- [Cookbook](https://cookbook.sglang.io/): Choose your model and hardware to get a ready-to-run launch command.
+## Core SM86 Optimizations
 
-## Supported Hardware
+### 1. FP8 PLE Bitwise Decode (`python/sglang/srt/models/qwen4_exp.py`)
+[`python/sglang/srt/models/qwen4_exp.py`](python/sglang/srt/models/qwen4_exp.py) performs **bitwise IEEE 754 FP8 E4M3FN → fp32 → bf16** decoding inside `_gather_ple_embedding_from_pinned_kernel` for pre-Ada GPUs (`< SM89`) lacking native Triton `fp8e4nv`.
 
-SGLang supports a wide range of GPUs, TPUs, NPUs, CPUs, and Apple Silicon platforms.
+### 2. Fused SM86 QSA Paged Decode (`python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py`)
+[`python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py`](python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py) routes `major < 9` GPUs cleanly via `_should_use_triton_packed_decode` and `_forward_triton_fused_sparse` directly to the fused Split-KV Triton kernel, avoiding per-layer `compact_kv` HBM scratch copies.
 
-| Platform | Representative hardware |
-| --- | --- |
-| [NVIDIA](https://docs.sglang.io/docs/hardware-platforms/nvidia-gpus) | B200/B300/GB200/GB300; H100/H200/H800/H20; A100; RTX 30/40/50 series, RTX 6000 Ada / PRO 6000; DGX Spark, Jetson Orin |
-| [AMD](https://docs.sglang.io/docs/hardware-platforms/amd_gpu) | Instinct MI300X, MI325X, MI350X, MI355X |
-| [Google TPU](https://docs.sglang.io/docs/hardware-platforms/tpu) | v6e, v7; [SGLang-TorchTPU](https://github.com/sgl-project/sglang-torchtpu) / [SGL-JAX](https://github.com/sgl-project/sglang-jax) |
-| Intel ([GPU](https://docs.sglang.io/docs/hardware-platforms/xpu) / [CPU](https://docs.sglang.io/docs/hardware-platforms/cpu_server)) | Arc / Arc Pro B-Series GPUs, Xeon CPUs |
-| [Apple Silicon](https://docs.sglang.io/docs/hardware-platforms/apple_metal) | Macs via Metal / MLX |
-| [Huawei Ascend](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/getting-started/installation) | A2, A3, 950PR/DT NPUs |
-| [Moore Threads](https://docs.sglang.io/docs/hardware-platforms/mthreads_gpu) | MTT S5000 GPUs |
+### 3. IEEE FP8 E4M3FN &amp; Split-KV QSA Kernels (`python/sglang/srt/layers/attention/qsa/sparse_attn.py`)
+[`python/sglang/srt/layers/attention/qsa/sparse_attn.py`](python/sglang/srt/layers/attention/qsa/sparse_attn.py) implements exact integer-bitcast IEEE 754 FP8 E4M3FN → fp32 decoding (`_decode_fp8_e4m3fn`), unlocking `--kv-cache-dtype fp8_e4m3` on SM86 (`< SM89`), and reaches **`0.047–0.056 ms`/layer** (`3.96×–4.87×` kernel speedup vs the 5-op compact path).
 
-Integrations in progress: AWS Trainium, [Alibaba T-Head PPU](https://github.com/sgl-project/sglang/issues/37519), [Cambricon MLU](https://github.com/sgl-project/sglang/pull/26898), Qualcomm QAIC, MetaX, Hygon HCU/DCU, Iluvatar CoreX, and more.
+---
 
-SGLang-TorchTPU brings the SGLang serving engine to Google TPUs through PyTorch, torch_tpu, and Pallas kernels. It supports LLM and vision-language serving on TPU7x (Ironwood), including tensor and expert parallelism across hosts. SGL-JAX provides the JAX-based TPU serving path.
+## Why `--tp 4 --ep 4`
 
-See the [Cookbook](https://cookbook.sglang.io/) and platform guides for model compatibility and setup.
+`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` has `moe_intermediate_size = 512` with AutoRound `group_size = 128`. Pure `TP=4` shards each expert down to `512 / 4 = 128 == group_size`, corrupting Marlin INT4 `down_proj` dequantization and producing gibberish. Enabling **`--tp 4 --ep 4`** keeps whole experts on each rank (64 complete experts per GPU).
 
-## SGL Ecosystem
+---
 
-| Area | Projects | Purpose |
-| --- | --- | --- |
-| Diffusion | [SGLang Diffusion](https://docs.sglang.io/docs/sglang-diffusion/installation) | Built into SGLang for image, video, audio, and action generation. |
-| Audio | [SGLang Omni](https://github.com/sgl-project/sglang-omni) | Audio model serving for text-to-speech (TTS) and automatic speech recognition (ASR). |
-| Speculative Decoding | [SpecForge](https://github.com/sgl-project/SpecForge) | Train draft models for speculative decoding and deploy them with SGLang. |
-| RL and Post-Training | [Miles](https://github.com/radixark/miles), [slime](https://github.com/THUDM/slime), [AReaL](https://github.com/inclusionAI/AReaL), [Tunix](https://github.com/google/tunix), [verl](https://github.com/volcengine/verl) | Training frameworks that integrate SGLang for rollout generation. |
-| Deployment and Orchestration | [RBG](https://github.com/sgl-project/rbg), [llm-d](https://llm-d.ai/docs/dev/operations/disaggregation/sglang), [Ray Serve](https://docs.ray.io/en/latest/serve/llm/user-guides/sglang.html), [NVIDIA Dynamo](https://docs.nvidia.com/dynamo/backends/sg-lang/reference-guide) | Deploy and scale SGLang inference services with routing, load balancing, and cluster orchestration. |
-| Education | [Mini-SGLang](https://github.com/sgl-project/mini-sglang), [zero-to-sglang](https://github.com/datawhalechina/zero-to-sglang), [DeepLearning.AI course](https://www.deeplearning.ai/short-courses/efficient-inference-with-sglang-text-and-image-generation/) | Learn inference engine design and efficient text and image generation through code and hands-on courses. |
+## Topology Auto-Tuning
 
-## Development and Contributing
+In `dev`, `scripts/preflight_check.py` and `scripts/run_qwen4_rtx30.sh` (`AUTO_TOPOLOGY=1`) automatically parse `nvidia-smi topo -m`:
 
-Contributions are welcome, from bug fixes and documentation to model support and performance improvements.
+- **`pairwise_nvlink`** (e.g. 4-GPU systems with `0↔1` and `2↔3` NVLink bridges): recommends `TP=2 + ATTN_DP_SIZE=2 + EP=4`, reorders `CUDA_VISIBLE_DEVICES` to keep NVLink pairs contiguous, sets `NCCL_P2P_LEVEL=NVL`, and keeps intra-NVLink CustomAllReduce enabled.
+- **`pcie_only`** (e.g. 4-GPU PCIe-only Ampere systems): checks cross-NUMA `SYS` links, enables `NCCL_SHM_DISABLE=0`, disables CustomAllReduce when `TP > 2`, and applies `NCCL_P2P_DISABLE=1` + `NCCL_CUMEM_ENABLE=0` only when `ATTN_DP_SIZE > 1`.
 
-### Development setup
+---
 
-Start from the `lmsysorg/sglang:dev` Docker image, which provides development tools and most dependencies. Clone or mount your SGLang checkout inside the container, then install it in editable mode from the repository root so tests use your local Python changes:
+## Quick Start
+
+Use the interactive command generator at **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)** or run directly:
 
 ```bash
-pip install -e "python"
+git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git
+cd Tsukinokan-Sglang
+
+# Pull the prebuilt SM86 image
+docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4
+
+# Launch with persistent /root/.cache &amp; fp8_e4m3 KV
+MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
+  scripts/run_qwen4_rtx30.sh
+
+# Or with 40GB RAM + NVMe HiCache
+ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh
+
+# Run preflight checker
+python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 ```
 
-In an activated virtual environment, you can use `uv pip install --prerelease=allow -e "python"` instead. See the [development guide](https://docs.sglang.io/docs/developer_guide/development_guide_using_docker) for container setup and testing.
+---
 
-### Contribute
+## Repository Branches
 
-1. Fork the repository and create a branch for your changes. For larger changes, discuss your proposal in a [GitHub issue](https://github.com/sgl-project/sglang/issues) or on [Slack](https://slack.sglang.io/).
-2. Make your changes, run the relevant tests, and add regression coverage for fixes or new behavior. Run `pre-commit run --all-files` before submitting.
-3. Open a pull request describing the change and how you tested it. Include benchmarks or accuracy evaluations when relevant.
-
-See the [contributor guide](https://docs.sglang.io/docs/developer_guide/contribution_guide) for formatting, testing, and pull request instructions. Documentation contributors can start with the [docs guide](docs/README.md).
-
-## Community and Sponsorship
-
-SGLang is hosted by [LMSYS](https://lmsys.org/about/), a non-profit open-source organization.
-
-- **Community discussions:** Join [Slack](https://slack.sglang.io/) for technical questions and development discussions.
-- **Events:** Find meetups, workshops, and office hours on [SGLang Events](https://www.sglang.io/events).
-- **Updates:** Follow [X](https://x.com/lmsysorg) and [LinkedIn](https://www.linkedin.com/company/sgl-project/) for project updates, and the [LMSYS Blog](https://lmsys.org/blog/) for release announcements and technical articles.
-- **Project resources:** Explore the [documentation](https://docs.sglang.io/), [Cookbook](https://cookbook.sglang.io/), [roadmap](https://roadmap.sglang.io/), [release notes](https://github.com/sgl-project/sglang/releases), [issue tracker](https://github.com/sgl-project/sglang/issues), and [contributor guide](https://docs.sglang.io/docs/developer_guide/contribution_guide).
-- **Contact Us:** For enterprise adoption and deployment, technical consulting, sponsorship, or partnership inquiries, please contact [sglang@lmsys.org](mailto:sglang@lmsys.org).
-- **Contributor sponsorship:** Long-term active SGLang contributors are eligible for coding agent sponsorship, including Cursor, Claude Code, or OpenAI Codex. To apply, email [sglang@lmsys.org](mailto:sglang@lmsys.org) with links to your key commits or pull requests.
-
-## Trusted by Industry and Research
-
-SGLang serves production workloads across AI labs, cloud platforms, enterprises, and universities.
-
-<img src="assets/adoption.png" alt="Organizations adopting SGLang" width="800">
-
-## Acknowledgment
-We learned the design and reused code from the following projects: [Guidance](https://github.com/guidance-ai/guidance), [vLLM](https://github.com/vllm-project/vllm), [LightLLM](https://github.com/ModelTC/lightllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer), [Outlines](https://github.com/outlines-dev/outlines), and [LMQL](https://github.com/eth-sri/lmql).
+- **`main`**: Upstream tracking + project website (`website/`, auto-deployed to <https://tsukinokan-sglang.tsukinokan.com/>)
+- **`dev`**: Active Qwen4 SM86 &amp; topology optimizations (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4`)
+- **`v100`**: Tesla V100 (SM70) branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`)

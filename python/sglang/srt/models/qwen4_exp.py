@@ -975,14 +975,30 @@ def _gather_ple_embedding_from_pinned_kernel(
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
     if is_fp8:
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+        # SM8x/SM86 lacks native FP8 load lowering in Triton; read raw uint8 and decode IEEE E4M3FN bitwise.
+        fp8_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+        raw = tl.load(
+            fp8_ptr + local_idx * embedding_dim + offsets,
+            mask=mask,
+            other=0,
+        ).to(tl.int32)
+        sign = (raw >> 7) & 1
+        exp = (raw >> 3) & 0xF
+        mant = raw & 0x7
+        subnormal_val = mant.to(tl.float32) * (1.0 / 512.0)
+        normal_val = (1.0 + mant.to(tl.float32) * 0.125) * tl.exp2(
+            exp.to(tl.float32) - 7.0
+        )
+        val = tl.where(exp == 0, subnormal_val, normal_val)
+        val = tl.where((exp == 15) & (mant == 7), float("nan"), val)
+        values = tl.where(sign != 0, -val, val).to(tl.bfloat16)
     else:
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
-    values = tl.load(
-        weight_ptr + local_idx * embedding_dim + offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.bfloat16)
+        bf16_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+        values = tl.load(
+            bf16_ptr + local_idx * embedding_dim + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.bfloat16)
     tl.store(
         output_ptr + row_id * embedding_dim + offsets,
         tl.where(in_range, values, 0.0),

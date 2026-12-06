@@ -282,3 +282,15 @@ artifacts/
 
 # Internal, non-published docs
 internal-docs/
+
+# Local AI / Agent personal configs & transcripts (never commit)
+.gemini/
+.codex/
+.cursor/
+.windsurf/
+.antigravity/
+AGENTS.md
+GEMINI.md
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/*.local.*
