@@ -42,6 +42,10 @@ jobs:
             python/sglang/srt/models/qwen4_exp.py \
             python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py \
             python/sglang/srt/layers/attention/qsa/sparse_attn.py \
+            python/sglang/srt/arg_groups/fields/spec.py \
+            python/sglang/srt/arg_groups/field_order.py \
+            python/sglang/srt/arg_groups/speculative_hook.py \
+            python/sglang/srt/speculative/adaptive_spec_params.py \
             scripts/preflight_check.py
           bash -n scripts/launch.sh
           python3 scripts/preflight_check.py --simulate-sm 70 --tp 4 --json >/dev/null

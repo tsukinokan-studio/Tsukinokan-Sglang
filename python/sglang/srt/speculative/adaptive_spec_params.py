@@ -55,10 +55,10 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
 
     cfg = resolving_view(server_args)
 
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "NEXTN"):
         return (
             f"speculative_algorithm={cfg.speculative_algorithm} "
-            "(only EAGLE/EAGLE3 are supported)"
+            "(only EAGLE/EAGLE3/NEXTN are supported)"
         )
     platform_worker_cls = SpeculativeAlgorithm.from_string(
         cfg.speculative_algorithm
@@ -92,14 +92,53 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
     return None
 
 
+def build_max_bs_adaptive_config(
+    max_bs: int, num_steps: int | None = None
+) -> dict[str, dict]:
+    """Build a two-tier adaptive config: draft at bs < max_bs, disable at bs >= max_bs."""
+    if max_bs < 1:
+        raise ValueError(f"max_bs must be >= 1, got {max_bs}")
+    if max_bs == 1:
+        return {
+            "1": {
+                "candidate_steps": [0],
+                "up_hysteresis": 0.0,
+                "down_hysteresis": 0.0,
+                "ceiling_coeff": 0,
+            }
+        }
+    steps = num_steps if num_steps is not None and num_steps > 0 else 3
+    low_steps = sorted({1, steps})
+    return {
+        "1": {
+            "candidate_steps": low_steps,
+            "up_hysteresis": 0.0,
+            "down_hysteresis": -0.25,
+            "ceiling_coeff": 0,
+        },
+        str(max_bs): {
+            "candidate_steps": [0],
+            "up_hysteresis": 0.0,
+            "down_hysteresis": 0.0,
+            "ceiling_coeff": 0,
+        },
+    }
+
+
 def _load_adaptive_config(
     cfg_path: str | None,
 ) -> tuple[dict, dict[int, dict]]:
     """Load and validate adaptive config.
 
-    Uses ``DEFAULT_ADAPTIVE_CONFIG`` when *cfg_path* is ``None``.
+    Uses ``DEFAULT_ADAPTIVE_CONFIG`` when *cfg_path* is ``None``, or builds a
+    two-tier threshold config when *cfg_path* is ``max_bs:<N>[:<steps>]``.
     """
-    if cfg_path is not None:
+    if cfg_path is not None and cfg_path.startswith("max_bs:"):
+        parts = cfg_path.split(":")
+        max_bs = int(parts[1])
+        num_steps = int(parts[2]) if len(parts) > 2 else None
+        cfg = build_max_bs_adaptive_config(max_bs, num_steps)
+    elif cfg_path is not None:
         with open(cfg_path) as f:
             cfg = json.load(f)
     else:

@@ -60,6 +60,9 @@
 ### 3. IEEE FP8 E4M3FN &amp; Split-KV QSA Kernels (`python/sglang/srt/layers/attention/qsa/sparse_attn.py`)
 [`python/sglang/srt/layers/attention/qsa/sparse_attn.py`](python/sglang/srt/layers/attention/qsa/sparse_attn.py) implements exact integer-bitcast IEEE 754 FP8 E4M3FN → fp32 decoding (`_decode_fp8_e4m3fn`), unlocking `--kv-cache-dtype fp8_e4m3` on SM86 (`< SM89`), and reaches **`0.047–0.056 ms`/layer** (`3.96×–4.87×` kernel speedup vs the 5-op compact path).
 
+### 4. Batch-Size Auto-MTP (`--speculative-adaptive-max-bs N`)
+Pass `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5` (or `ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh`) to automatically enable speculative MTP when `batch_size < N` (e.g. `~160 tok/s` at `c=1`) and drop drafting to `0` steps when `batch_size >= N` (preserving `~1005 tok/s` at `c=16` on `< SM89` GPUs). *Note: MTP weights remain resident in GPU memory.*
+
 ---
 
 ## Why `--tp 4 --ep 4`
@@ -107,6 +110,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**: `< SM89` optimizations (FP8 PLE bitwise decode, fused QSA paged decode, IEEE FP8 E4M3FN, topology auto-tuning) + project website (`website/`, auto-deployed to <https://tsukinokan-sglang.tsukinokan.com/>) (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`)
 - **`dev`**: Qwen4 & Day-0 upstream preview branch (pinned to upstream `qwen4` base + SM86 patches; builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`)
-- **`v100`**: Tesla V100 (SM70) branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`)
+- **`v100`**: Tesla V100 (SM70) branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`) — **Experimental / Not yet fully tested on real V100 hardware**
 
 > **Note on Upstream & Fork Network:** This repository is built directly on top of [`sgl-project/sglang`](https://github.com/sgl-project/sglang) (Apache-2.0) and continues to track upstream SGLang. It is not in the GitHub Fork network simply because we forgot to create it via the Fork button when initializing the repo—not intentionally detached, and since packages and releases are already live, we kept it as-is.

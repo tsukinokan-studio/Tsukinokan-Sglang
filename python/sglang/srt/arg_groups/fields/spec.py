@@ -268,6 +268,10 @@ class Spec(msgspec.Struct):
         Optional[str],
         "Path to a JSON config file for adaptive speculative decoding tuning knobs.",
     ] = None
+    speculative_adaptive_max_bs: A[
+        Optional[int],
+        "Batch-size threshold for automatic MTP: run adaptive MTP when batch_size < N and disable drafting (steps=0) when batch_size >= N. Implies --speculative-adaptive. Note: MTP weights remain resident in GPU memory.",
+    ] = None
     spec_trace_dir: A[
         Optional[str], "Directory to write decoupled speculative decoding trace files."
     ] = None

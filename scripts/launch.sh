@@ -140,6 +140,14 @@ if [[ -n "${CUDA_VISIBLE_DEVICES+x}" ]]; then
   CUDA_VISIBLE_DEVICES_EXPLICIT=1
 fi
 
+KV_CACHE_DTYPE_EXPLICIT=0
+if [[ -n "${KV_CACHE_DTYPE+x}" ]]; then
+  KV_CACHE_DTYPE_EXPLICIT=1
+fi
+CUDA_GRAPH_MAX_BS_PREFILL_EXPLICIT=0
+if [[ -n "${CUDA_GRAPH_MAX_BS_PREFILL+x}" ]]; then
+  CUDA_GRAPH_MAX_BS_PREFILL_EXPLICIT=1
+fi
 MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B}"
 CONTAINER_NAME="${CONTAINER_NAME:-tsukinokan-sglang}"
@@ -162,6 +170,7 @@ HICACHE_SIZE="${HICACHE_SIZE:-10}"
 HICACHE_WRITE_POLICY="${HICACHE_WRITE_POLICY:-write_through}"
 HICACHE_DIR="${HICACHE_DIR:-./cache/hicache}"
 ENABLE_MTP="${ENABLE_MTP:-0}"
+MTP_MAX_BS="${MTP_MAX_BS:-}"
 TOOL_CALL_PARSER="${TOOL_CALL_PARSER:-qwen4}"
 CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 
@@ -182,10 +191,10 @@ if (( PORT > 65535 )); then
 fi
 
 case "$KV_CACHE_DTYPE" in
-  fp8_e4m3|fp8_e5m2|bfloat16)
+  fp8_e4m3|fp8_e5m2|bfloat16|float16|auto)
     ;;
   *)
-    printf 'Invalid KV_CACHE_DTYPE: expected fp8_e4m3, fp8_e5m2, or bfloat16, got %q\n' "$KV_CACHE_DTYPE" >&2
+    printf 'Invalid KV_CACHE_DTYPE: expected fp8_e4m3, fp8_e5m2, bfloat16, float16, or auto, got %q\n' "$KV_CACHE_DTYPE" >&2
     exit 2
     ;;
 esac
@@ -250,6 +259,9 @@ payload = json.load(sys.stdin)
 topology = payload.get("topology") or {}
 nvidia_smi = topology.get("nvidia_smi") or {}
 launch = topology.get("recommended_launch") or {}
+gpu_arch = payload.get("gpu_architecture") or {}
+sms = [g.get("sm") for g in (gpu_arch.get("gpus") or []) if g.get("sm") is not None]
+min_sm = min(sms) if sms else ""
 
 
 def field(mapping, key):
@@ -272,6 +284,7 @@ print(
             field(launch, "nccl_p2p_level"),
             field(launch, "nccl_p2p_disable"),
             field(launch, "disable_custom_all_reduce"),
+            str(min_sm),
         ]
     )
 )
@@ -289,7 +302,8 @@ print(
         RECOMMENDED_CUDA_VISIBLE_DEVICES \
         RECOMMENDED_NCCL_P2P_LEVEL \
         RECOMMENDED_NCCL_P2P_DISABLE \
-        RECOMMENDED_DISABLE_CUSTOM_ALL_REDUCE <<< "$TOPOLOGY_FIELDS"
+        RECOMMENDED_DISABLE_CUSTOM_ALL_REDUCE \
+        DETECTED_MIN_SM <<< "$TOPOLOGY_FIELDS"
     fi
   fi
 
@@ -354,6 +368,21 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
+MAMBA_SSM_DTYPE="bfloat16"
+EXTRA_SM_ARGS=()
+if [[ -n "${DETECTED_MIN_SM:-}" && "$DETECTED_MIN_SM" =~ ^[0-9]+$ ]] && (( DETECTED_MIN_SM < 80 )); then
+  EXTRA_SM_ARGS+=(--dtype float16)
+  MAMBA_SSM_DTYPE="float16"
+  if [[ "$KV_CACHE_DTYPE_EXPLICIT" -eq 0 ]]; then
+    KV_CACHE_DTYPE="float16"
+  fi
+  if [[ "$CUDA_GRAPH_MAX_BS_PREFILL_EXPLICIT" -eq 0 ]]; then
+    CUDA_GRAPH_MAX_BS_PREFILL=512
+  fi
+  printf 'AUTO_ARCH: SM%s (< SM80); forcing --dtype float16, KV_CACHE_DTYPE=%s, MAMBA_SSM_DTYPE=%s, CUDA_GRAPH_MAX_BS_PREFILL=%s\n' \
+    "$DETECTED_MIN_SM" "$KV_CACHE_DTYPE" "$MAMBA_SSM_DTYPE" "$CUDA_GRAPH_MAX_BS_PREFILL" >&2
+fi
+
 SERVER_ARGS=(
   --model-path /models
   --served-model-name "$SERVED_MODEL_NAME"
@@ -373,11 +402,14 @@ SERVER_ARGS=(
   --attention-backend triton
   --linear-attn-prefill-backend triton
   --linear-attn-decode-backend triton
-  --mamba-ssm-dtype bfloat16
+  --mamba-ssm-dtype "$MAMBA_SSM_DTYPE"
   --trust-remote-code
   --mem-fraction-static "$MEM_FRACTION_STATIC"
   --reasoning-parser qwen4
 )
+if (( ${#EXTRA_SM_ARGS[@]} > 0 )); then
+  SERVER_ARGS+=("${EXTRA_SM_ARGS[@]}")
+fi
 
 if (( DISABLE_CUSTOM_ALL_REDUCE )); then
   SERVER_ARGS+=(--disable-custom-all-reduce)
@@ -405,6 +437,9 @@ fi
 
 if [[ "$ENABLE_MTP" == "1" ]]; then
   SERVER_ARGS+=(--speculative-algorithm NEXTN)
+  if [[ -n "$MTP_MAX_BS" ]]; then
+    SERVER_ARGS+=(--speculative-adaptive-max-bs "$MTP_MAX_BS")
+  fi
 fi
 
 mkdir -p "$CACHE_DIR"
