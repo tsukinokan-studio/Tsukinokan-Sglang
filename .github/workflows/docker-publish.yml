@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - dev
       - v100
     paths:
       - 'python/**'
@@ -15,6 +16,7 @@ on:
   pull_request:
     branches:
       - main
+      - dev
       - v100
     paths:
       - 'python/**'
@@ -78,6 +80,7 @@ jobs:
           images: ghcr.io/tsukinokan-studio/tsukinokan-sglang
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
             type=raw,value=v100,enable=${{ github.ref == 'refs/heads/v100' }}
             type=ref,event=branch
             type=ref,event=tag
