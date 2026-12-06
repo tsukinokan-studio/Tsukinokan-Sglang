@@ -1,1 +1,13 @@
-.gitignore
+.git
+.github
+docs
+assets
+benchmark
+examples
+test
+rust/target
+**/__pycache__
+*.pyc
+*.pyo
+models/
+cache/

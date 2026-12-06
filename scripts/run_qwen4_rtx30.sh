@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Qwen4-35B-A3B launcher for 4x RTX 3080 20GB (SM86).
+# The default profile uses a 1M context window, FP8 KV cache, and persistent
+# TileLang/Triton/FlashInfer JIT caches. Use 128K/256K overrides for faster
+# short-context serving, or enable HiCache for a file-backed hierarchical cache.
+#
+# Examples:
+#   1M + HiCache:
+#     ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh
+#   128K / 256K high-speed:
+#     CONTEXT_LENGTH=131072 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
+#     CONTEXT_LENGTH=262144 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
+#   Attention data parallelism:
+#     ATTN_DP_SIZE=2 scripts/run_qwen4_rtx30.sh
+#   MTP/NEXTN hook:
+#     ENABLE_MTP=1 scripts/run_qwen4_rtx30.sh
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/run_qwen4_rtx30.sh [SGLang server args...]
+
+Launch Qwen4-35B-A3B with SGLang on 4x RTX 3080 20GB (SM86).
+Additional arguments are forwarded to sglang.launch_server.
+
+Environment:
+  MODEL_DIR                  Local model directory mounted at /models.
+                             Default: ./models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE
+  CONTAINER_NAME             Docker container name.
+                             Default: tsukinokan-sglang-qwen4
+  IMAGE                      Container image. SGLANG_IMAGE_NAME is also accepted.
+                             Default: ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4
+  PORT                       Host/container API port. Default: 19080
+  API_KEY                    Optional server API key. Defaults to EMPTY, or
+                             SGLANG_API_KEY when that variable is set. The key is
+                             passed only when non-empty and not EMPTY.
+  TP_SIZE                    Tensor-parallel size. Default: 4
+  EP_SIZE                    Expert-parallel size. Default: 4
+  ATTN_DP_SIZE               Attention data-parallel size. Default: 1
+                             Values greater than 1 add --attn-dp-size and set
+                             NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0.
+  CONTEXT_LENGTH             Context length. Default: 1048576 (1M)
+  KV_CACHE_DTYPE             fp8_e4m3, fp8_e5m2, or bfloat16.
+                             Default: fp8_e4m3
+  MAX_RUNNING_REQUESTS       Maximum concurrent requests. Default: 16
+  MAMBA_FULL_MEMORY_RATIO    Mamba state reservation ratio. Default: 0.25
+  CUDA_GRAPH_MAX_BS_PREFILL  Maximum prefill CUDA graph batch size. Default: 2048
+  MEM_FRACTION_STATIC        Static GPU memory fraction. Default: 0.78
+  CACHE_DIR                  Persistent JIT cache directory mounted at /root/.cache.
+                             Default: ./cache/sglang
+  ENABLE_HICACHE             0 or 1. Default: 0
+  HICACHE_SIZE               Per-rank HiCache host RAM pool in GB (across TP
+                             ranks; 10 allocates ~40 GB total at TP=4). Default: 10
+  HICACHE_WRITE_POLICY       HiCache write policy. Default: write_through
+  HICACHE_DIR                File-backed HiCache directory mounted at /hicache.
+                             Default: ./cache/hicache
+  ENABLE_MTP                 0 or 1. Adds --speculative-algorithm NEXTN when 1.
+                             Default: 0
+  TOOL_CALL_PARSER           SGLang tool-call parser (empty or none disables).
+                             Default: qwen4
+
+Examples:
+  # Default 1M profile with persistent JIT caches.
+  scripts/run_qwen4_rtx30.sh
+
+  # 1M profile with file-backed HiCache (~40 GB total host RAM across TP=4).
+  ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh
+
+  # Faster 128K or 256K profiles.
+  CONTEXT_LENGTH=131072 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
+  CONTEXT_LENGTH=262144 KV_CACHE_DTYPE=bfloat16 scripts/run_qwen4_rtx30.sh
+
+  # Attention data parallelism on four GPUs.
+  ATTN_DP_SIZE=2 scripts/run_qwen4_rtx30.sh
+
+  # Optional MTP/NEXTN hook; checkpoint and image support are required.
+  ENABLE_MTP=1 scripts/run_qwen4_rtx30.sh
+EOF
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+esac
+
+require_positive_uint() {
+  local name="$1"
+  local value="$2"
+
+  if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Invalid %s: expected a positive integer, got %q\n' "$name" "$value" >&2
+    exit 2
+  fi
+}
+
+require_decimal() {
+  local name="$1"
+  local value="$2"
+
+  if [[ ! "$value" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    printf 'Invalid %s: expected a decimal number, got %q\n' "$name" "$value" >&2
+    exit 2
+  fi
+}
+
+MODEL_DIR="${MODEL_DIR:-./models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen4-35B-A3B}"
+CONTAINER_NAME="${CONTAINER_NAME:-tsukinokan-sglang-qwen4}"
+IMAGE="${IMAGE:-${SGLANG_IMAGE_NAME:-ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4}}"
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-19080}"
+API_KEY="${API_KEY:-${SGLANG_API_KEY:-EMPTY}}"
+TP_SIZE="${TP_SIZE:-4}"
+EP_SIZE="${EP_SIZE:-4}"
+ATTN_DP_SIZE="${ATTN_DP_SIZE:-1}"
+CONTEXT_LENGTH="${CONTEXT_LENGTH:-1048576}"
+KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8_e4m3}"
+MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-16}"
+MAMBA_FULL_MEMORY_RATIO="${MAMBA_FULL_MEMORY_RATIO:-0.25}"
+CUDA_GRAPH_MAX_BS_PREFILL="${CUDA_GRAPH_MAX_BS_PREFILL:-2048}"
+MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.78}"
+CACHE_DIR="${CACHE_DIR:-./cache/sglang}"
+ENABLE_HICACHE="${ENABLE_HICACHE:-0}"
+HICACHE_SIZE="${HICACHE_SIZE:-10}"
+HICACHE_WRITE_POLICY="${HICACHE_WRITE_POLICY:-write_through}"
+HICACHE_DIR="${HICACHE_DIR:-./cache/hicache}"
+ENABLE_MTP="${ENABLE_MTP:-0}"
+TOOL_CALL_PARSER="${TOOL_CALL_PARSER:-qwen4}"
+CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
+
+require_positive_uint "PORT" "$PORT"
+require_positive_uint "TP_SIZE" "$TP_SIZE"
+require_positive_uint "EP_SIZE" "$EP_SIZE"
+require_positive_uint "ATTN_DP_SIZE" "$ATTN_DP_SIZE"
+require_positive_uint "CONTEXT_LENGTH" "$CONTEXT_LENGTH"
+require_positive_uint "MAX_RUNNING_REQUESTS" "$MAX_RUNNING_REQUESTS"
+require_positive_uint "CUDA_GRAPH_MAX_BS_PREFILL" "$CUDA_GRAPH_MAX_BS_PREFILL"
+require_positive_uint "HICACHE_SIZE" "$HICACHE_SIZE"
+require_decimal "MAMBA_FULL_MEMORY_RATIO" "$MAMBA_FULL_MEMORY_RATIO"
+require_decimal "MEM_FRACTION_STATIC" "$MEM_FRACTION_STATIC"
+
+if (( PORT > 65535 )); then
+  printf 'Invalid PORT: expected a value between 1 and 65535, got %q\n' "$PORT" >&2
+  exit 2
+fi
+
+case "$KV_CACHE_DTYPE" in
+  fp8_e4m3|fp8_e5m2|bfloat16)
+    ;;
+  *)
+    printf 'Invalid KV_CACHE_DTYPE: expected fp8_e4m3, fp8_e5m2, or bfloat16, got %q\n' "$KV_CACHE_DTYPE" >&2
+    exit 2
+    ;;
+esac
+
+case "$ENABLE_HICACHE" in
+  0|1)
+    ;;
+  *)
+    printf 'Invalid ENABLE_HICACHE: expected 0 or 1, got %q\n' "$ENABLE_HICACHE" >&2
+    exit 2
+    ;;
+esac
+
+case "$ENABLE_MTP" in
+  0|1)
+    ;;
+  *)
+    printf 'Invalid ENABLE_MTP: expected 0 or 1, got %q\n' "$ENABLE_MTP" >&2
+    exit 2
+    ;;
+esac
+
+if [[ ! -d "$MODEL_DIR" ]]; then
+  printf 'MODEL_DIR does not exist: %s\n' "$MODEL_DIR" >&2
+  exit 1
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  printf 'docker is required but was not found in PATH\n' >&2
+  exit 1
+fi
+
+SERVER_ARGS=(
+  --model-path /models
+  --served-model-name "$SERVED_MODEL_NAME"
+  --host "$HOST"
+  --port "$PORT"
+  --tp "$TP_SIZE"
+  --ep "$EP_SIZE"
+  --context-length "$CONTEXT_LENGTH"
+  --kv-cache-dtype "$KV_CACHE_DTYPE"
+  --max-running-requests "$MAX_RUNNING_REQUESTS"
+  --mamba-full-memory-ratio "$MAMBA_FULL_MEMORY_RATIO"
+  --cuda-graph-max-bs-prefill "$CUDA_GRAPH_MAX_BS_PREFILL"
+  --moe-runner-backend auto
+  --moe-a2a-backend none
+  --ple-offload-embedding
+  --ple-offload-backend pinned
+  --attention-backend triton
+  --linear-attn-prefill-backend triton
+  --linear-attn-decode-backend triton
+  --mamba-ssm-dtype bfloat16
+  --disable-custom-all-reduce
+  --trust-remote-code
+  --mem-fraction-static "$MEM_FRACTION_STATIC"
+  --reasoning-parser qwen4
+)
+
+if [[ -n "$TOOL_CALL_PARSER" && "$TOOL_CALL_PARSER" != "none" ]]; then
+  SERVER_ARGS+=(--tool-call-parser "$TOOL_CALL_PARSER")
+fi
+
+if [[ -n "$API_KEY" && "$API_KEY" != "EMPTY" ]]; then
+  SERVER_ARGS+=(--api-key "$API_KEY")
+fi
+
+if (( ATTN_DP_SIZE > 1 )); then
+  SERVER_ARGS+=(--attn-dp-size "$ATTN_DP_SIZE")
+fi
+
+if [[ "$ENABLE_HICACHE" == "1" ]]; then
+  SERVER_ARGS+=(
+    --enable-hierarchical-cache
+    --hicache-size "$HICACHE_SIZE"
+    --hicache-write-policy "$HICACHE_WRITE_POLICY"
+    --hicache-storage-backend file
+  )
+fi
+
+if [[ "$ENABLE_MTP" == "1" ]]; then
+  SERVER_ARGS+=(--speculative-algorithm NEXTN)
+fi
+
+mkdir -p "$CACHE_DIR"
+
+DOCKER_ARGS=(
+  run
+  -d
+  --name "$CONTAINER_NAME"
+  --gpus all
+  --ipc=host
+  --network=host
+  --ulimit memlock=-1
+  --ulimit stack=67108864
+  --restart=unless-stopped
+  -e "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
+  -e "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+  -e "NCCL_IB_DISABLE=1"
+  -v "${MODEL_DIR}:/models:ro"
+  -v "${CACHE_DIR}:/root/.cache"
+)
+
+if (( ATTN_DP_SIZE > 1 )); then
+  export NCCL_P2P_DISABLE=1
+  export NCCL_CUMEM_ENABLE=0
+  DOCKER_ARGS+=(
+    -e "NCCL_P2P_DISABLE=${NCCL_P2P_DISABLE}"
+    -e "NCCL_CUMEM_ENABLE=${NCCL_CUMEM_ENABLE}"
+  )
+  printf 'ATTN_DP_SIZE=%s: setting NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0\n' "$ATTN_DP_SIZE" >&2
+fi
+
+if [[ "$ENABLE_HICACHE" == "1" ]]; then
+  mkdir -p "$HICACHE_DIR"
+  DOCKER_ARGS+=(
+    -v "${HICACHE_DIR}:/hicache"
+    -e "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR=/hicache"
+  )
+fi
+
+docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+docker "${DOCKER_ARGS[@]}" \
+  --entrypoint python3 \
+  "$IMAGE" \
+  -m sglang.launch_server \
+  "${SERVER_ARGS[@]}" \
+  "$@"

@@ -1,0 +1,94 @@
+name: Build and Publish SGLang RTX30 Image
+
+on:
+  push:
+    branches:
+      - dev
+      - v100
+    paths:
+      - 'python/**'
+      - 'scripts/**'
+      - 'Dockerfile'
+      - '.github/workflows/docker-publish.yml'
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - dev
+      - v100
+    paths:
+      - 'python/**'
+      - 'scripts/**'
+      - 'Dockerfile'
+      - '.github/workflows/docker-publish.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: preflight-and-lint
+        run: |
+          python3 -m py_compile \
+            python/sglang/srt/models/qwen4_exp.py \
+            python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py \
+            python/sglang/srt/layers/attention/qsa/sparse_attn.py \
+            scripts/preflight_check.py
+          bash -n scripts/run_qwen4_rtx30.sh
+          python3 scripts/preflight_check.py --simulate-sm 70 --tp 4 --json >/dev/null
+          python3 scripts/preflight_check.py --simulate-sm 86 --tp 4 --kv-cache-dtype fp8_e4m3 --json >/dev/null
+
+      # Reclaim ~50-60 GB on GitHub Actions Ubuntu runners for 30+ GB image builds.
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Show disk space after cleanup
+        run: df -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/tsukinokan-studio/tsukinokan-sglang
+          tags: |
+            type=raw,value=qwen4,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=raw,value=v100,enable=${{ github.ref == 'refs/heads/v100' }}
+            type=ref,event=branch
+            type=ref,event=tag
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false

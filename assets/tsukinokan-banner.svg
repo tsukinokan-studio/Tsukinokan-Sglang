@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 260" width="960" height="260" role="img" aria-label="Tsukinokan-Sglang">
+  <defs>
+    <linearGradient id="sky" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#060a13"/>
+      <stop offset="55%" stop-color="#0b1222"/>
+      <stop offset="100%" stop-color="#111c36"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="22%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#60a5fa" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="moonGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="65%" stop-color="#bfdbfe"/>
+      <stop offset="100%" stop-color="#93c5fd"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="260" rx="20" fill="url(#sky)"/>
+  <rect width="960" height="260" rx="20" fill="url(#glow)"/>
+  <rect x="0.75" y="0.75" width="958.5" height="258.5" rx="19.25" fill="none" stroke="#94a3b8" stroke-opacity="0.2" stroke-width="1.5"/>
+
+  <!-- Subtle starfield -->
+  <g fill="#e2e8f0">
+    <circle cx="90" cy="48" r="1.2" opacity="0.65"/>
+    <circle cx="155" cy="34" r="1" opacity="0.45"/>
+    <circle cx="290" cy="54" r="1.4" opacity="0.7"/>
+    <circle cx="430" cy="36" r="1" opacity="0.4"/>
+    <circle cx="560" cy="46" r="1.3" opacity="0.6"/>
+    <circle cx="710" cy="32" r="1.1" opacity="0.5"/>
+    <circle cx="845" cy="52" r="1.5" opacity="0.75"/>
+    <circle cx="885" cy="128" r="1.2" opacity="0.55"/>
+    <circle cx="810" cy="212" r="1.3" opacity="0.6"/>
+    <circle cx="640" cy="222" r="1" opacity="0.45"/>
+    <circle cx="360" cy="216" r="1.2" opacity="0.5"/>
+    <circle cx="120" cy="208" r="1.4" opacity="0.65"/>
+  </g>
+
+  <!-- Orbital ring -->
+  <ellipse cx="195" cy="130" rx="76" ry="26" transform="rotate(-18 195 130)" fill="none" stroke="#93c5fd" stroke-opacity="0.28" stroke-width="1.2" stroke-dasharray="3 4"/>
+
+  <!-- Golden crescent moon + stars -->
+  <path d="M217 75c-24 5.5-40.5 27.6-36.2 51.8 3.6 21.2 22 36.6 43.2 37.8a50.8 50.8 0 0 1-27.5 7.9c-26.3 0-48.4-22.4-48.4-49.3S170.2 74 196.5 74c7.2 0 14.2 1.5 20.5 4.2Z" fill="url(#moonGrad)"/>
+  <path d="m231 82 3.2 7.2 7.4 3.2-7.4 3.2-3.2 7.4-3.2-7.4-7.4-3.2 7.4-3.2 3.2-7.2Z" fill="#fde047"/>
+  <circle cx="242" cy="115" r="3" fill="#fde047" opacity="0.9"/>
+
+  <!-- Wordmark -->
+  <text x="315" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="44" font-weight="800" letter-spacing="-0.8" fill="url(#titleGrad)">Tsukinokan-Sglang</text>
+  <text x="317" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="16" font-weight="500" fill="#94a3b8">Tsukinokan Studio · High-Speed Inference Runtime for &lt; SM89 &amp; Legacy NVIDIA GPUs</text>
+  <text x="317" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#60a5fa">tsukinokan-sglang.tsukinokan.com  |  ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4</text>
+</svg>

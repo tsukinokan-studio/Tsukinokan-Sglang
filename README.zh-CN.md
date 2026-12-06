@@ -1,0 +1,108 @@
+<div align="center">
+
+<p>
+  <img src="assets/tsukinokan-banner.svg" alt="Tsukinokan-Sglang" width="760" />
+</p>
+
+<h1>Tsukinokan-Sglang</h1>
+
+<p><strong>让 &lt; SM89 老架构 N 卡再次起飞 · 更快更稳的 SGLang 推理发行版</strong></p>
+
+<p>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/"><img src="https://img.shields.io/badge/官网-tsukinokan--sglang.tsukinokan.com-60a5fa?style=flat-square" alt="Website"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-3b82f6?style=flat-square" alt="License"></a>
+</p>
+
+<p>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">🌙 项目官网 &amp; 一键启动生成器</a> ·
+  <a href="#快速启动">⚡ 快速启动</a> ·
+  <a href="#核心-sm86-底层优化">🛠️ SM86 优化</a> ·
+  <a href="#多卡拓扑自适应">🔀 拓扑调优</a> ·
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 参数与文档</a>
+</p>
+
+<p>
+  <a href="README.md">English</a> | <strong>简体中文</strong> | <a href="README.ja.md">日本語</a>
+</p>
+
+</div>
+
+---
+
+> 🌙 **一键启动命令生成器、完整参数文档与最新量化模型发布**
+>
+> 请访问项目官网 **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)**，支持按硬件/上下文/并行模式一键生成启动脚本，并查看完整 CLI 参数说明与 **`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`** 模型发布动态。
+
+---
+
+## 项目简介
+
+**Tsukinokan-Sglang** 专为 **`< SM89` 老架构 NVIDIA GPU（Ampere SM86 及更早架构）** 打造，彻底解决原版 SGLang 在缺少 `fp8e4nv` 硬件指令的老卡上的报错问题，并大幅提升 **`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`** 的推理速度：
+
+- 内置 3 项实机验证的 `< SM89` 补丁（软件 IEEE 754 FP8 E4M3FN 解码防报错 + 融合 QSA 算子 **`3.96×–4.87×`** 提速）
+- 开箱即用的生产启动脚本（`scripts/run_qwen4_rtx30.sh`），支持持久化 `/root/.cache` JIT 缓存与 HiCache（内存 + NVMe）混合缓存
+- 拓扑自适应与环境自检工具（`scripts/preflight_check.py`），自动适配纯 PCIe 多卡与两两 NVLink 多卡设备
+
+- **项目官网：** <https://tsukinokan-sglang.tsukinokan.com/>
+- **月之馆主站：** <https://tsukinokan.com/>
+- **Docker 镜像：** `ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4`
+
+---
+
+## 核心 SM86 底层优化
+
+### 1. FP8 PLE 整数位解码（`python/sglang/srt/models/qwen4_exp.py`）
+在缺少原生 Triton `fp8e4nv` 的 `< SM89` GPU 上，于 `_gather_ple_embedding_from_pinned_kernel` 内实现 **IEEE 754 FP8 E4M3FN → fp32 → bf16** 位级解码，直接解锁 FP8 PLE 锁页内存卸载。
+
+### 2. 融合 Split-KV QSA Paged Decode（`python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py`）
+对 `major < 9` GPU 通过 `_should_use_triton_packed_decode` 与 `_forward_triton_fused_sparse` 直接路由至融合 Split-KV Triton 内核，省去逐层 `compact_kv` 显存拷贝与临时张量分配。
+
+### 3. IEEE FP8 E4M3FN 解码与 Split-KV 算子（`python/sglang/srt/layers/attention/qsa/sparse_attn.py`）
+通过整数 bitcast 实现精确的 IEEE 754 FP8 E4M3FN → fp32 解码（`_decode_fp8_e4m3fn`），在 SM86 上解锁 `--kv-cache-dtype fp8_e4m3`；单层微基准降至 **`0.047–0.056 ms`/层**（相比 5-op 路径提速 **`3.96×–4.87×`**）。
+
+---
+
+## 为什么必须开启 `--tp 4 --ep 4`
+
+`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` 单个 MoE 专家的 `moe_intermediate_size = 512`，而 AutoRound 量化分组 `group_size = 128`。若仅开 `TP=4` 而不开专家并行（EP），每卡专家维度会被切为 `512 / 4 = 128`，刚好撞上单组边界导致 Marlin INT4 `down_proj` 反量化损坏并输出乱码。开启 **`--tp 4 --ep 4`** 后每卡保留 64 颗完整专家，推理 100% 连贯且吞吐最高。
+
+---
+
+## 多卡拓扑自适应
+
+`dev` 分支在 `scripts/preflight_check.py` 与 `scripts/run_qwen4_rtx30.sh`（默认 `AUTO_TOPOLOGY=1`）中内置了 `nvidia-smi topo -m` 自动探测：
+
+- **两两 NVLink（如 4 卡 `0↔1`、`2↔3` 桥接）**：自动推荐 `TP=2 + ATTN_DP_SIZE=2 + EP=4`，自动重排 `CUDA_VISIBLE_DEVICES` 让 NVLink 配对相邻，设置 `NCCL_P2P_LEVEL=NVL` 保留 NVLink 内核 P2P，并放行 `CustomAllReduce`。
+- **纯 PCIe 多卡（如 4× SM86 PCIe）**：检测跨 NUMA（`SYS`）连接，开启 `NCCL_SHM_DISABLE=0`，在 `TP > 2` 时禁用 `CustomAllReduce`，并仅在开启 `ATTN_DP_SIZE > 1` 时自动注入 `NCCL_P2P_DISABLE=1` 与 `NCCL_CUMEM_ENABLE=0`。
+
+---
+
+## 快速启动
+
+推荐直接使用 **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)** 网页端一键生成启动命令，或按以下方式运行：
+
+```bash
+git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git
+cd Tsukinokan-Sglang
+
+# 拉取预构建 SM86 镜像
+docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4
+
+# 默认持久化 /root/.cache 与 fp8_e4m3 KV 启动
+MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
+  scripts/run_qwen4_rtx30.sh
+
+# 开启 40GB 主机内存 + NVMe HiCache
+ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/run_qwen4_rtx30.sh
+
+# 运行启动前自检
+python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
+```
+
+---
+
+## 分支说明
+
+- **`main`**：跟踪上游主线 + 项目官网（`website/`，自动部署至 <https://tsukinokan-sglang.tsukinokan.com/>）
+- **`dev`**：Qwen4 SM86 与多卡拓扑优化开发分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4`）
+- **`v100`**：Tesla V100（SM70）适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`）
