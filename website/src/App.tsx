@@ -3,11 +3,13 @@ import { ArrowRight, Check, Copy, Github, BookOpen, Newspaper } from "lucide-rea
 import {
   BLOG_POSTS,
   ContextProfile,
+  CudaVersion,
   DeployMode,
   DOC_SECTIONS,
   GpuProfile,
   Lang,
   ParallelProfile,
+  RELEASE_VERSION,
   buildInstallCommand,
 } from "./data/siteData";
 
@@ -186,15 +188,18 @@ export default function App() {
     return () => window.removeEventListener("scroll", updateHeader);
   }, []);
 
-  const [deploy, setDeploy] = useState<DeployMode>("docker");
+  const [deploy, setDeploy] = useState<DeployMode>("uv");
+  const [cuda, setCuda] = useState<CudaVersion>("cu129");
   const [gpu, setGpu] = useState<GpuProfile>("sm86_4x");
   const [context, setContext] = useState<ContextProfile>("1m_hicache");
   const [parallel, setParallel] = useState<ParallelProfile>("tp4_ep4");
 
   const command = useMemo(
-    () => buildInstallCommand({ deploy, gpu, context, parallel }),
-    [deploy, gpu, context, parallel]
+    () => buildInstallCommand({ deploy, cuda, gpu, context, parallel }),
+    [deploy, cuda, gpu, context, parallel]
   );
+
+  const isPythonPkg = deploy === "uv" || deploy === "pip";
 
   const isZh = lang === "zh";
 
@@ -352,14 +357,15 @@ export default function App() {
 
               <div className="selector-card">
                 <div className="selector-row">
-                  <span className="selector-label">{isZh ? "部署方式" : "Deployment"}</span>
+                  <span className="selector-label">{isZh ? "安装方式" : "Package"}</span>
                   <div className="pill-group">
                     {(
                       [
-                        ["docker", "Docker (GHCR)"],
+                        ["uv", `Python (uv) · ${RELEASE_VERSION}`],
+                        ["pip", "Python (pip)"],
+                        ["docker", "Docker"],
                         ["script", "run_qwen4_rtx30.sh"],
-                        ["source", isZh ? "源码构建" : "Source"],
-                        ["preflight", "Preflight Check"],
+                        ["preflight", "Preflight"],
                       ] as const
                     ).map(([key, label]) => (
                       <button
@@ -374,71 +380,96 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="selector-row">
-                  <span className="selector-label">{isZh ? "硬件规格" : "GPU Profile"}</span>
-                  <div className="pill-group">
-                    {(
-                      [
-                        ["sm86_4x", "4× SM86 (Ampere)"],
-                        ["ampere", isZh ? "其它 < SM89 老卡" : "Other < SM89 / Legacy"],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <button
-                        key={key}
-                        type="button"
-                        className={`pill-btn ${gpu === key ? "active" : ""}`}
-                        onClick={() => setGpu(key)}
-                      >
-                        {label}
-                      </button>
-                    ))}
+                {isPythonPkg ? (
+                  <div className="selector-row">
+                    <span className="selector-label">{isZh ? "CUDA 版本" : "CUDA Version"}</span>
+                    <div className="pill-group">
+                      {(
+                        [
+                          ["cu129", "CUDA 12.9"],
+                          ["cu130", "CUDA 13.0"],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          className={`pill-btn ${cuda === key ? "active" : ""}`}
+                          onClick={() => setCuda(key)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <>
+                    <div className="selector-row">
+                      <span className="selector-label">{isZh ? "硬件规格" : "GPU Profile"}</span>
+                      <div className="pill-group">
+                        {(
+                          [
+                            ["sm86_4x", "4× SM86 (Ampere)"],
+                            ["ampere", isZh ? "其它 < SM89 老卡" : "Other < SM89 / Legacy"],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            className={`pill-btn ${gpu === key ? "active" : ""}`}
+                            onClick={() => setGpu(key)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
 
-                <div className="selector-row">
-                  <span className="selector-label">{isZh ? "上下文 & KV" : "Context & KV"}</span>
-                  <div className="pill-group">
-                    {(
-                      [
-                        ["1m_hicache", "1M · FP8 E4M3 + HiCache"],
-                        ["1m_fp8", "1M · FP8 E4M3"],
-                        ["256k_bf16", "256K · BF16"],
-                        ["128k_bf16", "128K · BF16"],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <button
-                        key={key}
-                        type="button"
-                        className={`pill-btn ${context === key ? "active" : ""}`}
-                        onClick={() => setContext(key)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                    <div className="selector-row">
+                      <span className="selector-label">{isZh ? "上下文 & KV" : "Context & KV"}</span>
+                      <div className="pill-group">
+                        {(
+                          [
+                            ["1m_hicache", "1M · FP8 E4M3 + HiCache"],
+                            ["1m_fp8", "1M · FP8 E4M3"],
+                            ["256k_bf16", "256K · BF16"],
+                            ["128k_bf16", "128K · BF16"],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            className={`pill-btn ${context === key ? "active" : ""}`}
+                            onClick={() => setContext(key)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
 
-                <div className="selector-row">
-                  <span className="selector-label">{isZh ? "并行 / MTP" : "Parallel / MTP"}</span>
-                  <div className="pill-group">
-                    {(
-                      [
-                        ["tp4_ep4", "TP4 + EP4"],
-                        ["dp2_tp2_ep4", "DP2 + TP2 + EP4"],
-                        ["tp4_ep4_mtp", "TP4 + EP4 + NEXTN MTP"],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <button
-                        key={key}
-                        type="button"
-                        className={`pill-btn ${parallel === key ? "active" : ""}`}
-                        onClick={() => setParallel(key)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                    <div className="selector-row">
+                      <span className="selector-label">{isZh ? "并行 / MTP" : "Parallel / MTP"}</span>
+                      <div className="pill-group">
+                        {(
+                          [
+                            ["tp4_ep4", "TP4 + EP4"],
+                            ["dp2_tp2_ep4", "DP2 + TP2 + EP4"],
+                            ["tp4_ep4_mtp", "TP4 + EP4 + NEXTN MTP"],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            className={`pill-btn ${parallel === key ? "active" : ""}`}
+                            onClick={() => setParallel(key)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
 
                 <div className="command-divider" />
                 <CodeBlock text={command} />

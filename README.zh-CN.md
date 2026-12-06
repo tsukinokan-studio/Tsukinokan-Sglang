@@ -45,7 +45,7 @@
 
 - **项目官网：** <https://tsukinokan-sglang.tsukinokan.com/>
 - **月之馆主站：** <https://tsukinokan.com/>
-- **Docker 镜像：** `ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4`
+- **Docker 镜像：** `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`
 
 ---
 
@@ -70,7 +70,7 @@
 
 ## 多卡拓扑自适应
 
-`dev` 分支在 `scripts/preflight_check.py` 与 `scripts/run_qwen4_rtx30.sh`（默认 `AUTO_TOPOLOGY=1`）中内置了 `nvidia-smi topo -m` 自动探测：
+`main` 分支已直接合并拓扑自适应：`scripts/preflight_check.py` 与 `scripts/run_qwen4_rtx30.sh`（默认 `AUTO_TOPOLOGY=1`）会自动解析 `nvidia-smi topo -m`：
 
 - **两两 NVLink（如 4 卡 `0↔1`、`2↔3` 桥接）**：自动推荐 `TP=2 + ATTN_DP_SIZE=2 + EP=4`，自动重排 `CUDA_VISIBLE_DEVICES` 让 NVLink 配对相邻，设置 `NCCL_P2P_LEVEL=NVL` 保留 NVLink 内核 P2P，并放行 `CustomAllReduce`。
 - **纯 PCIe 多卡（如 4× SM86 PCIe）**：检测跨 NUMA（`SYS`）连接，开启 `NCCL_SHM_DISABLE=0`，在 `TP > 2` 时禁用 `CustomAllReduce`，并仅在开启 `ATTN_DP_SIZE > 1` 时自动注入 `NCCL_P2P_DISABLE=1` 与 `NCCL_CUMEM_ENABLE=0`。
@@ -86,7 +86,7 @@ git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git
 cd Tsukinokan-Sglang
 
 # 拉取预构建 SM86 镜像
-docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4
+docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
 
 # 默认持久化 /root/.cache 与 fp8_e4m3 KV 启动
 MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
@@ -103,6 +103,5 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 ## 分支说明
 
-- **`main`**：跟踪上游主线 + 项目官网（`website/`，自动部署至 <https://tsukinokan-sglang.tsukinokan.com/>）
-- **`dev`**：Qwen4 SM86 与多卡拓扑优化开发分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:qwen4`）
+- **`main`**：`< SM89` 优化（FP8 PLE 位级解码、融合 QSA paged decode、IEEE FP8 E4M3FN、拓扑自适应）+ 项目官网（`website/`，自动部署至 <https://tsukinokan-sglang.tsukinokan.com/>）（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`）
 - **`v100`**：Tesla V100（SM70）适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`）

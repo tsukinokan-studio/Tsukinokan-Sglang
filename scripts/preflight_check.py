@@ -774,6 +774,11 @@ def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
             "matrix": [],
             "mode": "unknown",
             "nvlink_pair_count": 0,
+            "nvlink_groups": [],
+            "contiguous_device_order": None,
+            "crosses_numa": False,
+            "numa_cross_pair_count": 0,
+            "numa_cross_pairs": [],
         }
 
     matrix: List[List[str]] = []
@@ -783,27 +788,69 @@ def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
             continue
         if not tokens[0][3:].isdigit():
             continue
+        if len(tokens) > 1 and tokens[1].startswith("GPU"):
+            continue
         row = tokens[1 : 1 + len(header)]
         if len(row) == len(header):
             matrix.append([cell.upper() for cell in row])
 
+    gpu_indices = [int(label[3:]) for label in header]
     nvlink_pairs = set()
+    numa_cross_pairs = set()
     size = min(len(header), len(matrix))
     for source in range(size):
         for target in range(size):
             if source == target:
                 continue
-            if matrix[source][target].startswith("NV"):
-                nvlink_pairs.add((min(source, target), max(source, target)))
+            pair = (min(source, target), max(source, target))
+            cell = matrix[source][target]
+            if cell.startswith("NV"):
+                nvlink_pairs.add(pair)
+            if cell == "SYS":
+                numa_cross_pairs.add(pair)
+
+    nvlink_neighbors = {index: set() for index in range(size)}
+    for source, target in nvlink_pairs:
+        nvlink_neighbors[source].add(target)
+        nvlink_neighbors[target].add(source)
+    pairwise_nvlink = bool(
+        size >= 2
+        and size % 2 == 0
+        and all(len(nvlink_neighbors[index]) == 1 for index in range(size))
+    )
 
     if size < 2:
         mode = "unknown"
     elif len(nvlink_pairs) == size * (size - 1) // 2:
         mode = "full_nvlink"
+    elif pairwise_nvlink:
+        mode = "pairwise_nvlink"
     elif nvlink_pairs:
         mode = "partial_nvlink"
     else:
         mode = "pcie_only"
+
+    nvlink_groups: List[List[int]] = []
+    contiguous_device_order: Optional[str] = None
+    if mode == "pairwise_nvlink":
+        seen = set()
+        for source, target in sorted(nvlink_pairs):
+            if source in seen or target in seen:
+                continue
+            seen.add(source)
+            seen.add(target)
+            nvlink_groups.append(
+                sorted([gpu_indices[source], gpu_indices[target]])
+            )
+        nvlink_groups.sort(key=lambda group: group[0])
+        contiguous_device_order = ",".join(
+            str(device_id) for group in nvlink_groups for device_id in group
+        )
+
+    numa_crossing_pairs = sorted(
+        [gpu_indices[source], gpu_indices[target]]
+        for source, target in numa_cross_pairs
+    )
 
     return {
         "parsed": bool(matrix),
@@ -811,8 +858,60 @@ def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
         "matrix": matrix,
         "mode": mode,
         "nvlink_pair_count": len(nvlink_pairs),
+        "nvlink_groups": nvlink_groups,
+        "contiguous_device_order": contiguous_device_order,
+        "crosses_numa": bool(numa_crossing_pairs),
+        "numa_cross_pair_count": len(numa_crossing_pairs),
+        "numa_cross_pairs": numa_crossing_pairs,
     }
 
+
+def _build_recommended_launch(
+    topology_mode: str,
+    total_gpus: int,
+    nvlink_groups: Sequence[Sequence[int]],
+    contiguous_device_order: Optional[str],
+    attn_dp_size: int,
+) -> Dict[str, Any]:
+    """Build a launch profile for the detected GPU interconnect topology."""
+    groups = [list(group) for group in nvlink_groups]
+    if (
+        topology_mode == "pairwise_nvlink"
+        and len(groups) >= 2
+        and all(len(group) == 2 for group in groups)
+    ):
+        device_order = contiguous_device_order or ",".join(
+            str(device_id) for group in groups for device_id in group
+        )
+        return {
+            "tp_size": 2,
+            "attn_dp_size": len(groups),
+            "ep_size": total_gpus,
+            "nccl_p2p_level": "NVL",
+            "nccl_p2p_disable": False,
+            "nccl_cumem_enable": None,
+            "disable_custom_all_reduce": False,
+            "cuda_visible_devices": device_order,
+        }
+    if topology_mode == "full_nvlink":
+        return {
+            "tp_size": total_gpus,
+            "attn_dp_size": 1,
+            "ep_size": total_gpus,
+            "nccl_p2p_level": None,
+            "nccl_p2p_disable": False,
+            "disable_custom_all_reduce": False,
+        }
+    if topology_mode == "pcie_only":
+        return {
+            "tp_size": total_gpus,
+            "attn_dp_size": 1,
+            "ep_size": total_gpus,
+            "nccl_p2p_level": None,
+            "nccl_p2p_disable": bool(attn_dp_size > 1),
+            "disable_custom_all_reduce": bool(total_gpus > 2),
+        }
+    return {}
 
 def _query_nvidia_smi_topology() -> Dict[str, Any]:
     """Run local nvidia-smi topology discovery when it is installed."""
@@ -867,8 +966,9 @@ def inspect_topology(
     simulate_sm: Optional[int],
     tp: int,
     gpu_report: Dict[str, Any],
+    attn_dp_size: int = 1,
 ) -> Dict[str, Any]:
-    """Inspect NVLink and P2P topology, with an advisory for PCIe-only sets."""
+    """Inspect NVLink and P2P topology, with a launch recommendation."""
     checks: List[Dict[str, Any]] = []
 
     if simulate_sm is not None:
@@ -893,34 +993,66 @@ def inspect_topology(
             "limited": None,
             "limited_reasons": [],
             "p2p_matrix": [],
+            "nvlink_groups": [],
+            "contiguous_device_order": None,
+            "crosses_numa": False,
+            "numa_cross_pairs": [],
             "nvidia_smi": {
                 "available": False,
                 "mode": "unknown",
                 "nvlink_pair_count": 0,
+                "nvlink_groups": [],
+                "contiguous_device_order": None,
+                "crosses_numa": False,
+                "numa_cross_pairs": [],
             },
+            "recommended_launch": {},
             "checks": checks,
         }
 
     if torch_module is None or not runtime_info.get("cuda_available"):
+        nvidia_smi_info = _query_nvidia_smi_topology()
+        gpu_count_from_smi = (
+            len(nvidia_smi_info.get("matrix", []))
+            if nvidia_smi_info.get("parsed")
+            else None
+        )
+        recommended_launch = (
+            _build_recommended_launch(
+                nvidia_smi_info.get("mode", "unknown"),
+                gpu_count_from_smi or tp,
+                nvidia_smi_info.get("nvlink_groups", []),
+                nvidia_smi_info.get("contiguous_device_order"),
+                1,
+            )
+            if nvidia_smi_info.get("parsed")
+            else {}
+        )
         checks.append(
             make_check(
                 "topology_probe_skipped",
                 "INFO",
-                "CUDA topology checks were skipped because CUDA is not available.",
+                "CUDA P2P matrix checks were skipped because PyTorch CUDA is not available; "
+                "using nvidia-smi topo -m when present.",
             )
         )
         return {
-            "status": "SKIP",
-            "source": "unavailable",
-            "gpu_count": None,
-            "limited": None,
+            "status": "SKIP" if not nvidia_smi_info.get("parsed") else "OK",
+            "source": "nvidia-smi" if nvidia_smi_info.get("parsed") else "unavailable",
+            "gpu_count": gpu_count_from_smi,
+            "limited": (
+                nvidia_smi_info.get("mode") in ("pcie_only", "pairwise_nvlink")
+                if nvidia_smi_info.get("parsed")
+                else None
+            ),
             "limited_reasons": [],
             "p2p_matrix": [],
-            "nvidia_smi": {
-                "available": False,
-                "mode": "unknown",
-                "nvlink_pair_count": 0,
-            },
+            "nvlink_groups": nvidia_smi_info.get("nvlink_groups", []),
+            "contiguous_device_order": nvidia_smi_info.get("contiguous_device_order"),
+            "crosses_numa": bool(nvidia_smi_info.get("crosses_numa")),
+            "numa_cross_pairs": nvidia_smi_info.get("numa_cross_pairs", []),
+            "nvidia_smi": nvidia_smi_info,
+            "recommended_launch": recommended_launch,
             "checks": checks,
         }
 
@@ -943,11 +1075,20 @@ def inspect_topology(
             "limited": None,
             "limited_reasons": [],
             "p2p_matrix": [],
+            "nvlink_groups": [],
+            "contiguous_device_order": None,
+            "crosses_numa": False,
+            "numa_cross_pairs": [],
             "nvidia_smi": {
                 "available": False,
                 "mode": "unknown",
                 "nvlink_pair_count": 0,
+                "nvlink_groups": [],
+                "contiguous_device_order": None,
+                "crosses_numa": False,
+                "numa_cross_pairs": [],
             },
+            "recommended_launch": {},
             "checks": checks,
         }
 
@@ -966,11 +1107,20 @@ def inspect_topology(
             "limited": None,
             "limited_reasons": [],
             "p2p_matrix": [],
+            "nvlink_groups": [],
+            "contiguous_device_order": None,
+            "crosses_numa": False,
+            "numa_cross_pairs": [],
             "nvidia_smi": {
                 "available": False,
                 "mode": "unknown",
                 "nvlink_pair_count": 0,
+                "nvlink_groups": [],
+                "contiguous_device_order": None,
+                "crosses_numa": False,
+                "numa_cross_pairs": [],
             },
+            "recommended_launch": {},
             "checks": checks,
         }
     device_names: List[str] = []
@@ -1011,17 +1161,39 @@ def inspect_topology(
                 asymmetric_p2p = True
 
     nvidia_smi = _query_nvidia_smi_topology()
-    topology_mode = nvidia_smi.get("mode", "unknown")
+    topology_mode = str(nvidia_smi.get("mode", "unknown"))
     nvlink_pair_count = int(nvidia_smi.get("nvlink_pair_count", 0) or 0)
+    nvlink_groups = [
+        [int(device_id) for device_id in group]
+        for group in nvidia_smi.get("nvlink_groups", [])
+    ]
+    contiguous_device_order = nvidia_smi.get("contiguous_device_order")
+    crosses_numa = bool(nvidia_smi.get("crosses_numa"))
+    numa_cross_pairs = nvidia_smi.get("numa_cross_pairs", [])
+    recommended_launch = _build_recommended_launch(
+        topology_mode,
+        device_count,
+        nvlink_groups,
+        contiguous_device_order,
+        attn_dp_size,
+    )
     limited_reasons: List[str] = []
 
     if device_count > 2:
-        if p2p_probe_available and not all_p2p:
+        if (
+            p2p_probe_available
+            and not all_p2p
+            and topology_mode not in ("pairwise_nvlink", "full_nvlink")
+        ):
             limited_reasons.append(
                 "direct peer access is missing for at least one GPU pair"
             )
         if topology_mode == "pcie_only":
             limited_reasons.append("nvidia-smi reports no NVLink pairs")
+        elif topology_mode == "pairwise_nvlink":
+            limited_reasons.append(
+                "NVLink is limited to disjoint GPU pairs; cross-pair traffic uses PCIe"
+            )
         elif topology_mode == "partial_nvlink":
             limited_reasons.append("only a subset of GPU pairs has NVLink")
 
@@ -1032,7 +1204,11 @@ def inspect_topology(
         for term in ("RTX", "GEFORCE", "TITAN")
     )
 
-    if device_count > 2 and limited:
+    if (
+        device_count > 2
+        and limited
+        and topology_mode in ("pcie_only", "partial_nvlink")
+    ):
         checks.append(
             make_check(
                 "pcie_limited_custom_all_reduce",
@@ -1045,6 +1221,23 @@ def inspect_topology(
                     "gpu_count": device_count,
                     "topology_mode": topology_mode,
                     "missing_p2p_pairs": missing_p2p_pairs,
+                    "recommended_launch": recommended_launch,
+                },
+            )
+        )
+    elif device_count > 2 and topology_mode == "pairwise_nvlink":
+        checks.append(
+            make_check(
+                "pairwise_nvlink_topology",
+                "INFO",
+                "NVLink is available within disjoint GPU pairs; keep each TP subgroup "
+                "inside one NVLink island and leave cross-pair communication on PCIe.",
+                "export NCCL_P2P_LEVEL=NVL; do not set NCCL_P2P_DISABLE=1 for intra-pair P2P",
+                {
+                    "gpu_count": device_count,
+                    "nvlink_groups": nvlink_groups,
+                    "contiguous_device_order": contiguous_device_order,
+                    "recommended_launch": recommended_launch,
                 },
             )
         )
@@ -1058,6 +1251,22 @@ def inspect_topology(
                     "gpu_count": device_count,
                     "topology_mode": topology_mode,
                     "all_p2p": all_p2p,
+                    "recommended_launch": recommended_launch,
+                },
+            )
+        )
+
+    if topology_mode == "pcie_only" and crosses_numa:
+        checks.append(
+            make_check(
+                "pcie_cross_numa_pairs",
+                "INFO",
+                "At least one PCIe-only GPU pair crosses NUMA nodes (SYS); "
+                "cross-socket traffic can reduce collective bandwidth.",
+                "Prefer NUMA-local GPU placement and keep TP/DP subgroups within one node when possible.",
+                {
+                    "numa_cross_pairs": numa_cross_pairs,
+                    "numa_cross_pair_count": len(numa_cross_pairs),
                 },
             )
         )
@@ -1068,12 +1277,16 @@ def inspect_topology(
                 "asymmetric_peer_access",
                 "WARN",
                 "Directed GPU peer access is asymmetric; collective or DP Attention paths may hang or fall back.",
-                "For 2-GPU DP Attention subgroups on consumer PCIe cards, set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0.",
+                "Inspect the P2P matrix before enabling cross-pair P2P or DP Attention.",
                 {"p2p_matrix": p2p_matrix},
             )
         )
 
-    if device_count >= 2 and (consumer_like or asymmetric_p2p or limited):
+    if (
+        device_count >= 2
+        and topology_mode not in ("pairwise_nvlink", "full_nvlink")
+        and (consumer_like or asymmetric_p2p or limited)
+    ):
         checks.append(
             make_check(
                 "nccl_asymmetric_dp_attention_env",
@@ -1112,15 +1325,25 @@ def inspect_topology(
         "p2p_matrix": p2p_matrix,
         "all_p2p": all_p2p,
         "asymmetric_p2p": asymmetric_p2p,
+        "nvlink_groups": nvlink_groups,
+        "contiguous_device_order": contiguous_device_order,
+        "crosses_numa": crosses_numa,
+        "numa_cross_pairs": numa_cross_pairs,
         "nvidia_smi": {
             "available": bool(nvidia_smi.get("available")),
             "parsed": bool(nvidia_smi.get("parsed")),
             "mode": topology_mode,
             "nvlink_pair_count": nvlink_pair_count,
+            "nvlink_groups": nvlink_groups,
+            "contiguous_device_order": contiguous_device_order,
+            "crosses_numa": crosses_numa,
+            "numa_cross_pairs": numa_cross_pairs,
             "error": nvidia_smi.get("error"),
         },
+        "recommended_launch": recommended_launch,
         "checks": checks,
     }
+
 def build_report(
     args: argparse.Namespace,
     runtime: Dict[str, Any],
@@ -1161,6 +1384,7 @@ def build_report(
         "arguments": {
             "model_dir": args.model_dir,
             "tp": args.tp,
+            "attn_dp_size": args.attn_dp_size,
             "kv_cache_dtype": args.kv_cache_dtype,
             "simulate_sm": args.simulate_sm,
             "strict": bool(args.strict),
@@ -1300,6 +1524,53 @@ def run_self_tests(emit_json: bool) -> int:
         "1024 / 4 == 256 must pass the group-size alignment check.",
     )
 
+    pairwise_topology_output = """\
+        GPU0 GPU1 GPU2 GPU3 CPU Affinity NUMA Affinity GPU NUMA ID
+GPU0     X  SYS NV12  SYS 0-15 0 N/A
+GPU1   SYS    X  SYS NV12 0-15 0 N/A
+GPU2  NV12  SYS    X  SYS 16-31 1 N/A
+GPU3   SYS NV12  SYS    X 16-31 1 N/A
+"""
+    pairwise_topology = _parse_nvidia_smi_topology(pairwise_topology_output)
+    pairwise_launch = _build_recommended_launch(
+        pairwise_topology["mode"],
+        4,
+        pairwise_topology["nvlink_groups"],
+        pairwise_topology["contiguous_device_order"],
+        1,
+    )
+    record(
+        "pairwise_nvlink_topology",
+        pairwise_topology["mode"] == "pairwise_nvlink"
+        and pairwise_topology["nvlink_groups"] == [[0, 2], [1, 3]]
+        and pairwise_topology["contiguous_device_order"] == "0,2,1,3"
+        and pairwise_launch.get("nccl_p2p_level") == "NVL"
+        and pairwise_launch.get("disable_custom_all_reduce") is False,
+        "Non-adjacent NVLink pairs must reorder as 0,2,1,3 and keep P2P/custom all-reduce enabled.",
+    )
+
+    pcie_topology_output = """\
+        GPU0 GPU1 GPU2 GPU3 CPU Affinity NUMA Affinity GPU NUMA ID
+GPU0     X  PIX  SYS  PHB 0-15 0 N/A
+GPU1   PIX    X  PHB  SYS 0-15 0 N/A
+GPU2   SYS  PHB    X  PIX 16-31 1 N/A
+GPU3   PHB  SYS  PIX    X 16-31 1 N/A
+"""
+    pcie_topology = _parse_nvidia_smi_topology(pcie_topology_output)
+    pcie_launch = _build_recommended_launch(
+        pcie_topology["mode"],
+        4,
+        pcie_topology["nvlink_groups"],
+        pcie_topology["contiguous_device_order"],
+        1,
+    )
+    record(
+        "pcie_only_topology",
+        pcie_topology["mode"] == "pcie_only"
+        and pcie_topology["crosses_numa"] is True
+        and pcie_launch.get("disable_custom_all_reduce") is True,
+        "PCIe-only PIX/PHB/SYS matrices must disable custom all-reduce and report cross-NUMA pairs.",
+    )
     payload = {
         "mode": "self-test",
         "passed": all(test["passed"] for test in tests),
@@ -1345,6 +1616,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=positive_int,
         default=4,
         help="Tensor-parallel size used for sharding calculations (default: 4).",
+    )
+    parser.add_argument(
+        "--attn-dp-size",
+        type=positive_int,
+        default=1,
+        help="Attention data-parallel size used for topology recommendations (default: 1).",
     )
     parser.add_argument(
         "--kv-cache-dtype",
@@ -1396,6 +1673,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.simulate_sm,
         args.tp,
         gpu_report,
+        attn_dp_size=args.attn_dp_size,
     )
     model_report = inspect_model_compatibility(args.model_dir, args.tp)
     report = build_report(args, runtime, gpu_report, topology, model_report)
