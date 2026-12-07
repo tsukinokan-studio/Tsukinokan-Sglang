@@ -222,6 +222,54 @@ function GuideView({
   );
 }
 
+function DocArticleView({
+  section,
+  contentIsZh,
+  strings,
+  onBack,
+}: {
+  section: (typeof DOC_SECTIONS)[number];
+  contentIsZh: boolean;
+  strings: (typeof UI_STRINGS)[Lang];
+  onBack: () => void;
+}) {
+  const secCode = getLocalizedCode(section, contentIsZh);
+
+  return (
+    <main className="container guide-layout">
+      <section className="guide-intro" aria-labelledby="doc-article-title">
+        <button type="button" className="guide-back-btn" onClick={onBack}>
+          <ArrowLeft size={14} />
+          {contentIsZh ? "返回全部文档" : "Back to Docs"}
+        </button>
+        <div className="hero-eyebrow">
+          <span className="eyebrow-dot" />
+          {`TSUKINOKAN STUDIO · #doc/${section.id}`}
+        </div>
+        <h1 id="doc-article-title" className="guide-title">
+          {contentIsZh ? section.titleZh : section.titleEn}
+        </h1>
+      </section>
+
+      <article className="doc-card guide-section">
+        {(contentIsZh ? section.bodyZh : section.bodyEn).map((para, idx) => (
+          <p key={idx}>{para}</p>
+        ))}
+        {secCode && (
+          <CodeBlock
+            text={secCode}
+            title={strings.runCmd}
+            copyLabel={strings.copy}
+            copiedLabel={strings.copied}
+          />
+        )}
+      </article>
+
+      <AdBanner label={strings.adLabel} slotKey="doc-article-bottom" />
+    </main>
+  );
+}
+
 function BlogView({
   contentIsZh,
   strings,
@@ -318,7 +366,11 @@ function getInitialRoute(): { tab: Tab; slug: string | null } {
     const head = slash === -1 ? h : h.slice(0, slash);
     const slug = slash === -1 ? null : h.slice(slash + 1);
     if (head === "doc" || head === "blog") {
-      return { tab: head, slug: slug === DEPLOY_GUIDE_SLUG ? slug : null };
+      const validSlug =
+        slug === DEPLOY_GUIDE_SLUG || DOC_SECTIONS.some((s) => s.id === slug)
+          ? slug
+          : null;
+      return { tab: head, slug: validSlug };
     }
   } catch {
     // Ignore location access errors.
@@ -805,6 +857,15 @@ export default function App() {
           strings={t}
           onBack={() => gotoTab("doc")}
         />
+      ) : tab === "doc" &&
+        guideSlug &&
+        DOC_SECTIONS.some((s) => s.id === guideSlug) ? (
+        <DocArticleView
+          section={DOC_SECTIONS.find((s) => s.id === guideSlug)!}
+          contentIsZh={contentIsZh}
+          strings={t}
+          onBack={() => gotoTab("doc")}
+        />
       ) : tab === "doc" ? (
         <main className="container docs-layout">
           <aside className="docs-sidebar">
@@ -841,6 +902,19 @@ export default function App() {
 
               return (
                 <article key={sec.id} id={sec.id} className="doc-card">
+                  <div className="guide-link-row" style={{ marginTop: 0, marginBottom: 8 }}>
+                    <a
+                      className="doc-link-btn"
+                      href={`#doc/${sec.id}`}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        openGuide(sec.id);
+                      }}
+                    >
+                      {`#doc/${sec.id}`}
+                      <ArrowRight size={14} />
+                    </a>
+                  </div>
                   <h2>{contentIsZh ? sec.titleZh : sec.titleEn}</h2>
                   {(contentIsZh ? sec.bodyZh : sec.bodyEn).map((para, idx) => (
                     <p key={idx}>{para}</p>

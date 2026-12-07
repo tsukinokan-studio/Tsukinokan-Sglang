@@ -393,8 +393,9 @@ def reserve_for_graph_mb(server_args: Any) -> float:
         and prefill_cuda_graph_config.backend != Backend.DISABLED
     ):
         if not use_mla_backend(server_args):
-            # Only non-torch memory is counted; torch memory is reused by cuda graph capture.
-            reserved_mem += len(prefill_cuda_graph_config.bs) * 8
+            # Account for CUDA driver graph-node allocations (cuGraphInstantiateWithFlags)
+            # across all captured piecewise prefill buckets (~32 MB/bucket vs 8 MB).
+            reserved_mem += len(prefill_cuda_graph_config.bs) * 32
         else:
             # MLA backend overhead is much higher than expected with fa3.
             reserved_mem += 1.5 * 1024

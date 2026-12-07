@@ -13,6 +13,8 @@ COPY python/sglang/srt/arg_groups/fields/spec.py /sgl-workspace/sglang/python/sg
 COPY python/sglang/srt/arg_groups/field_order.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py
 COPY python/sglang/srt/arg_groups/speculative_hook.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py
 COPY python/sglang/srt/speculative/adaptive_spec_params.py /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py
+COPY python/sglang/srt/model_executor/cuda_graph_config.py /sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_config.py
+COPY python/sglang/srt/arg_groups/memory_hook.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py
 COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
 
 RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
@@ -24,4 +26,6 @@ RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py \
       /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py \
+      /sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_config.py \
+      /sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py \
       /usr/local/bin/tsukinokan-preflight
