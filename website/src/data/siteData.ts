@@ -5,7 +5,7 @@ export type { Lang };
 export type DeployMode = "uv" | "pip" | "docker" | "script" | "preflight";
 export type CudaVersion = "cu129" | "cu130";
 
-export const RELEASE_VERSION = "v0.0.1";
+export const RELEASE_VERSION = "v0.0.6";
 export const RELEASE_WHL_URL = `https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/${RELEASE_VERSION}/sglang-${RELEASE_VERSION.slice(1)}-py3-none-any.whl`;
 
 export function buildInstallCommand(opts: {
@@ -303,6 +303,26 @@ export const DOC_SECTIONS: DocSection[] = [
       "",
       "# 查询已启动的 OpenAI 兼容接口",
       "curl http://127.0.0.1:19080/v1/models",
+    ].join("\n"),
+  },
+  {
+    id: "prefill-cuda-graph",
+    titleZh: "7. Prefill CUDA Graph 显存策略（v0.0.6+）",
+    titleEn: "7. Prefill CUDA Graph Memory Policy (v0.0.6+)",
+    bodyZh: [
+      "Tsukinokan-Sglang v0.0.6+ 默认关闭 Prefill CUDA Graph，同时完整保留 Decode CUDA Graph 加速。上游默认开启的 breakable 分段 Prefill 图会捕获约 50 档（bs=4..4096），在 < SM89 卡配合 --mem-fraction-static 或长上下文时易在 cuGraphInstantiateWithFlags 阶段 OOM。",
+      "若大显存场景需要手动开启 Prefill 图，建议限制档位上限或指定少数档位；若在未更新镜像遇到同类报错，请加 --disable-prefill-cuda-graph，切勿使用 --disable-cuda-graph。",
+    ],
+    bodyEn: [
+      "Tsukinokan-Sglang v0.0.6+ disables Prefill CUDA Graph by default while keeping Decode CUDA Graph active. Upstream's default breakable prefill backend captures ~50 buckets (bs=4..4096), which can exhaust CUDA driver memory in cuGraphInstantiateWithFlags on < SM89 GPUs.",
+      "For large-VRAM opt-in, cap the buckets with --cuda-graph-max-bs-prefill or --cuda-graph-bs-prefill (or set SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1). On older images, use --disable-prefill-cuda-graph—never --disable-cuda-graph.",
+    ],
+    code: [
+      "# 高级用户手动开启并限制 Prefill CUDA Graph 档位",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "",
+      "# 或仅捕获指定档位",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 16 64 256 1024",
     ].join("\n"),
   },
 ];

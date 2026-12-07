@@ -81,6 +81,18 @@ On `main`, topology auto-tuning is merged directly into the branch: `scripts/pre
 
 ---
 
+## Prefill CUDA Graph Policy (`v0.0.6+`)
+
+By default, Tsukinokan-Sglang **disables Prefill CUDA Graph capture while keeping Decode CUDA Graph enabled**. Upstream SGLang's default `breakable` prefill backend captures ~50 piecewise buckets (`bs=4..4096`), which can exhaust CUDA driver kernel-node memory (`cuGraphInstantiateWithFlags`) on `< SM89` GPUs when `--mem-fraction-static` or long contexts are used.
+
+- **Default**: Decode CUDA Graph is **on**, Prefill CUDA Graph is **off** (minimal impact on compute-bound prefill throughput, saves ~1–2 GB+ driver/graph memory).
+- **Opt-in with bucket limits** (for large-VRAM GPUs / short-prompt workloads):
+  - `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512` (or `--cuda-graph-bs-prefill 16 64 256 1024`)
+  - Or set `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1` to enable all default prefill buckets.
+- **Warning**: Do **not** pass `--disable-cuda-graph` to work around prefill OOM on older/upstream images—use `--disable-prefill-cuda-graph` so Decode CUDA Graph acceleration stays active.
+
+---
+
 ## Quick Start
 
 Use the interactive command generator at **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)** or run directly:

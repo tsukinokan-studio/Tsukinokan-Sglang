@@ -81,6 +81,18 @@
 
 ---
 
+## Prefill CUDA Graph ポリシー（`v0.0.6+`）
+
+Tsukinokan-Sglang はデフォルトで **Prefill CUDA Graph を無効化し、Decode CUDA Graph のみを維持** します。上流 SGLang のデフォルト `breakable` プリフィルグラフは `bs=4..4096` の約 50 バケットをキャプチャするため、`< SM89` GPU で `--mem-fraction-static` や長文コンテキストを併用すると `cuGraphInstantiateWithFlags` 時に CUDA ドライバ側のノードメモリが枯渇しやすくなります。
+
+- **デフォルト動作**：Decode CUDA Graph は **有効**、Prefill CUDA Graph は **無効**（Prefill は計算律速のためスループットへの影響は軽微で、約 1–2GB 以上のメモリを節約できます）。
+- **手動有効化とバケット制限**（大容量 VRAM / 短プロンプト高並列向け）：
+  - `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（または `--cuda-graph-bs-prefill 16 64 256 1024`）
+  - または環境変数 `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1` を指定して既定バケットを有効化。
+- **注意**：旧イメージや上流イメージで同様のエラーが出た場合は `--disable-prefill-cuda-graph` を使用してください。Decode 性能が大きく落ちるため **`--disable-cuda-graph` は使用しないでください**。
+
+---
+
 ## クイックスタート
 
 **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)** のコマンド生成ツールを使うか、以下を実行してください：

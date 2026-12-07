@@ -81,6 +81,18 @@
 
 ---
 
+## Prefill CUDA Graph 策略（`v0.0.6+`）
+
+Tsukinokan-Sglang 默认**关闭 Prefill CUDA Graph 捕获，并完整保留 Decode CUDA Graph 加速**。上游 SGLang 默认开启的 `breakable` 分段 Prefill 图会捕获从 `bs=4` 到 `4096` 共约 50 档图，在 `< SM89` 显卡配合 `--mem-fraction-static` 或长上下文时，极易在 `cuGraphInstantiateWithFlags` 阶段耗尽 CUDA 驱动内核节点显存。
+
+- **默认行为**：Decode CUDA Graph **开启**，Prefill CUDA Graph **关闭**（Prefill 属于计算密集型，关闭几乎不影响吞吐，且可省下约 1–2GB+ 驱动/图显存）。
+- **高级用户手动开启并限档**（大显存 / 短 prompt 高并发场景）：
+  - `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（或指定少量档位 `--cuda-graph-bs-prefill 16 64 256 1024`）
+  - 或设置环境变量 `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1` 全量开启默认档位。
+- **注意**：若在旧镜像或上游镜像遇到类似报错，请使用 `--disable-prefill-cuda-graph`，**切勿使用 `--disable-cuda-graph`**（否则会连带关闭 Decode CUDA Graph，导致生成速度大幅下降）。
+
+---
+
 ## 快速启动
 
 推荐直接使用 **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)** 网页端一键生成启动命令，或按以下方式运行：
