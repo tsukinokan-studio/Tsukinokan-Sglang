@@ -230,13 +230,41 @@ function BlogView({
   );
 }
 
+function getInitialTab(): Tab {
+  try {
+    const h = window.location.hash.replace(/^#\/?/, "").toLowerCase();
+    if (h === "doc" || h.startsWith("doc/")) return "doc";
+    if (h === "blog" || h.startsWith("blog/")) return "blog";
+  } catch {
+    // Ignore location access errors.
+  }
+  return "home";
+}
+
 export default function App() {
-  const [tab, setTab] = useState<Tab>("home");
+  const [tab, setTab] = useState<Tab>(getInitialTab);
   const [lang, setLang] = useState<Lang>(getStoredLang);
   const [theme, setTheme] = useState<Theme>(getStoredTheme);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const languageMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    try {
+      const targetHash = tab === "home" ? "" : `#${tab}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, "", targetHash || window.location.pathname + window.location.search);
+      }
+    } catch {
+      // Ignore history errors.
+    }
+  }, [tab]);
+
+  useEffect(() => {
+    const onHashChange = () => setTab(getInitialTab());
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
 
   useEffect(() => {
     const updateHeader = () => setScrolled(window.scrollY > 24);
