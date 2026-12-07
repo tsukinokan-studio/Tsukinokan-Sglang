@@ -18,7 +18,8 @@
   <a href="#快速启动">⚡ 快速启动</a> ·
   <a href="#核心-sm86-底层优化">🛠️ SM86 优化</a> ·
   <a href="#多卡拓扑自适应">🔀 拓扑调优</a> ·
-  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 参数与文档</a>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 参数与文档</a> ·
+  <a href="https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple">🚀 Qwen4 部署指南</a>
 </p>
 
 <p>
@@ -67,7 +68,7 @@
 
 ## 部署指南
 
-完整部署说明请参阅官方 [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南](https://tsukinokan-sglang.tsukinokan.com/#blog)。
+完整部署说明请参阅官方 [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南](https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple)。
 
 ---
 

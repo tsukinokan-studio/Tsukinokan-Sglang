@@ -18,7 +18,8 @@
   <a href="#quick-start">⚡ Quick Start</a> ·
   <a href="#core-sm86-optimizations">🛠️ SM86 Kernels</a> ·
   <a href="#topology-auto-tuning">🔀 Topology</a> ·
-  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 Parameters &amp; Docs</a>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 Parameters &amp; Docs</a> ·
+  <a href="https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple">🚀 Qwen4 Deployment Guide</a>
 </p>
 
 <p>
@@ -67,7 +68,7 @@ Pass `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5` (or `ENABLE
 
 ## Deployment Guide
 
-See the official [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE deployment guide](https://tsukinokan-sglang.tsukinokan.com/#blog) for complete setup instructions.
+See the official [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE deployment guide](https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple) for complete setup instructions.
 
 ---
 
