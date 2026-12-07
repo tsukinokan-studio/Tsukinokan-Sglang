@@ -1791,9 +1791,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
-            if (
-                self.speculative_num_steps == 0
-                and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
+            if self.speculative_num_steps == 0 and (
+                envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
+                or get_spec().speculative_adaptive_max_bs is not None
             ):
                 self._stub_skipped_draft_extend(batch, batch_output)
             else:
