@@ -55,7 +55,7 @@ jobs:
 
           pkg_ver = tag_name.lstrip("v")
           pkg_ver = re.sub(r"-dev\.?(\d*)$", lambda m: f".dev{m.group(1) or '0'}", pkg_ver)
-          pkg_ver = re.sub(r"-v100(.*)$", lambda m: f"+v100{m.group(1)}", pkg_ver)
+          pkg_ver = re.sub(r"-v100\.?(\d*)$", lambda m: f".post70{m.group(1)}", pkg_ver)
 
           is_pre = "true" if ("-" in tag_name or (event == "workflow_dispatch" and ref_name != "main")) else "false"
           is_latest = "false" if is_pre == "true" else "true"
