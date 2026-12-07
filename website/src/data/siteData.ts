@@ -34,6 +34,7 @@ export const DEFAULT_BRANCH_RELEASES: Record<BuildBranch, BranchReleaseInfo> = {
 };
 
 export const DEPLOY_GUIDE_SLUG = "qwen4-35b-a3b-w4a16-autoround-fp8ple";
+export const TSUKINOKAN_DEFAULTS_SLUG = "tsukinokan-defaults";
 
 export interface GuideCode {
   titleZh: string;
@@ -379,6 +380,47 @@ export function getLocalizedCode(
 }
 
 export const DOC_SECTIONS: DocSection[] = [
+  {
+    id: TSUKINOKAN_DEFAULTS_SLUG,
+    titleZh: "0. Tsukinokan 额外参数与修改的默认行为总览",
+    titleEn: "0. Tsukinokan Custom Flags & Modified Defaults",
+    bodyZh: [
+      "本页汇总 Tsukinokan-Sglang 相比上游 SGLang 额外新增的启动参数、默认行为改动与运行时自动优化（独立链接：#doc/tsukinokan-defaults）：",
+      "1. Prefill CUDA Graph 默认关闭（v0.0.6+，cuda_graph_config.py / memory_hook.py）：default_prefill_backend() 默认返回 disabled，完整保留 Decode CUDA Graph 加速，避免上游默认捕获 ~50 档分段图（bs=4..4096）在 cuGraphInstantiateWithFlags 阶段撑爆 < SM89 显卡驱动内存。大显存如需手动开启并限档，可使用 --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512（或 --cuda-graph-bs-prefill 16 64 256 1024），或设置 SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1；显式开启时非 MLA Prefill 图显存预留也由 8 MB/档提升至 32 MB/档。",
+      "2. 动态 MTP 并发阈值 --speculative-adaptive-max-bs N（spec.py / adaptive_spec_params.py / eagle_worker_v2.py）：Tsukinokan 额外新增 CLI 参数（SM86 甜蜜点推荐设为 5）。batch_size < N 时自动走 NEXTN MTP 加速单路生成，batch_size >= N 时自动退化为 0 步跳过 draft 保住高并发吞吐（注意 MTP 权重仍常驻显存）。",
+      "3. < SM89 软件 FP8 位级解码与默认 PLE 卸载（qwen4_exp.py / qwen_sparse_attn_backend.py / sparse_attn.py）：CUDA + bfloat16 下默认自动开启 --ple-offload-embedding（将 ~20GB FP8 PLE 权重卸载至锁页主机内存）；通过软件 IEEE 754 E4M3FN 位级解码与 Fused Split-KV QSA Paged Decode，在 < SM89 显卡上解锁 --kv-cache-dtype fp8_e4m3。",
+      "4. GPU 拓扑与 NCCL 自动调优（tsukinokan_topology.py / launch_server.py / scripts/launch.sh）：启动时自动解析 nvidia-smi topo -m（设置 TSUKINOKAN_AUTO_TOPOLOGY=0 可关闭）：纯 PCIe 且 TP > 2 时自动禁用 CustomAllReduce；两两 NVLink 时自动重排 CUDA_VISIBLE_DEVICES 并注入 NCCL_P2P_LEVEL=NVL；ATTN_DP_SIZE > 1 时自动注入 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0。",
+      "5. Tesla V100（SM70）v100 分支专属改动：cu126 PyTorch 运行时、强制 float16 路径，以及 Triton Split-K W4A16 / RoPE / RMSNorm / SiLU / GPTQ 回退实现。",
+    ],
+    bodyEn: [
+      "This page summarizes all custom CLI flags, modified defaults, and runtime auto-tuning added in Tsukinokan-Sglang compared to upstream SGLang (permalink: #doc/tsukinokan-defaults):",
+      "1. Prefill CUDA Graph Disabled by Default (v0.0.6+, cuda_graph_config.py / memory_hook.py): default_prefill_backend() returns disabled while keeping Decode CUDA Graph active, preventing upstream's ~50-bucket piecewise prefill capture (bs=4..4096) from exhausting driver memory in cuGraphInstantiateWithFlags on < SM89 GPUs. Opt in with --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512 (or --cuda-graph-bs-prefill 16 64 256 1024, or SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1); non-MLA prefill graph memory reserve is raised from 8 MB to 32 MB per bucket.",
+      "2. Adaptive MTP Concurrency Threshold --speculative-adaptive-max-bs N (spec.py / adaptive_spec_params.py / eagle_worker_v2.py): Custom CLI flag (recommended N=5 on SM86). Runs NEXTN MTP when batch_size < N for fast single-stream decode and drops drafting to 0 steps when batch_size >= N to preserve high-concurrency throughput (MTP weights remain resident in VRAM).",
+      "3. < SM89 Software FP8 Bitwise Decode & Auto PLE Offload (qwen4_exp.py / qwen_sparse_attn_backend.py / sparse_attn.py): Automatically enables --ple-offload-embedding on CUDA + bfloat16 (~20GB FP8 PLE in pinned host RAM) and unlocks --kv-cache-dtype fp8_e4m3 on < SM89 via IEEE 754 E4M3FN bitwise decode and Fused Split-KV QSA Paged Decode.",
+      "4. GPU Topology & NCCL Auto-Tuning (tsukinokan_topology.py / launch_server.py / scripts/launch.sh): Parses nvidia-smi topo -m on startup (disable via TSUKINOKAN_AUTO_TOPOLOGY=0): disables CustomAllReduce on PCIe-only TP > 2, reorders CUDA_VISIBLE_DEVICES and sets NCCL_P2P_LEVEL=NVL on pairwise NVLink, and injects NCCL_P2P_DISABLE=1 + NCCL_CUMEM_ENABLE=0 when ATTN_DP_SIZE > 1.",
+      "5. Tesla V100 (SM70) v100 Branch Extras: cu126 PyTorch runtime, float16 routing, and Triton Split-K W4A16 / RoPE / RMSNorm / SiLU / GPTQ fallbacks.",
+    ],
+    codeZh: [
+      "# 手动开启并限制 Prefill CUDA Graph 档位（v0.0.6+ 默认关闭）",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "",
+      "# 动态 MTP 甜蜜点阈值（< 5 路开启 MTP，>= 5 路自动跳过）",
+      "--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --speculative-adaptive-max-bs 5",
+      "",
+      "# 关闭自动 GPU 拓扑调优（如需完全手动控制 NCCL）",
+      "TSUKINOKAN_AUTO_TOPOLOGY=0 sglang serve ...",
+    ].join("\n"),
+    codeEn: [
+      "# Opt in to Prefill CUDA Graph with capped buckets (disabled by default in v0.0.6+)",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "",
+      "# Adaptive MTP threshold (MTP on for batch_size < 5, skipped for >= 5)",
+      "--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --speculative-adaptive-max-bs 5",
+      "",
+      "# Disable automatic GPU topology & NCCL tuning",
+      "TSUKINOKAN_AUTO_TOPOLOGY=0 sglang serve ...",
+    ].join("\n"),
+  },
   {
     id: "quickstart",
     titleZh: "1. 快速安装与一键启动",
