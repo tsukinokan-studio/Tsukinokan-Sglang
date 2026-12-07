@@ -68,7 +68,7 @@
 
 ## 部署指南
 
-完整部署说明请参阅官方 [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南](https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple)。
+完整部署说明请参阅官方 [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南](https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple) 与 [Tsukinokan 额外参数与修改的默认行为总览](https://tsukinokan-sglang.tsukinokan.com/#doc/tsukinokan-defaults)。
 
 ---
 

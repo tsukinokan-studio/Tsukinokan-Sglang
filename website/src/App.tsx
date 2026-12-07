@@ -20,6 +20,7 @@ import {
   DEFAULT_BRANCH_RELEASES,
   DEPLOY_GUIDE,
   DEPLOY_GUIDE_SLUG,
+  TSUKINOKAN_DEFAULTS_SLUG,
   DeployMode,
   DOC_SECTIONS,
   buildInstallCommand,
@@ -885,7 +886,17 @@ export default function App() {
           </aside>
 
           <div className="docs-content">
-            <div className="guide-entry">
+            <div className="guide-entry" style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+              <button
+                type="button"
+                className="doc-link-btn"
+                onClick={() => openGuide(TSUKINOKAN_DEFAULTS_SLUG)}
+              >
+                {contentIsZh
+                  ? "Tsukinokan 额外参数与修改的默认行为总览"
+                  : "Tsukinokan Custom Flags & Modified Defaults"}
+                <ArrowRight size={15} />
+              </button>
               <button
                 type="button"
                 className="doc-link-btn"
