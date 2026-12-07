@@ -776,12 +776,16 @@ def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
             "nvlink_pair_count": 0,
             "nvlink_groups": [],
             "contiguous_device_order": None,
+            "island_size": None,
             "crosses_numa": False,
+            "nvlink_cross_numa": False,
+            "numa_nodes": None,
             "numa_cross_pair_count": 0,
             "numa_cross_pairs": [],
         }
 
     matrix: List[List[str]] = []
+    numa_affinity: List[Optional[str]] = []
     for line in lines:
         tokens = line.split()
         if not tokens or not tokens[0].startswith("GPU"):
@@ -791,13 +795,18 @@ def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
         if len(tokens) > 1 and tokens[1].startswith("GPU"):
             continue
         row = tokens[1 : 1 + len(header)]
-        if len(row) == len(header):
-            matrix.append([cell.upper() for cell in row])
+        if len(row) != len(header):
+            continue
+        matrix.append([cell.upper() for cell in row])
+        # Trailing columns after the matrix are CPU Affinity, NUMA Affinity,
+        # and GPU NUMA ID; NUMA Affinity is the second-to-last column.
+        remainder = tokens[1 + len(header) :]
+        numa_affinity.append(remainder[-2] if len(remainder) >= 3 else None)
 
     gpu_indices = [int(label[3:]) for label in header]
+    size = min(len(header), len(matrix))
     nvlink_pairs = set()
     numa_cross_pairs = set()
-    size = min(len(header), len(matrix))
     for source in range(size):
         for target in range(size):
             if source == target:
@@ -809,6 +818,32 @@ def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
             if cell == "SYS":
                 numa_cross_pairs.add(pair)
 
+    # Connected components over the NVLink graph define the islands.
+    parent = list(range(size))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        root_left = find(left)
+        root_right = find(right)
+        if root_left != root_right:
+            parent[root_left] = root_right
+
+    for source, target in nvlink_pairs:
+        union(source, target)
+
+    components: Dict[int, List[int]] = {}
+    for index in range(size):
+        components.setdefault(find(index), []).append(index)
+    island_groups = sorted(
+        (sorted(members) for members in components.values()),
+        key=lambda group: group[0],
+    )
+
     nvlink_neighbors = {index: set() for index in range(size)}
     for source, target in nvlink_pairs:
         nvlink_neighbors[source].add(target)
@@ -818,6 +853,17 @@ def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
         and size % 2 == 0
         and all(len(nvlink_neighbors[index]) == 1 for index in range(size))
     )
+    island_sizes = {len(group) for group in island_groups}
+    islands_cover_all = (
+        bool(island_groups)
+        and sum(len(group) for group in island_groups) == size
+    )
+    island_nvlink = (
+        len(island_groups) >= 2
+        and len(island_sizes) == 1
+        and min(island_sizes) >= 3
+        and islands_cover_all
+    )
 
     if size < 2:
         mode = "unknown"
@@ -825,31 +871,65 @@ def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
         mode = "full_nvlink"
     elif pairwise_nvlink:
         mode = "pairwise_nvlink"
+    elif island_nvlink:
+        mode = "island_nvlink"
     elif nvlink_pairs:
         mode = "partial_nvlink"
     else:
         mode = "pcie_only"
 
-    nvlink_groups: List[List[int]] = []
-    contiguous_device_order: Optional[str] = None
+    island_size: Optional[int] = None
     if mode == "pairwise_nvlink":
-        seen = set()
-        for source, target in sorted(nvlink_pairs):
-            if source in seen or target in seen:
-                continue
-            seen.add(source)
-            seen.add(target)
-            nvlink_groups.append(
-                sorted([gpu_indices[source], gpu_indices[target]])
-            )
-        nvlink_groups.sort(key=lambda group: group[0])
+        island_size = 2
+    elif mode == "island_nvlink" and island_groups:
+        island_size = len(island_groups[0])
+
+    nvlink_groups_out: List[List[int]] = []
+    contiguous_device_order: Optional[str] = None
+    if mode in ("pairwise_nvlink", "island_nvlink"):
+        nvlink_groups_out = [
+            sorted(gpu_indices[index] for index in group)
+            for group in island_groups
+        ]
         contiguous_device_order = ",".join(
-            str(device_id) for group in nvlink_groups for device_id in group
+            str(device_id)
+            for group in nvlink_groups_out
+            for device_id in group
         )
 
     numa_crossing_pairs = sorted(
         [gpu_indices[source], gpu_indices[target]]
         for source, target in numa_cross_pairs
+    )
+
+    # Cross-NUMA detection covers inter-island/inter-pair SYS links and
+    # intra-island NUMA mismatches (an NVLink island spanning two sockets).
+    parsed_numa_nodes = [
+        node
+        for node in numa_affinity[:size]
+        if node is not None and node != "N/A"
+    ]
+    numa_nodes: Optional[List[Optional[str]]] = None
+    if parsed_numa_nodes:
+        numa_nodes = [
+            (node if node and node != "N/A" else None)
+            for node in numa_affinity[:size]
+        ]
+    intra_island_cross_numa = False
+    if numa_nodes is not None:
+        for group in island_groups:
+            nodes = {
+                numa_nodes[index]
+                for index in group
+                if numa_nodes[index] is not None
+            }
+            if len(nodes) > 1:
+                intra_island_cross_numa = True
+    inter_island_sys = any(
+        find(source) != find(target) for source, target in numa_cross_pairs
+    )
+    nvlink_cross_numa = bool(nvlink_pairs) and (
+        intra_island_cross_numa or inter_island_sys
     )
 
     return {
@@ -858,12 +938,39 @@ def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
         "matrix": matrix,
         "mode": mode,
         "nvlink_pair_count": len(nvlink_pairs),
-        "nvlink_groups": nvlink_groups,
+        "nvlink_groups": nvlink_groups_out,
         "contiguous_device_order": contiguous_device_order,
+        "island_size": island_size,
         "crosses_numa": bool(numa_crossing_pairs),
+        "nvlink_cross_numa": nvlink_cross_numa,
+        "numa_nodes": numa_nodes,
         "numa_cross_pair_count": len(numa_crossing_pairs),
         "numa_cross_pairs": numa_crossing_pairs,
     }
+
+
+def _cross_numa_launch_tuning(
+    cross_numa_pairs: Optional[Sequence[Sequence[int]]],
+    nvlink_cross_numa: bool,
+    numa_nodes: Optional[Sequence[Optional[str]]],
+) -> Dict[str, Any]:
+    """Return NCCL tuning for cross-NUMA single-node multi-GPU hosts."""
+    if not (cross_numa_pairs or nvlink_cross_numa):
+        return {}
+    tuning: Dict[str, Any] = {
+        "nccl_ib_disable": 1,
+        "nccl_min_nchannels": 4,
+        "nccl_shm_disable": 0,
+    }
+    if numa_nodes and any(node is not None for node in numa_nodes):
+        tuning["numactl_hint"] = (
+            "Bind each NVLink island's ranks to its NUMA node with numactl, "
+            "e.g. numactl --cpunodebind=<node-cpus> --membind=<node> per island "
+            "(NUMA Affinity: "
+            + ", ".join(str(node) for node in numa_nodes if node is not None)
+            + ")."
+        )
+    return tuning
 
 
 def _build_recommended_launch(
@@ -872,9 +979,15 @@ def _build_recommended_launch(
     nvlink_groups: Sequence[Sequence[int]],
     contiguous_device_order: Optional[str],
     attn_dp_size: int,
+    cross_numa_pairs: Optional[Sequence[Sequence[int]]] = None,
+    nvlink_cross_numa: bool = False,
+    numa_nodes: Optional[Sequence[Optional[str]]] = None,
 ) -> Dict[str, Any]:
     """Build a launch profile for the detected GPU interconnect topology."""
     groups = [list(group) for group in nvlink_groups]
+    tuning = _cross_numa_launch_tuning(
+        cross_numa_pairs, nvlink_cross_numa, numa_nodes
+    )
     if (
         topology_mode == "pairwise_nvlink"
         and len(groups) >= 2
@@ -883,7 +996,7 @@ def _build_recommended_launch(
         device_order = contiguous_device_order or ",".join(
             str(device_id) for group in groups for device_id in group
         )
-        return {
+        launch = {
             "tp_size": 2,
             "attn_dp_size": len(groups),
             "ep_size": total_gpus,
@@ -892,9 +1005,34 @@ def _build_recommended_launch(
             "nccl_cumem_enable": None,
             "disable_custom_all_reduce": False,
             "cuda_visible_devices": device_order,
+            "island_size": 2,
         }
+        launch.update(tuning)
+        return launch
+    if topology_mode in ("island_nvlink", "multi_island_nvlink"):
+        if not groups:
+            return dict(tuning)
+        island_size = len(groups[0])
+        num_islands = len(groups)
+        device_order = contiguous_device_order or ",".join(
+            str(device_id) for group in groups for device_id in group
+        )
+        launch = {
+            "tp_size": island_size,
+            "attn_dp_size": num_islands,
+            "ep_size": total_gpus,
+            "nccl_p2p_level": "NVL",
+            "nccl_p2p_disable": False,
+            "nccl_cumem_enable": None,
+            "disable_custom_all_reduce": False,
+            "cuda_visible_devices": device_order,
+            "island_size": island_size,
+            "pp_size_option": num_islands,
+        }
+        launch.update(tuning)
+        return launch
     if topology_mode == "full_nvlink":
-        return {
+        launch = {
             "tp_size": total_gpus,
             "attn_dp_size": 1,
             "ep_size": total_gpus,
@@ -902,8 +1040,10 @@ def _build_recommended_launch(
             "nccl_p2p_disable": False,
             "disable_custom_all_reduce": False,
         }
+        launch.update(tuning)
+        return launch
     if topology_mode == "pcie_only":
-        return {
+        launch = {
             "tp_size": total_gpus,
             "attn_dp_size": 1,
             "ep_size": total_gpus,
@@ -911,7 +1051,10 @@ def _build_recommended_launch(
             "nccl_p2p_disable": bool(attn_dp_size > 1),
             "disable_custom_all_reduce": bool(total_gpus > 2),
         }
-    return {}
+        launch.update(tuning)
+        return launch
+    return dict(tuning)
+
 
 def _query_nvidia_smi_topology() -> Dict[str, Any]:
     """Run local nvidia-smi topology discovery when it is installed."""
@@ -995,7 +1138,10 @@ def inspect_topology(
             "p2p_matrix": [],
             "nvlink_groups": [],
             "contiguous_device_order": None,
+            "island_size": None,
             "crosses_numa": False,
+            "nvlink_cross_numa": False,
+            "numa_nodes": None,
             "numa_cross_pairs": [],
             "nvidia_smi": {
                 "available": False,
@@ -1003,7 +1149,10 @@ def inspect_topology(
                 "nvlink_pair_count": 0,
                 "nvlink_groups": [],
                 "contiguous_device_order": None,
+                "island_size": None,
                 "crosses_numa": False,
+                "nvlink_cross_numa": False,
+                "numa_nodes": None,
                 "numa_cross_pairs": [],
             },
             "recommended_launch": {},
@@ -1024,6 +1173,9 @@ def inspect_topology(
                 nvidia_smi_info.get("nvlink_groups", []),
                 nvidia_smi_info.get("contiguous_device_order"),
                 1,
+                nvidia_smi_info.get("numa_cross_pairs"),
+                bool(nvidia_smi_info.get("nvlink_cross_numa")),
+                nvidia_smi_info.get("numa_nodes"),
             )
             if nvidia_smi_info.get("parsed")
             else {}
@@ -1041,7 +1193,8 @@ def inspect_topology(
             "source": "nvidia-smi" if nvidia_smi_info.get("parsed") else "unavailable",
             "gpu_count": gpu_count_from_smi,
             "limited": (
-                nvidia_smi_info.get("mode") in ("pcie_only", "pairwise_nvlink")
+                nvidia_smi_info.get("mode")
+                in ("pcie_only", "pairwise_nvlink", "island_nvlink")
                 if nvidia_smi_info.get("parsed")
                 else None
             ),
@@ -1077,7 +1230,10 @@ def inspect_topology(
             "p2p_matrix": [],
             "nvlink_groups": [],
             "contiguous_device_order": None,
+            "island_size": None,
             "crosses_numa": False,
+            "nvlink_cross_numa": False,
+            "numa_nodes": None,
             "numa_cross_pairs": [],
             "nvidia_smi": {
                 "available": False,
@@ -1085,7 +1241,10 @@ def inspect_topology(
                 "nvlink_pair_count": 0,
                 "nvlink_groups": [],
                 "contiguous_device_order": None,
+                "island_size": None,
                 "crosses_numa": False,
+                "nvlink_cross_numa": False,
+                "numa_nodes": None,
                 "numa_cross_pairs": [],
             },
             "recommended_launch": {},
@@ -1109,7 +1268,10 @@ def inspect_topology(
             "p2p_matrix": [],
             "nvlink_groups": [],
             "contiguous_device_order": None,
+            "island_size": None,
             "crosses_numa": False,
+            "nvlink_cross_numa": False,
+            "numa_nodes": None,
             "numa_cross_pairs": [],
             "nvidia_smi": {
                 "available": False,
@@ -1117,7 +1279,10 @@ def inspect_topology(
                 "nvlink_pair_count": 0,
                 "nvlink_groups": [],
                 "contiguous_device_order": None,
+                "island_size": None,
                 "crosses_numa": False,
+                "nvlink_cross_numa": False,
+                "numa_nodes": None,
                 "numa_cross_pairs": [],
             },
             "recommended_launch": {},
@@ -1170,12 +1335,18 @@ def inspect_topology(
     contiguous_device_order = nvidia_smi.get("contiguous_device_order")
     crosses_numa = bool(nvidia_smi.get("crosses_numa"))
     numa_cross_pairs = nvidia_smi.get("numa_cross_pairs", [])
+    nvlink_cross_numa = bool(nvidia_smi.get("nvlink_cross_numa"))
+    numa_nodes = nvidia_smi.get("numa_nodes")
+    island_size = nvidia_smi.get("island_size")
     recommended_launch = _build_recommended_launch(
         topology_mode,
         device_count,
         nvlink_groups,
         contiguous_device_order,
         attn_dp_size,
+        numa_cross_pairs,
+        nvlink_cross_numa,
+        numa_nodes,
     )
     limited_reasons: List[str] = []
 
@@ -1183,7 +1354,8 @@ def inspect_topology(
         if (
             p2p_probe_available
             and not all_p2p
-            and topology_mode not in ("pairwise_nvlink", "full_nvlink")
+            and topology_mode
+            not in ("pairwise_nvlink", "full_nvlink", "island_nvlink")
         ):
             limited_reasons.append(
                 "direct peer access is missing for at least one GPU pair"
@@ -1193,6 +1365,10 @@ def inspect_topology(
         elif topology_mode == "pairwise_nvlink":
             limited_reasons.append(
                 "NVLink is limited to disjoint GPU pairs; cross-pair traffic uses PCIe"
+            )
+        elif topology_mode == "island_nvlink":
+            limited_reasons.append(
+                "NVLink is limited to disjoint islands; cross-island traffic uses PCIe"
             )
         elif topology_mode == "partial_nvlink":
             limited_reasons.append("only a subset of GPU pairs has NVLink")
@@ -1241,6 +1417,24 @@ def inspect_topology(
                 },
             )
         )
+    elif device_count > 2 and topology_mode == "island_nvlink":
+        checks.append(
+            make_check(
+                "island_nvlink_topology",
+                "INFO",
+                "NVLink is available within disjoint islands of uniform size; keep each "
+                "TP subgroup inside one island and use attention DP or PP across islands.",
+                "export NCCL_P2P_LEVEL=NVL; keep TP <= island size; consider "
+                "--pp-size <island-count> when one island cannot hold the model",
+                {
+                    "gpu_count": device_count,
+                    "nvlink_groups": nvlink_groups,
+                    "contiguous_device_order": contiguous_device_order,
+                    "island_size": island_size,
+                    "recommended_launch": recommended_launch,
+                },
+            )
+        )
     elif device_count > 2:
         checks.append(
             make_check(
@@ -1284,7 +1478,8 @@ def inspect_topology(
 
     if (
         device_count >= 2
-        and topology_mode not in ("pairwise_nvlink", "full_nvlink")
+        and topology_mode
+        not in ("pairwise_nvlink", "full_nvlink", "island_nvlink")
         and (consumer_like or asymmetric_p2p or limited)
     ):
         checks.append(
@@ -1328,6 +1523,9 @@ def inspect_topology(
         "nvlink_groups": nvlink_groups,
         "contiguous_device_order": contiguous_device_order,
         "crosses_numa": crosses_numa,
+        "nvlink_cross_numa": nvlink_cross_numa,
+        "numa_nodes": numa_nodes,
+        "island_size": island_size,
         "numa_cross_pairs": numa_cross_pairs,
         "nvidia_smi": {
             "available": bool(nvidia_smi.get("available")),
@@ -1336,7 +1534,10 @@ def inspect_topology(
             "nvlink_pair_count": nvlink_pair_count,
             "nvlink_groups": nvlink_groups,
             "contiguous_device_order": contiguous_device_order,
+            "island_size": island_size,
             "crosses_numa": crosses_numa,
+            "nvlink_cross_numa": nvlink_cross_numa,
+            "numa_nodes": numa_nodes,
             "numa_cross_pairs": numa_cross_pairs,
             "error": nvidia_smi.get("error"),
         },
@@ -1547,6 +1748,112 @@ GPU3   SYS NV12  SYS    X 16-31 1 N/A
         and pairwise_launch.get("nccl_p2p_level") == "NVL"
         and pairwise_launch.get("disable_custom_all_reduce") is False,
         "Non-adjacent NVLink pairs must reorder as 0,2,1,3 and keep P2P/custom all-reduce enabled.",
+    )
+
+    island_2x4_output = """\
+GPU0 GPU1 GPU2 GPU3 GPU4 GPU5 GPU6 GPU7 CPU Affinity NUMA Affinity GPU NUMA ID
+GPU0     X   NV4   NV4   NV4   SYS   SYS   SYS   SYS   0-31  0  N/A
+GPU1    NV4    X    NV4   NV4   SYS   SYS   SYS   SYS   0-31  0  N/A
+GPU2    NV4   NV4    X     NV4  SYS   SYS   SYS   SYS   0-31  0  N/A
+GPU3    NV4   NV4   NV4     X    SYS   SYS   SYS   SYS   0-31  0  N/A
+GPU4    SYS   SYS   SYS   SYS     X    NV4   NV4   NV4  0-31  1  N/A
+GPU5    SYS   SYS   SYS   SYS   NV4     X    NV4   NV4  0-31  1  N/A
+GPU6    SYS   SYS   SYS   SYS   NV4   NV4     X    NV4  0-31  1  N/A
+GPU7    SYS   SYS   SYS   SYS   NV4   NV4   NV4     X   0-31  1  N/A
+"""
+    island_2x4 = _parse_nvidia_smi_topology(island_2x4_output)
+    island_2x4_launch = _build_recommended_launch(
+        island_2x4["mode"],
+        8,
+        island_2x4["nvlink_groups"],
+        island_2x4["contiguous_device_order"],
+        1,
+        island_2x4["numa_cross_pairs"],
+        island_2x4["nvlink_cross_numa"],
+        island_2x4["numa_nodes"],
+    )
+    record(
+        "island_nvlink_2x4",
+        island_2x4["mode"] == "island_nvlink"
+        and island_2x4["nvlink_groups"] == [[0, 1, 2, 3], [4, 5, 6, 7]]
+        and island_2x4["contiguous_device_order"] == "0,1,2,3,4,5,6,7"
+        and island_2x4["island_size"] == 4
+        and island_2x4_launch.get("tp_size") == 4
+        and island_2x4_launch.get("attn_dp_size") == 2
+        and island_2x4_launch.get("ep_size") == 8
+        and island_2x4_launch.get("nccl_p2p_level") == "NVL"
+        and island_2x4_launch.get("disable_custom_all_reduce") is False,
+        "8-GPU 2x4 NVLink islands must map to TP=4, ATTN_DP=2, EP=8 with NVLink P2P.",
+    )
+
+    island_interleaved_output = """\
+GPU0 GPU1 GPU2 GPU3 GPU4 GPU5 GPU6 GPU7 CPU Affinity NUMA Affinity GPU NUMA ID
+GPU0     X    SYS   NV4   SYS   NV4   SYS   NV4   SYS   0-31  0  N/A
+GPU1    SYS      X   SYS   NV4   SYS   NV4   SYS   NV4   0-31  0  N/A
+GPU2    NV4   SYS      X   SYS   NV4   SYS   NV4   SYS   0-31  0  N/A
+GPU3    SYS   NV4   SYS      X   SYS   NV4   SYS   SYS   0-31  0  N/A
+GPU4    NV4   SYS   NV4   SYS      X   SYS   NV4   SYS   0-31  1  N/A
+GPU5    SYS   NV4   SYS   NV4   SYS      X   SYS   NV4  0-31  1  N/A
+GPU6    NV4   SYS   NV4   SYS   NV4   SYS      X   SYS   0-31  1  N/A
+GPU7    SYS   NV4   SYS   SYS   SYS   NV4   SYS      X   0-31  1  N/A
+"""
+    island_interleaved = _parse_nvidia_smi_topology(island_interleaved_output)
+    record(
+        "island_nvlink_interleaved",
+        island_interleaved["mode"] == "island_nvlink"
+        and island_interleaved["nvlink_groups"] == [[0, 2, 4, 6], [1, 3, 5, 7]]
+        and island_interleaved["contiguous_device_order"] == "0,2,4,6,1,3,5,7"
+        and island_interleaved["island_size"] == 4,
+        "Interleaved 4-card NVLink islands must reorder contiguously per island.",
+    )
+
+    pairwise_4x2_output = """\
+GPU0 GPU1 GPU2 GPU3 GPU4 GPU5 GPU6 GPU7 CPU Affinity NUMA Affinity GPU NUMA ID
+GPU0     X   SYS   NV12  SYS   SYS   SYS   SYS   SYS   0-31  0  N/A
+GPU1    SYS     X    SYS   NV12  SYS   SYS   SYS   SYS   0-31  0  N/A
+GPU2    NV12  SYS      X    SYS   SYS   SYS   SYS   SYS   0-31  0  N/A
+GPU3    SYS   NV12  SYS      X   SYS   SYS   SYS   SYS   0-31  0  N/A
+GPU4    SYS    SYS   SYS    SYS      X   SYS   NV12  SYS  0-31  1  N/A
+GPU5    SYS    SYS   SYS    SYS   SYS      X   SYS   NV12 0-31  1  N/A
+GPU6    SYS    SYS   SYS    SYS   NV12   SYS     X    SYS  0-31  1  N/A
+GPU7    SYS    SYS   SYS    SYS   SYS   NV12   SYS      X   0-31  1  N/A
+"""
+    pairwise_4x2 = _parse_nvidia_smi_topology(pairwise_4x2_output)
+    pairwise_4x2_launch = _build_recommended_launch(
+        pairwise_4x2["mode"],
+        8,
+        pairwise_4x2["nvlink_groups"],
+        pairwise_4x2["contiguous_device_order"],
+        1,
+        pairwise_4x2["numa_cross_pairs"],
+        pairwise_4x2["nvlink_cross_numa"],
+        pairwise_4x2["numa_nodes"],
+    )
+    record(
+        "pairwise_nvlink_4x2",
+        pairwise_4x2["mode"] == "pairwise_nvlink"
+        and pairwise_4x2["nvlink_groups"] == [[0, 2], [1, 3], [4, 6], [5, 7]]
+        and pairwise_4x2["contiguous_device_order"] == "0,2,1,3,4,6,5,7"
+        and pairwise_4x2["island_size"] == 2
+        and pairwise_4x2_launch.get("tp_size") == 2
+        and pairwise_4x2_launch.get("attn_dp_size") == 4
+        and pairwise_4x2_launch.get("ep_size") == 8
+        and pairwise_4x2_launch.get("nccl_p2p_level") == "NVL",
+        "8-GPU 4x2 NVLink pairs must map to TP=2, ATTN_DP=4, EP=8.",
+    )
+
+    cross_numa_launch = pairwise_4x2_launch
+    record(
+        "cross_numa_nvlink_tuning",
+        pairwise_4x2["nvlink_cross_numa"] is True
+        and pairwise_4x2["numa_nodes"]
+        == ["0", "0", "0", "0", "1", "1", "1", "1"]
+        and pairwise_4x2["numa_cross_pair_count"] > 0
+        and cross_numa_launch.get("nccl_ib_disable") == 1
+        and cross_numa_launch.get("nccl_min_nchannels") == 4
+        and cross_numa_launch.get("nccl_shm_disable") == 0
+        and "numactl_hint" in cross_numa_launch,
+        "SYS between NVLink islands must enable cross-NUMA NCCL tuning and a numactl hint.",
     )
 
     pcie_topology_output = """\

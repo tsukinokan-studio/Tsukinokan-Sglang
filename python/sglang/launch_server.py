@@ -19,6 +19,21 @@ def run_server(server_args):
     # `prepare_server_args` returns raw input. Resolve it before any server
     # starts, so that its checks, among them that `--grpc-mode` requires
     # `--encoder-only`, run first.
+    # Tsukinokan GPU topology & NCCL auto-tuning. Best-effort: any unexpected
+    # error is logged and ignored so it never blocks server startup.
+    try:
+        from sglang.srt.utils.tsukinokan_topology import (
+            apply_tsukinokan_topology_tuning,
+        )
+
+        apply_tsukinokan_topology_tuning(server_args)
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "[Tsukinokan-Sglang] Auto-topology tuning skipped: %s", exc
+        )
+
     server_args.resolve_once()
     cfg = resolving_view(server_args)
 
