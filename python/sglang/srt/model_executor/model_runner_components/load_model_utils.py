@@ -122,17 +122,20 @@ class LoadedModel(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
-    if torch.cuda.get_device_capability()[0] < 8:
+    major, minor = torch.cuda.get_device_capability()
+    if major < 8:
+        if major < 7:
+            raise RuntimeError("SGLang only supports sm70 (Volta) and above.")
         logger.info(
-            "Compute capability below sm80. Use float16 due to lack of bfloat16 support."
+            "Compute capability below sm80 (sm%d%d). Use float16 due to lack of bfloat16 support.",
+            major,
+            minor,
         )
 
         # Device-driven, so every runner in the process resolves the same way;
         # the per-runner truth is model_config.dtype, this is the record.
         get_context().override("ModelRunner._sm80_dtype_fallback", dtype="float16")
         model_config.dtype = torch.float16
-        if torch.cuda.get_device_capability()[1] < 5:
-            raise RuntimeError("SGLang only supports sm75 and above.")
 
 
 def maybe_trigger_remote_instance_nccl_send_group(

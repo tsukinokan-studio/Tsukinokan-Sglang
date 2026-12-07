@@ -1203,7 +1203,7 @@ class ModelRunner:
             if w.dtype in fp8_dtypes and (
                 isinstance(w_scale, (int, float)) or w_scale.numel() == 1
             ):
-                return (w.to(torch.bfloat16) * w_scale).contiguous()
+                return (w.to(self.dtype) * w_scale).contiguous()
             return None
 
         n_prepared = 0
@@ -1884,7 +1884,7 @@ class ModelRunner:
         prefill cuda-graph path and the EagerRunner's eager extend path."""
         kwargs = self._pp_kwargs(pp_proxy_tensors)
         if forward_batch.input_embeds is not None:
-            kwargs["input_embeds"] = forward_batch.input_embeds.bfloat16()
+            kwargs["input_embeds"] = forward_batch.input_embeds.to(self.dtype)
         if (
             forward_batch.replace_embeds is not None
             and forward_batch.replace_positions is not None

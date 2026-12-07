@@ -2602,16 +2602,31 @@ def _get_and_verify_dtype(
         if dtype == "auto":
             if config_dtype == torch.float32:
                 if model_type.startswith("gemma"):
-                    if model_type == "gemma":
-                        gemma_version = ""
+                    has_bf16_hw = True
+                    try:
+                        if (
+                            torch.cuda.is_available()
+                            and torch.cuda.get_device_capability()[0] < 8
+                        ):
+                            has_bf16_hw = False
+                    except Exception:
+                        pass
+                    if not has_bf16_hw:
+                        logger.info(
+                            "Pre-SM80 GPU lacks native bfloat16; downcasting Gemma float32 to float16."
+                        )
+                        torch_dtype = torch.float16
                     else:
-                        gemma_version = model_type[5]
-                    logger.info(
-                        f"For Gemma {gemma_version}, we downcast float32 to bfloat16 instead "
-                        "of float16 by default. Please specify `dtype` if you "
-                        "want to use float16."
-                    )
-                    torch_dtype = torch.bfloat16
+                        if model_type == "gemma":
+                            gemma_version = ""
+                        else:
+                            gemma_version = model_type[5]
+                        logger.info(
+                            f"For Gemma {gemma_version}, we downcast float32 to bfloat16 instead "
+                            "of float16 by default. Please specify `dtype` if you "
+                            "want to use float16."
+                        )
+                        torch_dtype = torch.bfloat16
                 else:
                     # Following the common practice, we use float16 for float32
                     # models.

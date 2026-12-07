@@ -224,6 +224,9 @@ def _should_use_triton_packed_decode(device_index: Optional[int]) -> bool:
     if not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability(device_index)
+    if major < 8:
+        # Pre-Ampere GPUs (e.g. V100 SM70 / Turing SM75) lack FA2 (SM80+) support; use Triton decode.
+        return True
     if major < 9:
         try:
             from flash_attn import flash_attn_varlen_func as _  # noqa: F401

@@ -234,6 +234,170 @@ def _gptq_w4a16_skinny_gemm_kernel(
     )
 
 
+@triton.jit
+def _gptq_w4a16_splitk_gemv_kernel(
+    a_ptr,
+    b_ptr,
+    scales_ptr,
+    zeros_ptr,
+    c_fp32_ptr,
+    N,
+    K,
+    K8,
+    num_groups,
+    group_size,
+    k_blocks_per_split,
+    HAS_ZP: tl.constexpr,
+    ZP_BIAS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Split-K W4A16 M=1 decode GEMV reading ExLlama-shuffled [N, K/8] weights."""
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+
+    shifts = (tl.arange(0, 8) // 2) * 4 + (tl.arange(0, 8) % 2) * 16
+    shifts = tl.reshape(
+        tl.broadcast_to(shifts[None, :], (BLOCK_K // 8, 8)),
+        (BLOCK_K,),
+    )
+    shifts = tl.broadcast_to(shifts[None, :], (BLOCK_N, BLOCK_K))
+
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    k_block_start = pid_k * k_blocks_per_split
+    k_block_end = tl.minimum(k_block_start + k_blocks_per_split, tl.cdiv(K, BLOCK_K))
+
+    for k_idx in range(k_block_start, k_block_end):
+        offs_k = k_idx * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < K
+        a = tl.load(a_ptr + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+
+        offs_k8 = k_idx * (BLOCK_K // 8) + tl.arange(0, BLOCK_K // 8)
+        b_packed = tl.load(
+            b_ptr + offs_n[:, None] * K8 + offs_k8[None, :],
+            mask=mask_n[:, None] & (offs_k8[None, :] < K8),
+            other=0,
+        )
+        b = tl.interleave(b_packed, b_packed)
+        b = tl.interleave(b, b)
+        b = tl.interleave(b, b)
+        b = (b >> shifts) & 0xF
+
+        group_idx = (k_idx * BLOCK_K) // group_size
+        scales = tl.load(
+            scales_ptr + offs_n * num_groups + group_idx,
+            mask=mask_n,
+            other=1.0,
+        ).to(tl.float32)
+        if HAS_ZP:
+            zero_word = tl.load(
+                zeros_ptr + (offs_n // 8) * num_groups + group_idx,
+                mask=mask_n,
+                other=0,
+            )
+            zero = (zero_word >> (4 * (offs_n % 8))) & 0xF
+            b_f32 = (b - zero[:, None]).to(tl.float32) * scales[:, None]
+        else:
+            b_f32 = (b - ZP_BIAS).to(tl.float32) * scales[:, None]
+
+        acc += tl.sum(a[None, :] * b_f32, axis=1)
+
+    tl.atomic_add(c_fp32_ptr + offs_n, acc, mask=mask_n)
+
+
+@triton.jit
+def _gptq_w4a16_splitk_gemm_kernel(
+    a_ptr,
+    b_ptr,
+    scales_ptr,
+    zeros_ptr,
+    c_fp32_ptr,
+    M,
+    N,
+    K,
+    K8,
+    num_groups,
+    group_size,
+    k_blocks_per_split,
+    HAS_ZP: tl.constexpr,
+    ZP_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Split-K W4A16 skinny GEMM for small batch sizes (2 <= M <= 16)."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_k = tl.program_id(2)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_m_i64 = offs_m.to(tl.int64)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    shifts = (tl.arange(0, 8) // 2) * 4 + (tl.arange(0, 8) % 2) * 16
+    shifts = tl.reshape(
+        tl.broadcast_to(shifts[None, :], (BLOCK_K // 8, 8)),
+        (BLOCK_K,),
+    )
+    shifts = tl.broadcast_to(shifts[None, :], (BLOCK_N, BLOCK_K))
+
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    k_block_start = pid_k * k_blocks_per_split
+    k_block_end = tl.minimum(k_block_start + k_blocks_per_split, tl.cdiv(K, BLOCK_K))
+
+    for k_idx in range(k_block_start, k_block_end):
+        offs_k = k_idx * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < K
+        a = tl.load(
+            a_ptr + offs_m_i64[:, None] * K + offs_k[None, :],
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        )
+
+        offs_k8 = k_idx * (BLOCK_K // 8) + tl.arange(0, BLOCK_K // 8)
+        b_packed = tl.load(
+            b_ptr + offs_n[:, None] * K8 + offs_k8[None, :],
+            mask=mask_n[:, None] & (offs_k8[None, :] < K8),
+            other=0,
+        )
+        b = tl.interleave(b_packed, b_packed)
+        b = tl.interleave(b, b)
+        b = tl.interleave(b, b)
+        b = (b >> shifts) & 0xF
+
+        group_idx = (k_idx * BLOCK_K) // group_size
+        scales = tl.load(
+            scales_ptr + offs_n * num_groups + group_idx,
+            mask=mask_n,
+            other=1.0,
+        )
+        if HAS_ZP:
+            zero_word = tl.load(
+                zeros_ptr + (offs_n // 8) * num_groups + group_idx,
+                mask=mask_n,
+                other=0,
+            )
+            zero = (zero_word >> (4 * (offs_n % 8))) & 0xF
+            b = (b - zero[:, None]).to(scales.dtype) * scales[:, None]
+        else:
+            b = (b - ZP_BIAS).to(scales.dtype) * scales[:, None]
+
+        accumulator += tl.dot(a, tl.trans(b.to(a.dtype)), out_dtype=tl.float32)
+
+    c_ptrs = c_fp32_ptr + offs_m_i64[:, None] * N + offs_n[None, :]
+    tl.atomic_add(c_ptrs, accumulator, mask=mask_m[:, None] & mask_n[None, :])
+
+
+def _is_sm70_cuda(device: torch.device) -> bool:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return major == 7 and minor == 0
+
+
 def gptq_w4a16_skinny_gemm(
     input: torch.Tensor,
     qweight: torch.Tensor,
@@ -242,7 +406,7 @@ def gptq_w4a16_skinny_gemm(
     qzeros: torch.Tensor | None = None,
     zp_bias: int = 8,
 ) -> torch.Tensor:
-    """Run W4A16 GEMM from the shared HIP-skinny weight layout."""
+    """Run W4A16 GEMV/GEMM from the ExLlama-shuffled [N, K/8] weight layout."""
     if input.ndim != 2 or input.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("GPTQ skinny Triton expects a 2D fp16/bf16 input")
     input = input.contiguous()
@@ -272,10 +436,95 @@ def gptq_w4a16_skinny_gemm(
             f"expected {(n // 8, num_groups)}"
         )
 
-    tuned_config = _gfx1151_w4a16_config(m, k, n, effective_group_size)
-    num_stages = None
+    is_cuda = input.device.type == "cuda"
+    is_sm70 = _is_sm70_cuda(input.device)
+
+    # For low-concurrency decode on CUDA (especially V100 SM70 with 80 SMs),
+    # Split-K keeps all SMs saturated without writing dequantized weights to HBM.
+    if is_cuda and m == 1 and k >= 512:
+        block_n = 32 if n >= 2048 else 16
+        block_k = min(64, effective_group_size)
+        num_k_blocks = triton.cdiv(k, block_k)
+        grid_n = triton.cdiv(n, block_n)
+        target_ctas = 160 if is_sm70 else 128
+        split_k = min(16, max(1, triton.cdiv(target_ctas, grid_n)), num_k_blocks)
+        if split_k > 1:
+            k_blocks_per_split = triton.cdiv(num_k_blocks, split_k)
+            actual_splits = triton.cdiv(num_k_blocks, k_blocks_per_split)
+            out_fp32 = torch.zeros((m, n), dtype=torch.float32, device=input.device)
+            _gptq_w4a16_splitk_gemv_kernel[(grid_n, actual_splits)](
+                input,
+                qweight,
+                scales,
+                qzeros if qzeros is not None else scales,
+                out_fp32,
+                n,
+                k,
+                k8,
+                num_groups,
+                effective_group_size,
+                k_blocks_per_split,
+                HAS_ZP=qzeros is not None,
+                ZP_BIAS=zp_bias,
+                BLOCK_N=block_n,
+                BLOCK_K=block_k,
+                num_warps=4,
+                num_stages=2 if is_sm70 else 1,
+            )
+            return out_fp32.to(input.dtype)
+
+    if is_cuda and 1 < m <= 16 and k >= 512:
+        block_m = 16
+        block_n = 32
+        block_k = min(64, effective_group_size)
+        num_k_blocks = triton.cdiv(k, block_k)
+        grid_m = triton.cdiv(m, block_m)
+        grid_n = triton.cdiv(n, block_n)
+        target_ctas = 160 if is_sm70 else 128
+        split_k = min(
+            8, max(1, triton.cdiv(target_ctas, grid_m * grid_n)), num_k_blocks
+        )
+        if split_k > 1:
+            k_blocks_per_split = triton.cdiv(num_k_blocks, split_k)
+            actual_splits = triton.cdiv(num_k_blocks, k_blocks_per_split)
+            out_fp32 = torch.zeros((m, n), dtype=torch.float32, device=input.device)
+            _gptq_w4a16_splitk_gemm_kernel[(grid_m, grid_n, actual_splits)](
+                input,
+                qweight,
+                scales,
+                qzeros if qzeros is not None else scales,
+                out_fp32,
+                m,
+                n,
+                k,
+                k8,
+                num_groups,
+                effective_group_size,
+                k_blocks_per_split,
+                HAS_ZP=qzeros is not None,
+                ZP_BIAS=zp_bias,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_K=block_k,
+                num_warps=4,
+                num_stages=2 if is_sm70 else 1,
+            )
+            return out_fp32.to(input.dtype)
+
+    tuned_config = (
+        None if is_cuda else _gfx1151_w4a16_config(m, k, n, effective_group_size)
+    )
+    num_stages = 2 if is_sm70 else None
     if tuned_config is not None:
         block_m, block_n, block_k, num_warps, num_stages = tuned_config
+    elif is_sm70:
+        # V100 SM70: 96KB max shared memory, HMMA 16x16x16.
+        if m <= 32:
+            block_m, block_n, block_k, num_warps = 32, 64, 64, 4
+        elif m <= 128:
+            block_m, block_n, block_k, num_warps = 64, 64, 64, 4
+        else:
+            block_m, block_n, block_k, num_warps = 64, 128, 32, 8
     else:
         if m <= 32:
             block_m, block_n, block_k, num_warps = 32, 32, 128, 4

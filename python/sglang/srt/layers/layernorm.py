@@ -448,6 +448,14 @@ def _is_static_per_tensor_fp8_linear(quant_method, linear) -> bool:
     return False
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _is_sm70_or_older() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() < (7, 5)
+
+
 class RMSNorm(BaseFusedOp):
     # Explicit opt-in: implementations must honor use_attn_tp_group=False.
     supports_non_attn_tp_allreduce = True
@@ -546,6 +554,8 @@ class RMSNorm(BaseFusedOp):
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if _is_sm70_or_older():
+            return self.forward_native(x, residual, post_residual_addition)
         if quant_linear is None:
             quant_linear = self._quant_linear
         if x.numel() == 0:
@@ -1197,6 +1207,8 @@ class LayerNorm(BaseFusedOp):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:
+        if _is_sm70_or_older():
+            return self.forward_native(x)
         if (
             _flashinfer_layernorm_available
             and x.dtype == torch.bfloat16
@@ -1335,6 +1347,8 @@ class GemmaRMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if _is_sm70_or_older():
+            return self.forward_native(x, residual, post_residual_addition)
         return self._forward_impl(x, residual, post_residual_addition)
 
     def forward_hip(
@@ -1515,6 +1529,8 @@ class Gemma3RMSNorm(BaseFusedOp):
         return self.forward_native(x)
 
     def forward_cuda(self, x, residual: Optional[torch.Tensor] = None):
+        if _is_sm70_or_older():
+            return self.forward_native(x, residual)
         if residual is not None:
             # The decoder residual is token-major and contiguous. The fused
             # kernel updates both tensors in place: x becomes the normalized
@@ -1616,6 +1632,8 @@ class Gemma4RMSNorm(BaseFusedOp):
         return self.forward_native(x)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_sm70_or_older():
+            return self.forward_native(x)
         if x.numel() == 0:
             return x
         needs_reshape = x.dim() != 2

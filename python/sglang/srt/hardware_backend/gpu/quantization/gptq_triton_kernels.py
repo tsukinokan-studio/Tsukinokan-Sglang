@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GPTQ int4 dense linear for ROCm (no Marlin).
+"""GPTQ int4 dense linear without Marlin (ROCm and pre-SM80 CUDA such as V100 SM70).
 
 Weights are repacked once to the ExLlama-shuffled [N, K/8] layout and served
-by the Triton W4A16 GEMM in ``gptq_triton``.
+by the fused Triton W4A16 GEMV/GEMM in ``gptq_triton``.
 """
 
 from __future__ import annotations
@@ -36,17 +36,17 @@ class GPTQTritonLinearKernel:
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.quant_config.weight_bits != 4:
             raise NotImplementedError(
-                "GPTQ on ROCm without Marlin supports 4-bit weights only, "
+                "GPTQ Triton W4A16 without Marlin supports 4-bit weights only, "
                 f"got {self.quant_config.weight_bits}-bit."
             )
         if self.quant_config.desc_act:
             raise NotImplementedError(
-                "GPTQ on ROCm without Marlin does not support desc_act=True."
+                "GPTQ Triton W4A16 without Marlin does not support desc_act=True."
             )
         group_size = self.quant_config.group_size
         if group_size not in SUPPORTED_GROUP_SIZES:
             raise ValueError(
-                f"GPTQ on ROCm requires group_size in {SUPPORTED_GROUP_SIZES}, "
+                f"GPTQ Triton W4A16 requires group_size in {SUPPORTED_GROUP_SIZES}, "
                 f"got {group_size}."
             )
 

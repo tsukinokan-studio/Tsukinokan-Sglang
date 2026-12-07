@@ -155,6 +155,13 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
                     BLOCK_M, BLOCK_N = (64, 64)
                 else:
                     BLOCK_M, BLOCK_N = (32, 64)
+        elif arch.is_sm(7, 0):
+            # Volta (V100, SM70) has 96KB max shared memory per SM.
+            # Keep tiles conservative for head_dim=128 so staging fits within 96KB.
+            if Lq <= 128:
+                BLOCK_M, BLOCK_N = (64, 32)
+            else:
+                BLOCK_M, BLOCK_N = (32, 32)
         else:
             # Older architectures
             BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)

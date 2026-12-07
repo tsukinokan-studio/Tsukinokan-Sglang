@@ -722,6 +722,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         else:
             embedding_cls = VocabParallelEmbedding
         # Offload only needs this embedding's metadata: build it on meta so the
+        ple_dtype = (
+            torch.float16
+            if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8)
+            else torch.bfloat16
+        )
         # shard is never allocated on the device.
         with torch.device("meta") if offload_embedding else nullcontext():
             ngram_embedding = embedding_cls(
@@ -730,14 +735,14 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 params_dtype=(
                     torch.float8_e4m3fn
                     if _ple_table_is_fp8(config, quant_config, ngram_prefix)
-                    else torch.bfloat16
+                    else ple_dtype
                 ),
-                output_dtype=torch.bfloat16,
+                output_dtype=ple_dtype,
                 use_attn_tp_group=self.use_attn_tp_ngram,
             )
         # weight_scale stays a real device tensor.
         ngram_embedding.register_buffer(
-            "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
+            "weight_scale", torch.ones(1, dtype=ple_dtype), persistent=True
         )
         if offload_embedding and not get_memory().enable_hi_engram:
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
@@ -991,14 +996,14 @@ def _gather_ple_embedding_from_pinned_kernel(
         )
         val = tl.where(exp == 0, subnormal_val, normal_val)
         val = tl.where((exp == 15) & (mant == 7), float("nan"), val)
-        values = tl.where(sign != 0, -val, val).to(tl.bfloat16)
+        values = tl.where(sign != 0, -val, val).to(output_ptr.dtype.element_ty)
     else:
-        bf16_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+        src_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(output_ptr.dtype.element_ty))
         values = tl.load(
-            bf16_ptr + local_idx * embedding_dim + offsets,
+            src_ptr + local_idx * embedding_dim + offsets,
             mask=mask,
             other=0.0,
-        ).to(tl.bfloat16)
+        ).to(output_ptr.dtype.element_ty)
     tl.store(
         output_ptr + row_id * embedding_dim + offsets,
         tl.where(in_range, values, 0.0),
@@ -1046,11 +1051,26 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             raise NotImplementedError(
                 "PLE embedding offload requires an unquantized embedding table"
             )
-        if embedding.weight.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        if embedding.weight.dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float8_e4m3fn,
+        ):
             raise TypeError(
-                "PLE embedding offload requires bfloat16 or fp8 weights, got "
+                "PLE embedding offload requires bfloat16, float16, or fp8 weights, got "
                 f"{embedding.weight.dtype}"
             )
+        self._output_dtype = (
+            torch.float16
+            if (
+                embedding.weight.dtype == torch.float16
+                or (
+                    torch.cuda.is_available()
+                    and torch.cuda.get_device_capability()[0] < 8
+                )
+            )
+            else torch.bfloat16
+        )
         if embedding.num_added_embeddings:
             raise NotImplementedError(
                 "PLE embedding offload does not support added vocabulary rows"
@@ -1110,8 +1130,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             )
         with allocation_context, torch.inference_mode(False):
-            # The gather kernel emits bf16 rows regardless of the table dtype.
-            return torch.empty(shape, dtype=torch.bfloat16, device=device)
+            return torch.empty(shape, dtype=self._output_dtype, device=device)
 
     def gather(
         self, input_ids: torch.Tensor, out: Optional[torch.Tensor] = None
@@ -1125,9 +1144,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                     f"invalid PLE prefetch output shape: {tuple(out.shape)} != "
                     f"{expected_shape}"
                 )
-            if out.dtype != torch.bfloat16 or out.device != input_ids.device:
+            if out.dtype != self._output_dtype or out.device != input_ids.device:
                 raise ValueError(
-                    "PLE prefetch output must be bfloat16 on the id device"
+                    f"PLE prefetch output must be {self._output_dtype} on the id device"
                 )
             output = out
 
@@ -1856,10 +1875,15 @@ class Qwen4ExpLayerExtensionMixin:
                 ple_layer_index=ple_layer_index,
             )
 
+        hc_params_dtype = (
+            torch.float16
+            if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8)
+            else torch.bfloat16
+        )
         hc_config = HyperConnectionConfig(
             hc_count=self.hc_count,
             hidden_size=self.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=hc_params_dtype,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -2376,10 +2400,15 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         )
         if hasattr(self, "norm"):
             delattr(self, "norm")
+        hc_params_dtype = (
+            torch.float16
+            if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8)
+            else torch.bfloat16
+        )
         hc_config = HyperConnectionConfig(
             hc_count=self.hc_count,
             hidden_size=self.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=hc_params_dtype,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,

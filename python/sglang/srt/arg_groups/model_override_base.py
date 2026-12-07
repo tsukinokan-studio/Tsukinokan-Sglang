@@ -358,8 +358,24 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         elif is_mps():
             return "torch_native"
         else:
+            # FlashInfer (FA2) requires SM80+ (Ampere); pre-SM80 GPUs (e.g. V100 SM70) use Triton.
+            is_pre_sm80 = False
+            try:
+                import torch
+
+                if (
+                    torch.cuda.is_available()
+                    and torch.cuda.get_device_capability()[0] < 8
+                ):
+                    is_pre_sm80 = True
+            except Exception:
+                pass
             # FlashInfer does not support attention sinks.
-            if get_platform().has_flashinfer and not model_config.has_attention_sinks:
+            if (
+                not is_pre_sm80
+                and get_platform().has_flashinfer
+                and not model_config.has_attention_sinks
+            ):
                 return "flashinfer"
             return "triton"
     else:
