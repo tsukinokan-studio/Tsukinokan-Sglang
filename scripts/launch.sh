@@ -37,9 +37,25 @@ Environment:
                              passed only when non-empty and not EMPTY.
   AUTO_TOPOLOGY              0 or 1. Default: 1. When enabled, probe nvidia-smi
                              topology and auto-tune TP/attention-DP/GPU order.
-                             Pairwise NVLink uses TP=2 per island with
-                             NCCL_P2P_LEVEL=NVL; PCIe-only keeps cross-GPU P2P
-                             disabled for attention DP.
+                             Pairwise NVLink uses TP=2 per island; island_nvlink
+                             (uniform NVLink islands of size >= 3) uses
+                             TP=island_size with ATTN_DP=num_islands. Both keep
+                             NCCL_P2P_LEVEL=NVL; cross-NUMA SYS hosts also get
+                             NCCL_IB_DISABLE=1 and NCCL_MIN_NCHANNELS=4.
+                             PCIe-only keeps cross-GPU P2P disabled for
+                             attention DP.
+  PP_SIZE                    Optional pipeline-parallel size, e.g. PP_SIZE=2 or
+                             --pp-size 2. When set explicitly, the launcher does
+                             not force ATTN_DP_SIZE, enabling TP=2 + PP=2 across
+                             NVLink islands when one island cannot hold the
+                             model.
+  NCCL_IB_DISABLE            Override the NCCL InfiniBand-disable flag. Defaults
+                             to 1; user exports are preserved.
+  NCCL_MIN_NCHANNELS         Override the NCCL minimum channel count. Set to 4
+                             automatically when cross-NUMA SYS is detected.
+  NCCL_SHM_DISABLE           Override the NCCL shared-memory-disable flag. Set
+                             to 0 automatically for PCIe-only and cross-NUMA
+                             topologies; user exports are preserved.
   TP_SIZE                    Tensor-parallel size. Default: 4, or 2 when
                              AUTO_TOPOLOGY detects pairwise NVLink.
   EP_SIZE                    Expert-parallel size. Default: 4
@@ -83,6 +99,9 @@ Examples:
 
   # Automatic topology tuning (default): 4x PCIe or two NVLink pairs.
   scripts/launch.sh
+
+  # TP=2 + PP=2 across two NVLink pairs when one pair cannot hold the model.
+  scripts/launch.sh --pp-size 2
 
   # Disable topology probing and use the legacy 4-way TP profile.
   AUTO_TOPOLOGY=0 scripts/launch.sh
@@ -138,6 +157,29 @@ if [[ -n "${ATTN_DP_SIZE+x}" ]]; then
 fi
 if [[ -n "${CUDA_VISIBLE_DEVICES+x}" ]]; then
   CUDA_VISIBLE_DEVICES_EXPLICIT=1
+fi
+
+# Optional pipeline-parallel override, e.g. TP=2 + PP=2 across NVLink islands.
+PP_SIZE="${PP_SIZE:-}"
+PP_SIZE_EXPLICIT=0
+if [[ -n "$PP_SIZE" ]]; then
+  PP_SIZE_EXPLICIT=1
+fi
+PP_SIZE_FROM_ARGS=0
+prev_arg=""
+for arg in "$@"; do
+  if [[ "$prev_arg" == "--pp-size" ]]; then
+    PP_SIZE="$arg"
+    PP_SIZE_FROM_ARGS=1
+  fi
+  if [[ "$arg" == --pp-size=* ]]; then
+    PP_SIZE="${arg#--pp-size=}"
+    PP_SIZE_FROM_ARGS=1
+  fi
+  prev_arg="$arg"
+done
+if [[ -n "$PP_SIZE" ]]; then
+  require_positive_uint "PP_SIZE" "$PP_SIZE"
 fi
 
 KV_CACHE_DTYPE_EXPLICIT=0
@@ -232,11 +274,26 @@ RECOMMENDED_ATTN_DP_SIZE=""
 RECOMMENDED_EP_SIZE=""
 RECOMMENDED_CUDA_VISIBLE_DEVICES=""
 RECOMMENDED_NCCL_P2P_LEVEL=""
+RECOMMENDED_ISLAND_SIZE=""
+RECOMMENDED_NCCL_IB_DISABLE=""
+RECOMMENDED_NCCL_MIN_NCHANNELS=""
+RECOMMENDED_NCCL_SHM_DISABLE=""
+DETECTED_ISLAND_SIZE=""
+DETECTED_NVLINK_CROSS_NUMA=""
+DETECTED_NUMA_NODES=""
+DETECTED_NUMA_CROSS_PAIR_COUNT=""
 DISABLE_CUSTOM_ALL_REDUCE=1
 NCCL_P2P_LEVEL=""
 NCCL_SHM_DISABLE=""
 NCCL_P2P_DISABLE=""
 NCCL_CUMEM_ENABLE=""
+# Preserve user-exported NCCL overrides; only fill defaults for unset variables.
+USER_NCCL_IB_DISABLE="${NCCL_IB_DISABLE-}"
+USER_NCCL_MIN_NCHANNELS="${NCCL_MIN_NCHANNELS-}"
+USER_NCCL_SHM_DISABLE="${NCCL_SHM_DISABLE-}"
+NCCL_IB_DISABLE="${USER_NCCL_IB_DISABLE:-1}"
+NCCL_MIN_NCHANNELS="$USER_NCCL_MIN_NCHANNELS"
+NCCL_SHM_DISABLE="$USER_NCCL_SHM_DISABLE"
 
 if [[ "$AUTO_TOPOLOGY" == "1" ]] \
   && command -v python3 >/dev/null 2>&1 \
@@ -285,6 +342,17 @@ print(
             field(launch, "nccl_p2p_disable"),
             field(launch, "disable_custom_all_reduce"),
             str(min_sm),
+            field(nvidia_smi, "island_size"),
+            field(nvidia_smi, "nvlink_cross_numa"),
+            ",".join(
+                str(node)
+                for node in (nvidia_smi.get("numa_nodes") or [])
+                if node is not None
+            ),
+            field(launch, "nccl_ib_disable"),
+            field(launch, "nccl_min_nchannels"),
+            field(launch, "nccl_shm_disable"),
+            str(nvidia_smi.get("numa_cross_pair_count", 0)),
         ]
     )
 )
@@ -303,7 +371,14 @@ print(
         RECOMMENDED_NCCL_P2P_LEVEL \
         RECOMMENDED_NCCL_P2P_DISABLE \
         RECOMMENDED_DISABLE_CUSTOM_ALL_REDUCE \
-        DETECTED_MIN_SM <<< "$TOPOLOGY_FIELDS"
+        DETECTED_MIN_SM \
+        DETECTED_ISLAND_SIZE \
+        DETECTED_NVLINK_CROSS_NUMA \
+        DETECTED_NUMA_NODES \
+        RECOMMENDED_NCCL_IB_DISABLE \
+        RECOMMENDED_NCCL_MIN_NCHANNELS \
+        RECOMMENDED_NCCL_SHM_DISABLE \
+        DETECTED_NUMA_CROSS_PAIR_COUNT <<< "$TOPOLOGY_FIELDS"
     fi
   fi
 
@@ -313,11 +388,21 @@ print(
 fi
 
 case "$TOPOLOGY_MODE" in
-  pairwise_nvlink)
+  pairwise_nvlink|island_nvlink|multi_island_nvlink)
+    ISLAND_SIZE="${DETECTED_ISLAND_SIZE:-}"
+    if [[ -z "$ISLAND_SIZE" ]]; then
+      if [[ "$TOPOLOGY_MODE" == "pairwise_nvlink" ]]; then
+        ISLAND_SIZE=2
+      else
+        ISLAND_SIZE="$TP_SIZE"
+      fi
+    fi
     if [[ "$TP_SIZE_EXPLICIT" -eq 0 && "$ATTN_DP_SIZE_EXPLICIT" -eq 0 ]] \
       && [[ -n "$RECOMMENDED_TP_SIZE" && -n "$RECOMMENDED_ATTN_DP_SIZE" ]]; then
       TP_SIZE="$RECOMMENDED_TP_SIZE"
-      ATTN_DP_SIZE="$RECOMMENDED_ATTN_DP_SIZE"
+      if [[ -z "$PP_SIZE" ]]; then
+        ATTN_DP_SIZE="$RECOMMENDED_ATTN_DP_SIZE"
+      fi
       if [[ "$EP_SIZE_EXPLICIT" -eq 0 ]]; then
         EP_SIZE="${RECOMMENDED_EP_SIZE:-4}"
       fi
@@ -326,13 +411,16 @@ case "$TOPOLOGY_MODE" in
       fi
     fi
     NCCL_P2P_LEVEL="${RECOMMENDED_NCCL_P2P_LEVEL:-NVL}"
-    if (( TP_SIZE <= 2 )); then
+    if (( TP_SIZE <= ISLAND_SIZE )); then
       DISABLE_CUSTOM_ALL_REDUCE=0
     else
       DISABLE_CUSTOM_ALL_REDUCE=1
     fi
-    printf 'AUTO_TOPOLOGY: pairwise NVLink; TP=%s ATTN_DP=%s EP=%s CUDA_VISIBLE_DEVICES=%s NCCL_P2P_LEVEL=%s\n' \
-      "$TP_SIZE" "$ATTN_DP_SIZE" "$EP_SIZE" "$CUDA_VISIBLE_DEVICES" "$NCCL_P2P_LEVEL" >&2
+    printf 'AUTO_TOPOLOGY: %s NVLink; TP=%s ATTN_DP=%s EP=%s island_size=%s CUDA_VISIBLE_DEVICES=%s NCCL_P2P_LEVEL=%s\n' \
+      "$TOPOLOGY_MODE" "$TP_SIZE" "$ATTN_DP_SIZE" "$EP_SIZE" "$ISLAND_SIZE" "$CUDA_VISIBLE_DEVICES" "$NCCL_P2P_LEVEL" >&2
+    if [[ -n "$PP_SIZE" ]]; then
+      printf 'AUTO_TOPOLOGY: explicit PP_SIZE=%s; keeping ATTN_DP_SIZE=%s (no forced attention DP)\n' "$PP_SIZE" "$ATTN_DP_SIZE" >&2
+    fi
     ;;
   full_nvlink)
     DISABLE_CUSTOM_ALL_REDUCE=0
@@ -352,12 +440,37 @@ case "$TOPOLOGY_MODE" in
     ;;
 esac
 
-if [[ "$TOPOLOGY_MODE" != "pairwise_nvlink" && "$TOPOLOGY_MODE" != "full_nvlink" ]] \
-  && (( ATTN_DP_SIZE > 1 )); then
+# Cross-NUMA SYS tuning for single-node multi-GPU hosts; user exports win.
+CROSS_NUMA_DETECTED=0
+if [[ "$DETECTED_NVLINK_CROSS_NUMA" == "1" ]] \
+  || { [[ "$DETECTED_NUMA_CROSS_PAIR_COUNT" =~ ^[0-9]+$ ]] && (( DETECTED_NUMA_CROSS_PAIR_COUNT > 0 )); }; then
+  CROSS_NUMA_DETECTED=1
+fi
+if (( CROSS_NUMA_DETECTED )); then
+  if [[ -z "$USER_NCCL_IB_DISABLE" ]]; then
+    NCCL_IB_DISABLE="${RECOMMENDED_NCCL_IB_DISABLE:-1}"
+  fi
+  if [[ -z "$USER_NCCL_MIN_NCHANNELS" ]]; then
+    NCCL_MIN_NCHANNELS="${RECOMMENDED_NCCL_MIN_NCHANNELS:-4}"
+  fi
+  if [[ -z "$USER_NCCL_SHM_DISABLE" ]]; then
+    NCCL_SHM_DISABLE="${RECOMMENDED_NCCL_SHM_DISABLE:-0}"
+  fi
+  if [[ -n "$DETECTED_NUMA_NODES" ]]; then
+    printf 'AUTO_TOPOLOGY: cross-NUMA SYS detected (NUMA nodes: %s); consider numactl --cpunodebind/--membind per NVLink island\n' "$DETECTED_NUMA_NODES" >&2
+  else
+    printf 'AUTO_TOPOLOGY: cross-NUMA SYS detected; NCCL_IB_DISABLE=%s NCCL_MIN_NCHANNELS=%s NCCL_SHM_DISABLE=%s\n' \
+      "$NCCL_IB_DISABLE" "$NCCL_MIN_NCHANNELS" "$NCCL_SHM_DISABLE" >&2
+  fi
+fi
+
+if [[ "$TOPOLOGY_MODE" != "pairwise_nvlink" && "$TOPOLOGY_MODE" != "full_nvlink"   && "$TOPOLOGY_MODE" != "island_nvlink" && "$TOPOLOGY_MODE" != "multi_island_nvlink" ]]   && (( ATTN_DP_SIZE > 1 )); then
   NCCL_P2P_DISABLE=1
   NCCL_CUMEM_ENABLE=0
-  printf 'ATTN_DP_SIZE=%s: setting NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0\n' "$ATTN_DP_SIZE" >&2
+  printf 'ATTN_DP_SIZE=%s: setting NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0
+' "$ATTN_DP_SIZE" >&2
 fi
+
 if [[ ! -d "$MODEL_DIR" ]]; then
   printf 'MODEL_DIR does not exist: %s\n' "$MODEL_DIR" >&2
   exit 1
@@ -374,7 +487,7 @@ if [[ -n "${DETECTED_MIN_SM:-}" && "$DETECTED_MIN_SM" =~ ^[0-9]+$ ]] && (( DETEC
   EXTRA_SM_ARGS+=(--dtype float16)
   MAMBA_SSM_DTYPE="float16"
   if [[ "$KV_CACHE_DTYPE_EXPLICIT" -eq 0 ]]; then
-    KV_CACHE_DTYPE="float16"
+    KV_CACHE_DTYPE="auto"
   fi
   if [[ "$CUDA_GRAPH_MAX_BS_PREFILL_EXPLICIT" -eq 0 ]]; then
     CUDA_GRAPH_MAX_BS_PREFILL=512
@@ -418,6 +531,10 @@ if [[ -n "$TOOL_CALL_PARSER" && "$TOOL_CALL_PARSER" != "none" ]]; then
   SERVER_ARGS+=(--tool-call-parser "$TOOL_CALL_PARSER")
 fi
 
+if (( PP_SIZE_EXPLICIT )) && [[ "$PP_SIZE_FROM_ARGS" -eq 0 ]]; then
+  SERVER_ARGS+=(--pp-size "$PP_SIZE")
+fi
+
 if [[ -n "$API_KEY" && "$API_KEY" != "EMPTY" ]]; then
   SERVER_ARGS+=(--api-key "$API_KEY")
 fi
@@ -456,10 +573,19 @@ DOCKER_ARGS=(
   --restart=unless-stopped
   -e "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
   -e "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
-  -e "NCCL_IB_DISABLE=1"
   -v "${MODEL_DIR}:/models:ro"
   -v "${CACHE_DIR}:/root/.cache"
 )
+
+if [[ -n "$NCCL_IB_DISABLE" ]]; then
+  export NCCL_IB_DISABLE
+  DOCKER_ARGS+=(-e "NCCL_IB_DISABLE=${NCCL_IB_DISABLE}")
+fi
+
+if [[ -n "$NCCL_MIN_NCHANNELS" ]]; then
+  export NCCL_MIN_NCHANNELS
+  DOCKER_ARGS+=(-e "NCCL_MIN_NCHANNELS=${NCCL_MIN_NCHANNELS}")
+fi
 
 if [[ -n "$NCCL_P2P_LEVEL" ]]; then
   export NCCL_P2P_LEVEL
