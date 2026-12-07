@@ -65,9 +65,9 @@
 
 ---
 
-## 为什么必须开启 `--tp 4 --ep 4`
+## 部署指南
 
-`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` 单个 MoE 专家的 `moe_intermediate_size = 512`，而 AutoRound 量化分组 `group_size = 128`。若仅开 `TP=4` 而不开专家并行（EP），每卡专家维度会被切为 `512 / 4 = 128`，刚好撞上单组边界导致 Marlin INT4 `down_proj` 反量化损坏并输出乱码。开启 **`--tp 4 --ep 4`** 后每卡保留 64 颗完整专家，推理 100% 连贯且吞吐最高。
+完整部署说明请参阅官方 [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南](https://tsukinokan-sglang.tsukinokan.com/)。
 
 ---
 
