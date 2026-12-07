@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   ArrowRight,
   BookOpen,
   Check,
@@ -13,11 +14,16 @@ import {
 import { LANGUAGES, Lang, UI_STRINGS } from "./data/i18n";
 import {
   BLOG_POSTS,
+  BranchReleaseInfo,
+  BuildBranch,
   CudaVersion,
+  DEFAULT_BRANCH_RELEASES,
+  DEPLOY_GUIDE,
+  DEPLOY_GUIDE_SLUG,
   DeployMode,
   DOC_SECTIONS,
-  RELEASE_VERSION,
   buildInstallCommand,
+  getLocalizedCode,
 } from "./data/siteData";
 
 type Tab = "home" | "doc" | "blog";
@@ -152,12 +158,126 @@ function CodeBlock({
   );
 }
 
-function BlogView({
+function GuideView({
   contentIsZh,
   strings,
+  onBack,
 }: {
   contentIsZh: boolean;
   strings: (typeof UI_STRINGS)[Lang];
+  onBack: () => void;
+}) {
+  return (
+    <main className="container guide-layout">
+      <section className="guide-intro" aria-labelledby="guide-title">
+        <button type="button" className="guide-back-btn" onClick={onBack}>
+          <ArrowLeft size={14} />
+          {contentIsZh ? "返回部署指南" : "Back to Docs"}
+        </button>
+        <div className="hero-eyebrow">
+          <span className="eyebrow-dot" />
+          TSUKINOKAN STUDIO · DEPLOYMENT GUIDE
+        </div>
+        <h1 id="guide-title" className="guide-title">
+          {contentIsZh ? DEPLOY_GUIDE.titleZh : DEPLOY_GUIDE.titleEn}
+        </h1>
+        <p className="guide-subtitle">
+          {contentIsZh ? DEPLOY_GUIDE.subtitleZh : DEPLOY_GUIDE.subtitleEn}
+        </p>
+      </section>
+
+      {DEPLOY_GUIDE.sections.map((sec) => (
+        <article key={sec.id} id={sec.id} className="doc-card guide-section">
+          <h2>{contentIsZh ? sec.titleZh : sec.titleEn}</h2>
+          {(contentIsZh ? sec.bodyZh : sec.bodyEn).map((para, idx) => (
+            <p key={idx}>{para}</p>
+          ))}
+          {sec.link && (
+            <div className="guide-link-row">
+              <a
+                className="doc-link-btn"
+                href={sec.link.href}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {contentIsZh ? sec.link.labelZh : sec.link.labelEn}
+                <ArrowRight size={15} />
+              </a>
+            </div>
+          )}
+          {sec.codes?.map((code) => (
+            <CodeBlock
+              key={contentIsZh ? code.titleZh : code.titleEn}
+              text={contentIsZh ? code.codeZh : code.codeEn}
+              title={contentIsZh ? code.titleZh : code.titleEn}
+              copyLabel={strings.copy}
+              copiedLabel={strings.copied}
+            />
+          ))}
+        </article>
+      ))}
+
+      <AdBanner label={strings.adLabel} slotKey="guide-bottom" />
+    </main>
+  );
+}
+
+function DocArticleView({
+  section,
+  contentIsZh,
+  strings,
+  onBack,
+}: {
+  section: (typeof DOC_SECTIONS)[number];
+  contentIsZh: boolean;
+  strings: (typeof UI_STRINGS)[Lang];
+  onBack: () => void;
+}) {
+  const secCode = getLocalizedCode(section, contentIsZh);
+
+  return (
+    <main className="container guide-layout">
+      <section className="guide-intro" aria-labelledby="doc-article-title">
+        <button type="button" className="guide-back-btn" onClick={onBack}>
+          <ArrowLeft size={14} />
+          {contentIsZh ? "返回全部文档" : "Back to Docs"}
+        </button>
+        <div className="hero-eyebrow">
+          <span className="eyebrow-dot" />
+          {`TSUKINOKAN STUDIO · #doc/${section.id}`}
+        </div>
+        <h1 id="doc-article-title" className="guide-title">
+          {contentIsZh ? section.titleZh : section.titleEn}
+        </h1>
+      </section>
+
+      <article className="doc-card guide-section">
+        {(contentIsZh ? section.bodyZh : section.bodyEn).map((para, idx) => (
+          <p key={idx}>{para}</p>
+        ))}
+        {secCode && (
+          <CodeBlock
+            text={secCode}
+            title={strings.runCmd}
+            copyLabel={strings.copy}
+            copiedLabel={strings.copied}
+          />
+        )}
+      </article>
+
+      <AdBanner label={strings.adLabel} slotKey="doc-article-bottom" />
+    </main>
+  );
+}
+
+function BlogView({
+  contentIsZh,
+  strings,
+  onOpenGuide,
+}: {
+  contentIsZh: boolean;
+  strings: (typeof UI_STRINGS)[Lang];
+  onOpenGuide: (slug: string) => void;
 }) {
   return (
     <main className="container blog-layout">
@@ -177,6 +297,7 @@ function BlogView({
       <div className="blog-post-list">
         {BLOG_POSTS.map((post) => {
           const highlights = contentIsZh ? post.highlightsZh : post.highlightsEn;
+          const postCode = getLocalizedCode(post, contentIsZh);
 
           return (
             <article className="blog-card" key={post.slug}>
@@ -195,8 +316,20 @@ function BlogView({
                   <li key={highlight}>{highlight}</li>
                 ))}
               </ul>
+              {post.guideSlug && (
+                <div className="blog-guide-row">
+                  <button
+                    type="button"
+                    className="doc-link-btn"
+                    onClick={() => post.guideSlug && onOpenGuide(post.guideSlug)}
+                  >
+                    {contentIsZh ? "阅读完整部署指南" : "Read full deployment guide"}
+                    <ArrowRight size={15} />
+                  </button>
+                </div>
+              )}
               {post.link && (
-                <p style={{ marginBottom: post.code ? "14px" : 0 }}>
+                <p style={{ marginBottom: postCode ? "14px" : 0 }}>
                   <a
                     className="doc-link-btn"
                     href={post.link.href}
@@ -208,9 +341,9 @@ function BlogView({
                   </a>
                 </p>
               )}
-              {post.code && (
+              {postCode && (
                 <CodeBlock
-                  text={post.code}
+                  text={postCode}
                   title={strings.launchCmd}
                   copyLabel={strings.copy}
                   copiedLabel={strings.copied}
@@ -226,13 +359,61 @@ function BlogView({
   );
 }
 
+function getInitialRoute(): { tab: Tab; slug: string | null } {
+  try {
+    const h = window.location.hash.replace(/^#\/?/, "").toLowerCase();
+    const slash = h.indexOf("/");
+    const head = slash === -1 ? h : h.slice(0, slash);
+    const slug = slash === -1 ? null : h.slice(slash + 1);
+    if (head === "doc" || head === "blog") {
+      const validSlug =
+        slug === DEPLOY_GUIDE_SLUG || DOC_SECTIONS.some((s) => s.id === slug)
+          ? slug
+          : null;
+      return { tab: head, slug: validSlug };
+    }
+  } catch {
+    // Ignore location access errors.
+  }
+  return { tab: "home", slug: null };
+}
+
 export default function App() {
-  const [tab, setTab] = useState<Tab>("home");
+  const [tab, setTab] = useState<Tab>(() => getInitialRoute().tab);
+  const [guideSlug, setGuideSlug] = useState<string | null>(
+    () => getInitialRoute().slug
+  );
   const [lang, setLang] = useState<Lang>(getStoredLang);
   const [theme, setTheme] = useState<Theme>(getStoredTheme);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const languageMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    try {
+      const targetHash =
+        tab === "home"
+          ? ""
+          : guideSlug
+            ? `#${tab}/${guideSlug}`
+            : `#${tab}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, "", targetHash || window.location.pathname + window.location.search);
+      }
+    } catch {
+      // Ignore history errors.
+    }
+  }, [tab, guideSlug]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = getInitialRoute();
+      setTab(next.tab);
+      setGuideSlug(next.slug);
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
 
   useEffect(() => {
     const updateHeader = () => setScrolled(window.scrollY > 24);
@@ -282,12 +463,69 @@ export default function App() {
     };
   }, [languageOpen]);
 
+  const [build, setBuild] = useState<BuildBranch>("main");
   const [deploy, setDeploy] = useState<DeployMode>("uv");
   const [cuda, setCuda] = useState<CudaVersion>("cu130");
+  const [branchReleases, setBranchReleases] = useState<
+    Record<BuildBranch, BranchReleaseInfo>
+  >(DEFAULT_BRANCH_RELEASES);
 
+  useEffect(() => {
+    let cancelled = false;
+    fetch(
+      "https://api.github.com/repos/tsukinokan-studio/Tsukinokan-Sglang/releases?per_page=20"
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((items) => {
+        if (cancelled || !Array.isArray(items)) return;
+        const next: Record<BuildBranch, BranchReleaseInfo> = {
+          ...DEFAULT_BRANCH_RELEASES,
+        };
+        const findRelease = (pred: (tag: string, pre: boolean) => boolean) => {
+          for (const rel of items) {
+            const tag = typeof rel?.tag_name === "string" ? rel.tag_name : "";
+            const pre = Boolean(rel?.prerelease);
+            if (!tag || !pred(tag, pre)) continue;
+            const whlAsset = Array.isArray(rel.assets)
+              ? rel.assets.find(
+                  (a: { name?: string; browser_download_url?: string }) =>
+                    typeof a?.name === "string" && a.name.endsWith(".whl")
+                )
+              : null;
+            if (whlAsset?.browser_download_url) {
+              return { tag, whlUrl: whlAsset.browser_download_url as string };
+            }
+          }
+          return null;
+        };
+        const mainRel = findRelease(
+          (tag, pre) => !pre && !tag.includes("-dev") && !tag.includes("-v100")
+        );
+        const devRel = findRelease((tag) => tag.includes("-dev"));
+        const v100Rel = findRelease((tag) => tag.includes("-v100"));
+        if (mainRel) next.main = mainRel;
+        if (devRel) next.dev = devRel;
+        if (v100Rel) next.v100 = v100Rel;
+        setBranchReleases(next);
+      })
+      .catch(() => {
+        // Keep static fallback release info when offline or rate-limited.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const activeRelease = branchReleases[build];
   const command = useMemo(
-    () => buildInstallCommand({ deploy, cuda }),
-    [deploy, cuda]
+    () =>
+      buildInstallCommand({
+        deploy,
+        cuda,
+        build,
+        whlUrl: activeRelease.whlUrl,
+      }),
+    [deploy, cuda, build, activeRelease.whlUrl]
   );
 
   const isPythonPkg = deploy === "uv" || deploy === "pip";
@@ -306,6 +544,18 @@ export default function App() {
     }
   };
 
+  const gotoTab = (nextTab: Tab) => {
+    setGuideSlug(null);
+    setTab(nextTab);
+    scrollToTop();
+  };
+
+  const openGuide = (slug: string) => {
+    setGuideSlug(slug);
+    setTab("doc");
+    scrollToTop();
+  };
+
   return (
     <div>
       <header className={`site-header ${scrolled ? "is-scrolled" : "is-top"}`}>
@@ -313,7 +563,7 @@ export default function App() {
           <button
             type="button"
             className="brand"
-            onClick={() => setTab("home")}
+            onClick={() => gotoTab("home")}
             aria-label="TSUKINOKAN home"
           >
             <BrandMark />
@@ -328,7 +578,7 @@ export default function App() {
               type="button"
               className={`nav-btn ${tab === "home" ? "active" : ""}`}
               aria-current={tab === "home" ? "page" : undefined}
-              onClick={() => setTab("home")}
+              onClick={() => gotoTab("home")}
             >
               {t.navHome}
             </button>
@@ -336,7 +586,7 @@ export default function App() {
               type="button"
               className={`nav-btn nav-doc-btn ${tab === "doc" ? "active" : ""}`}
               aria-current={tab === "doc" ? "page" : undefined}
-              onClick={() => setTab("doc")}
+              onClick={() => gotoTab("doc")}
             >
               <BookOpen size={15} />
               {t.navDoc}
@@ -345,7 +595,7 @@ export default function App() {
               type="button"
               className={`nav-btn nav-blog-btn ${tab === "blog" ? "active" : ""}`}
               aria-current={tab === "blog" ? "page" : undefined}
-              onClick={() => setTab("blog")}
+              onClick={() => gotoTab("blog")}
             >
               <Newspaper size={15} />
               {t.navBlog}
@@ -446,7 +696,7 @@ export default function App() {
                 <button
                   type="button"
                   className="doc-link-btn"
-                  onClick={() => setTab("doc")}
+                  onClick={() => gotoTab("doc")}
                 >
                   {t.viewDocs} <ArrowRight size={15} />
                 </button>
@@ -454,11 +704,51 @@ export default function App() {
 
               <div className="selector-card">
                 <div className="selector-row">
+                  <span className="selector-label">Build</span>
+                  <div className="pill-group">
+                    {(
+                      [
+                        ["main", "main"],
+                        ["dev", "dev (Qwen4)"],
+                        ["v100", "v100 (SM70)"],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`pill-btn ${build === key ? "active" : ""}`}
+                        onClick={() => setBuild(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="selector-row">
+                  <span className="selector-label">Platform</span>
+                  <div className="pill-group">
+                    <button type="button" className="pill-btn active">
+                      CUDA
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      disabled
+                      style={{ opacity: 0.45, cursor: "not-allowed" }}
+                      title="Coming soon"
+                    >
+                      ROCm (Soon)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="selector-row">
                   <span className="selector-label">{t.pkgLabel}</span>
                   <div className="pill-group">
                     {(
                       [
-                        ["uv", `Python (uv) · ${RELEASE_VERSION}`],
+                        ["uv", `Python (uv) · ${activeRelease.tag}`],
                         ["pip", "Python (pip)"],
                         ["docker", "Docker"],
                         ["script", "launch.sh"],
@@ -501,6 +791,17 @@ export default function App() {
                 )}
 
                 <div className="command-divider" />
+                <p
+                  style={{
+                    margin: "0 0 10px",
+                    fontSize: "0.86rem",
+                    opacity: 0.85,
+                  }}
+                >
+                  {contentIsZh
+                    ? "提示：当前 Qwen4 模型请使用 dev 分支（Build 选择 dev / -b dev / :dev 镜像）。"
+                    : "Note: Qwen4 currently requires the dev branch (select Build: dev / -b dev / :dev image)."}
+                </p>
                 <CodeBlock
                   text={command}
                   title={t.runCmd}
@@ -550,6 +851,21 @@ export default function App() {
             <AdBanner label={t.adLabel} slotKey="home-mid" />
           </div>
         </main>
+      ) : tab === "doc" && guideSlug === DEPLOY_GUIDE_SLUG ? (
+        <GuideView
+          contentIsZh={contentIsZh}
+          strings={t}
+          onBack={() => gotoTab("doc")}
+        />
+      ) : tab === "doc" &&
+        guideSlug &&
+        DOC_SECTIONS.some((s) => s.id === guideSlug) ? (
+        <DocArticleView
+          section={DOC_SECTIONS.find((s) => s.id === guideSlug)!}
+          contentIsZh={contentIsZh}
+          strings={t}
+          onBack={() => gotoTab("doc")}
+        />
       ) : tab === "doc" ? (
         <main className="container docs-layout">
           <aside className="docs-sidebar">
@@ -569,27 +885,60 @@ export default function App() {
           </aside>
 
           <div className="docs-content">
-            {DOC_SECTIONS.map((sec) => (
-              <article key={sec.id} id={sec.id} className="doc-card">
-                <h2>{contentIsZh ? sec.titleZh : sec.titleEn}</h2>
-                {(contentIsZh ? sec.bodyZh : sec.bodyEn).map((para, idx) => (
-                  <p key={idx}>{para}</p>
-                ))}
-                {sec.code && (
-                  <CodeBlock
-                    text={sec.code}
-                    title={t.runCmd}
-                    copyLabel={t.copy}
-                    copiedLabel={t.copied}
-                  />
-                )}
-              </article>
-            ))}
+            <div className="guide-entry">
+              <button
+                type="button"
+                className="doc-link-btn"
+                onClick={() => openGuide(DEPLOY_GUIDE_SLUG)}
+              >
+                {contentIsZh
+                  ? "阅读 Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 完整部署指南"
+                  : "Read the full Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE Deployment Guide"}
+                <ArrowRight size={15} />
+              </button>
+            </div>
+            {DOC_SECTIONS.map((sec) => {
+              const secCode = getLocalizedCode(sec, contentIsZh);
+
+              return (
+                <article key={sec.id} id={sec.id} className="doc-card">
+                  <div className="guide-link-row" style={{ marginTop: 0, marginBottom: 8 }}>
+                    <a
+                      className="doc-link-btn"
+                      href={`#doc/${sec.id}`}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        openGuide(sec.id);
+                      }}
+                    >
+                      {`#doc/${sec.id}`}
+                      <ArrowRight size={14} />
+                    </a>
+                  </div>
+                  <h2>{contentIsZh ? sec.titleZh : sec.titleEn}</h2>
+                  {(contentIsZh ? sec.bodyZh : sec.bodyEn).map((para, idx) => (
+                    <p key={idx}>{para}</p>
+                  ))}
+                  {secCode && (
+                    <CodeBlock
+                      text={secCode}
+                      title={t.runCmd}
+                      copyLabel={t.copy}
+                      copiedLabel={t.copied}
+                    />
+                  )}
+                </article>
+              );
+            })}
             <AdBanner label={t.adLabel} slotKey="doc-bottom" />
           </div>
         </main>
       ) : (
-        <BlogView contentIsZh={contentIsZh} strings={t} />
+        <BlogView
+          contentIsZh={contentIsZh}
+          strings={t}
+          onOpenGuide={openGuide}
+        />
       )}
 
       <footer className="site-footer">
@@ -624,19 +973,13 @@ export default function App() {
               <h2>{contentIsZh ? "项目" : "Project"}</h2>
               <button
                 type="button"
-                onClick={() => {
-                  setTab("doc");
-                  scrollToTop();
-                }}
+                onClick={() => gotoTab("doc")}
               >
                 {t.navDoc}
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setTab("blog");
-                  scrollToTop();
-                }}
+                onClick={() => gotoTab("blog")}
               >
                 {t.navBlog}
               </button>

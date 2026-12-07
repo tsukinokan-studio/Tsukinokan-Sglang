@@ -83,13 +83,11 @@
 
 ## Prefill CUDA Graph ポリシー（`v0.0.6+`）
 
-Tsukinokan-Sglang はデフォルトで **Prefill CUDA Graph を無効化し、Decode CUDA Graph のみを維持** します。上流 SGLang のデフォルト `breakable` プリフィルグラフは `bs=4..4096` の約 50 バケットをキャプチャするため、`< SM89` GPU で `--mem-fraction-static` や長文コンテキストを併用すると `cuGraphInstantiateWithFlags` 時に CUDA ドライバ側のノードメモリが枯渇しやすくなります。
+Tsukinokan-Sglang はデフォルトで **Prefill CUDA Graph を無効化し、Decode CUDA Graph のみを維持** します（詳細は [Prefill CUDA Graph メモリポリシー](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph) を参照）。上流のデフォルト `breakable` プリフィルグラフは約 50 バケット（`bs=4..4096`）をキャプチャするため、`< SM89` GPU では `cuGraphInstantiateWithFlags` 時にドライバメモリが枯渇しやすくなります。
 
-- **デフォルト動作**：Decode CUDA Graph は **有効**、Prefill CUDA Graph は **無効**（Prefill は計算律速のためスループットへの影響は軽微で、約 1–2GB 以上のメモリを節約できます）。
-- **手動有効化とバケット制限**（大容量 VRAM / 短プロンプト高並列向け）：
-  - `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（または `--cuda-graph-bs-prefill 16 64 256 1024`）
-  - または環境変数 `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1` を指定して既定バケットを有効化。
-- **注意**：旧イメージや上流イメージで同様のエラーが出た場合は `--disable-prefill-cuda-graph` を使用してください。Decode 性能が大きく落ちるため **`--disable-cuda-graph` は使用しないでください**。
+- **デフォルト動作**：Decode CUDA Graph **有効**、Prefill CUDA Graph **無効**。
+- **手動有効化とバケット制限**：`--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（または `--cuda-graph-bs-prefill 16 64 256 1024`、あるいは `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1`）。
+- **旧イメージ・上流イメージ**：`--disable-prefill-cuda-graph` を使用し、**`--disable-cuda-graph` は使用しないでください**。
 
 ---
 
@@ -123,6 +121,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**：`< SM89` 最適化（FP8 PLE ビットデコード、融合 QSA paged decode、IEEE FP8 E4M3FN、トポロジー自動最適化）+ 公式サイト（`website/`、<https://tsukinokan-sglang.tsukinokan.com/> へ自動デプロイ）（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest` を自動ビルド）
 - **`dev`**：Qwen4・Day-0 モデル対応ブランチ（上流 `qwen4` ベース + SM86 パッチ、`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev` を自動ビルド）
-- **`v100`**：Tesla V100（SM70）向けブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド）— **実験的 / 実機 V100 での十分なテスト未完了**
+- **`v100`**：Tesla V100（SM70）先行対応ブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド；`dev` と同様の先行開発スタイルで `main` + SM70 FP16 / Triton Split-K W4A16 パッチを統合、Day-0 新モデルベースは含まず；実機 V100 での十分なテストは未完了）
 
 > **アップストリームと Fork ネットワークについて：** 本リポジトリは [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）をベースにしており、引き続き上流の変更を追従しています。GitHub の Fork ネットワークに属していないのは、リポジトリ作成時に Fork ボタンから作成し忘れたためであり意図的なものではありません。すでにパッケージやリリースが稼働しているため、このまま維持しています。

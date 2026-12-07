@@ -83,13 +83,11 @@
 
 ## Prefill CUDA Graph 策略（`v0.0.6+`）
 
-Tsukinokan-Sglang 默认**关闭 Prefill CUDA Graph 捕获，并完整保留 Decode CUDA Graph 加速**。上游 SGLang 默认开启的 `breakable` 分段 Prefill 图会捕获从 `bs=4` 到 `4096` 共约 50 档图，在 `< SM89` 显卡配合 `--mem-fraction-static` 或长上下文时，极易在 `cuGraphInstantiateWithFlags` 阶段耗尽 CUDA 驱动内核节点显存。
+Tsukinokan-Sglang 默认**关闭 Prefill CUDA Graph 捕获，并完整保留 Decode CUDA Graph 加速**（详见 [Prefill CUDA Graph 显存策略文档](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph)）。上游默认的 `breakable` 分段 Prefill 图会捕获约 50 档（`bs=4..4096`），在 `< SM89` 显卡上易在 `cuGraphInstantiateWithFlags` 阶段耗尽驱动显存。
 
-- **默认行为**：Decode CUDA Graph **开启**，Prefill CUDA Graph **关闭**（Prefill 属于计算密集型，关闭几乎不影响吞吐，且可省下约 1–2GB+ 驱动/图显存）。
-- **高级用户手动开启并限档**（大显存 / 短 prompt 高并发场景）：
-  - `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（或指定少量档位 `--cuda-graph-bs-prefill 16 64 256 1024`）
-  - 或设置环境变量 `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1` 全量开启默认档位。
-- **注意**：若在旧镜像或上游镜像遇到类似报错，请使用 `--disable-prefill-cuda-graph`，**切勿使用 `--disable-cuda-graph`**（否则会连带关闭 Decode CUDA Graph，导致生成速度大幅下降）。
+- **默认行为**：Decode CUDA Graph **开启**，Prefill CUDA Graph **关闭**。
+- **手动开启并限档**：`--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（或 `--cuda-graph-bs-prefill 16 64 256 1024`，或设置 `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1`）。
+- **旧镜像/上游镜像**：请使用 `--disable-prefill-cuda-graph`，**切勿使用 `--disable-cuda-graph`**。
 
 ---
 
@@ -123,6 +121,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**：`< SM89` 优化（FP8 PLE 位级解码、融合 QSA paged decode、IEEE FP8 E4M3FN、拓扑自适应）+ 项目官网（`website/`，自动部署至 <https://tsukinokan-sglang.tsukinokan.com/>）（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`）
 - **`dev`**：Qwen4 与 Day-0 新模型预览分支（基于上游 `qwen4` 基础镜像 + SM86 补丁，自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`）
-- **`v100`**：Tesla V100（SM70）适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`）—— **实验性 / 尚未在真实 V100 硬件上充分测试**
+- **`v100`**：Tesla V100（SM70）抢先适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`；按 `dev` 同款快速迭代方式跟进 `main` + SM70 FP16 / Triton Split-K W4A16 补丁，仅不含 Day-0 新模型基座；尚未在真实 V100 硬件上充分测试）
 
 > **关于上游与 Fork 网络的说明：** 本仓库基于 [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）构建并持续跟进上游主线。未出现在 GitHub 官方 Fork 网络中只是建库时忘记通过 Fork 按钮创建，并非故意脱离；由于镜像包和发布流水线已上线，便直接沿用当前仓库了。

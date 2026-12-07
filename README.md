@@ -83,13 +83,11 @@ On `main`, topology auto-tuning is merged directly into the branch: `scripts/pre
 
 ## Prefill CUDA Graph Policy (`v0.0.6+`)
 
-By default, Tsukinokan-Sglang **disables Prefill CUDA Graph capture while keeping Decode CUDA Graph enabled**. Upstream SGLang's default `breakable` prefill backend captures ~50 piecewise buckets (`bs=4..4096`), which can exhaust CUDA driver kernel-node memory (`cuGraphInstantiateWithFlags`) on `< SM89` GPUs when `--mem-fraction-static` or long contexts are used.
+By default, Tsukinokan-Sglang **disables Prefill CUDA Graph capture while keeping Decode CUDA Graph enabled** (see the [Prefill CUDA Graph Memory Policy doc](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph)). Upstream's default `breakable` prefill backend captures ~50 buckets (`bs=4..4096`), which can exhaust `cuGraphInstantiateWithFlags` driver memory on `< SM89` GPUs.
 
-- **Default**: Decode CUDA Graph is **on**, Prefill CUDA Graph is **off** (minimal impact on compute-bound prefill throughput, saves ~1–2 GB+ driver/graph memory).
-- **Opt-in with bucket limits** (for large-VRAM GPUs / short-prompt workloads):
-  - `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512` (or `--cuda-graph-bs-prefill 16 64 256 1024`)
-  - Or set `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1` to enable all default prefill buckets.
-- **Warning**: Do **not** pass `--disable-cuda-graph` to work around prefill OOM on older/upstream images—use `--disable-prefill-cuda-graph` so Decode CUDA Graph acceleration stays active.
+- **Default**: Decode CUDA Graph **on**, Prefill CUDA Graph **off**.
+- **Opt-in with bucket limits**: `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512` (or `--cuda-graph-bs-prefill 16 64 256 1024`, or `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1`).
+- **Older/upstream images**: use `--disable-prefill-cuda-graph` (**never** `--disable-cuda-graph`).
 
 ---
 
@@ -123,6 +121,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**: `< SM89` optimizations (FP8 PLE bitwise decode, fused QSA paged decode, IEEE FP8 E4M3FN, topology auto-tuning) + project website (`website/`, auto-deployed to <https://tsukinokan-sglang.tsukinokan.com/>) (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`)
 - **`dev`**: Qwen4 & Day-0 upstream preview branch (pinned to upstream `qwen4` base + SM86 patches; builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`)
-- **`v100`**: Tesla V100 (SM70) branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`) — **Experimental / Not yet fully tested on real V100 hardware**
+- **`v100`**: Tesla V100 (SM70) preview & adaptation branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`; follows the `dev` fast-track model with `main` + SM70 FP16 / Triton Split-K W4A16 patches, without Day-0 new-model base; not yet fully tested on real V100 hardware)
 
 > **Note on Upstream & Fork Network:** This repository is built directly on top of [`sgl-project/sglang`](https://github.com/sgl-project/sglang) (Apache-2.0) and continues to track upstream SGLang. It is not in the GitHub Fork network simply because we forgot to create it via the Fork button when initializing the repo—not intentionally detached, and since packages and releases are already live, we kept it as-is.
