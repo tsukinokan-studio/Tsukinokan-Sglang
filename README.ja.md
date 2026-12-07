@@ -65,9 +65,9 @@
 
 ---
 
-## なぜ `--tp 4 --ep 4` が必須なのか
+## デプロイガイド
 
-`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` は MoE エキスパートの中間次元 `moe_intermediate_size = 512`、AutoRound 量子化グループサイズ `group_size = 128` です。`TP=4` のみで分割すると各 GPU の次元が `512 / 4 = 128 == group_size` となり、Marlin INT4 `down_proj` の逆量子化が破綻して文字化けします。**`--tp 4 --ep 4`** を有効にすることで各 GPU に 64 個の完全なエキスパートを保持でき、100% 正常かつ最高スループットで推論できます。
+完全なデプロイ手順については、公式の [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE デプロイガイド](https://tsukinokan-sglang.tsukinokan.com/) を参照してください。
 
 ---
 

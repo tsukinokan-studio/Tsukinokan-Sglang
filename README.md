@@ -65,9 +65,9 @@ Pass `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5` (or `ENABLE
 
 ---
 
-## Why `--tp 4 --ep 4`
+## Deployment Guide
 
-`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` has `moe_intermediate_size = 512` with AutoRound `group_size = 128`. Pure `TP=4` shards each expert down to `512 / 4 = 128 == group_size`, corrupting Marlin INT4 `down_proj` dequantization and producing gibberish. Enabling **`--tp 4 --ep 4`** keeps whole experts on each rank (64 complete experts per GPU).
+See the official [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE deployment guide](https://tsukinokan-sglang.tsukinokan.com/) for complete setup instructions.
 
 ---
 
