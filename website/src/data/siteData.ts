@@ -33,8 +33,151 @@ export const DEFAULT_BRANCH_RELEASES: Record<BuildBranch, BranchReleaseInfo> = {
   },
 };
 
-export function buildInstallCommand(opts: {
-  deploy: DeployMode;
+export const DEPLOY_GUIDE_SLUG = "qwen4-35b-a3b-w4a16-autoround-fp8ple";
+
+export interface GuideCode {
+  titleZh: string;
+  titleEn: string;
+  codeZh: string;
+  codeEn: string;
+}
+
+export interface GuideSection {
+  id: string;
+  titleZh: string;
+  titleEn: string;
+  bodyZh: string[];
+  bodyEn: string[];
+  link?: { labelZh: string; labelEn: string; href: string };
+  codes?: GuideCode[];
+}
+
+export interface DeployGuide {
+  slug: string;
+  titleZh: string;
+  titleEn: string;
+  subtitleZh: string;
+  subtitleEn: string;
+  hfUrl: string;
+  sections: GuideSection[];
+}
+
+export const DEPLOY_GUIDE: DeployGuide = {
+  slug: DEPLOY_GUIDE_SLUG,
+  titleZh: "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南",
+  titleEn: "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE Deployment Guide",
+  subtitleZh:
+    "在 < SM89（Ampere SM86 及更早 NVIDIA GPU）上使用 Tsukinokan-Sglang（dev 分支 / :dev 镜像）运行 Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE：模型概览、为什么必须开启 --tp 4 --ep 4、FP8 PLE 主机内存卸载，以及推荐启动命令。",
+  subtitleEn:
+    "Run Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE on < SM89 (Ampere SM86 and older NVIDIA GPUs) with Tsukinokan-Sglang (dev branch / :dev image): model overview, why --tp 4 --ep 4 is mandatory, FP8 PLE host offload, and recommended launch commands.",
+  hfUrl: "https://huggingface.co/TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE",
+  sections: [
+    {
+      id: "guide-overview",
+      titleZh: "模型概览与 Hugging Face",
+      titleEn: "Model Overview & Hugging Face",
+      bodyZh: [
+        "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 是 TSUKINOKAN-STUDIO 发布的 4-bit AutoRound 量化 MoE 模型：256 个 MoE 专家完整保留（moe_intermediate_size = 512，量化 group_size = 128），并将约 20GB FP8 PLE 权重卸载至锁页主机内存。",
+        "本页是独立部署指南：说明为什么必须开启 --tp 4 --ep 4、FP8 PLE 主机卸载与 < SM89 加速如何工作，以及推荐启动命令。",
+      ],
+      bodyEn: [
+        "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE is a 4-bit AutoRound-quantized MoE model published by TSUKINOKAN-STUDIO: all 256 MoE experts are preserved intact (moe_intermediate_size = 512, quantization group_size = 128), with ~20GB of FP8 PLE weights offloaded to pinned host RAM.",
+        "This page is the standalone deployment guide: it explains why --tp 4 --ep 4 is mandatory, how FP8 PLE host offload and < SM89 acceleration work, and the recommended launch commands.",
+      ],
+      link: {
+        labelZh: "前往 Hugging Face 下载模型",
+        labelEn: "Download on Hugging Face",
+        href: "https://huggingface.co/TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE",
+      },
+    },
+    {
+      id: "guide-tp-ep",
+      titleZh: "为什么必须开启 --tp 4 --ep 4",
+      titleEn: "Why --tp 4 --ep 4 Is Mandatory",
+      bodyZh: [
+        "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 单个 MoE 专家的 moe_intermediate_size = 512，而 AutoRound 量化分组 group_size = 128。若仅开 TP=4 而不开专家并行（EP），每卡专家维度会被切为 512 / 4 = 128，刚好撞上单组边界导致 Marlin INT4 down_proj 反量化损坏并输出乱码。开启 --tp 4 --ep 4 后每卡保留 64 颗完整专家，推理 100% 连贯且吞吐最高。",
+      ],
+      bodyEn: [
+        "The moe_intermediate_size of a single MoE expert in Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE is 512, while the AutoRound quantization group_size = 128. With only TP=4 and no expert parallelism (EP), each GPU's expert dimension is sharded to 512 / 4 = 128, which exactly hits the single-group boundary, corrupting Marlin INT4 down_proj dequantization and producing gibberish. Enabling --tp 4 --ep 4 keeps 64 intact experts per GPU, with 100% coherent inference and peak throughput.",
+      ],
+    },
+    {
+      id: "guide-fp8-ple",
+      titleZh: "FP8 PLE 主机卸载与 < SM89 加速",
+      titleEn: "FP8 PLE Host Offload & < SM89 Acceleration",
+      bodyZh: [
+        "约 20GB FP8 PLE 权重常驻锁页主机内存（pinned host RAM），大幅减轻多卡显存压力。",
+        "Tsukinokan-Sglang 为 < SM89 GPU 提供 IEEE 754 E4M3FN → fp32 → bf16 位级 FP8 解码，配合融合 Split-KV QSA 快路径（支持 --kv-cache-dtype fp8_e4m3），在老架构显卡上实现高速稳定推理。",
+      ],
+      bodyEn: [
+        "~20GB of FP8 PLE weights stay resident in pinned host RAM, greatly reducing multi-GPU VRAM pressure.",
+        "Tsukinokan-Sglang provides bitwise IEEE 754 E4M3FN → fp32 → bf16 FP8 decoding for < SM89 GPUs without native fp8e4nv instructions, paired with the fused Split-KV QSA fast path (--kv-cache-dtype fp8_e4m3) for fast, stable inference on legacy GPUs.",
+      ],
+    },
+    {
+      id: "guide-launch",
+      titleZh: "推荐启动命令",
+      titleEn: "Recommended Launch Commands",
+      bodyZh: [
+        "以下两种启动方式均启用 --tp 4 --ep 4，请将模型路径指向 Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 权重目录。",
+      ],
+      bodyEn: [
+        "Both launch methods below enable --tp 4 --ep 4; point the model path at the Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE weights directory.",
+      ],
+      codes: [
+        {
+          titleZh: "scripts/launch.sh",
+          titleEn: "scripts/launch.sh",
+          codeZh: [
+            "git clone -b dev https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+            "cd Tsukinokan-Sglang",
+            "",
+            "# 默认 fp8_e4m3 KV + 持久化 /root/.cache 启动",
+            "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+            "  scripts/launch.sh",
+          ].join("\n"),
+          codeEn: [
+            "git clone -b dev https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+            "cd Tsukinokan-Sglang",
+            "",
+            "# Launch with default fp8_e4m3 KV cache and persistent /root/.cache",
+            "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+            "  scripts/launch.sh",
+          ].join("\n"),
+        },
+        {
+          titleZh: "sglang serve",
+          titleEn: "sglang serve",
+          codeZh: [
+            "python3 -m sglang.launch_server \\",
+            "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+            "  --tp 4 --ep 4 \\",
+            "  --host 0.0.0.0 --port 19080",
+          ].join("\n"),
+          codeEn: [
+            "python3 -m sglang.launch_server \\",
+            "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+            "  --tp 4 --ep 4 \\",
+            "  --host 0.0.0.0 --port 19080",
+          ].join("\n"),
+        },
+      ],
+    },
+    {
+      id: "guide-branch-image",
+      titleZh: "分支 / 镜像提示",
+      titleEn: "Branch / Image Notice",
+      bodyZh: [
+        "截至 2026-12-07（东京时间），上游 sglang main 暂不支持 Qwen4，请使用 dev 分支或 ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev 镜像；main / :latest 构建目前面向 < SM89 优化运行时。",
+      ],
+      bodyEn: [
+        "As of 2026-12-07 (Tokyo time), upstream sglang main does not yet support Qwen4 — please use the dev branch or the ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev image; the main / :latest builds currently target the < SM89 optimized runtime.",
+      ],
+    },
+  ],
+};
+
+export function buildInstallCommand(opts: {  deploy: DeployMode;
   cuda: CudaVersion;
   build?: BuildBranch;
   whlUrl?: string;
@@ -411,6 +554,7 @@ export interface BlogPost {
   slug: string;
   date: string;
   tag: string;
+  guideSlug?: string;
   titleZh: string;
   titleEn: string;
   summaryZh: string;
@@ -429,7 +573,8 @@ export interface BlogPost {
 
 export const BLOG_POSTS: BlogPost[] = [
   {
-    slug: "qwen4-35b-a3b-w4a16-autoround-fp8ple",
+    slug: DEPLOY_GUIDE_SLUG,
+    guideSlug: DEPLOY_GUIDE_SLUG,
     date: "2026-12-07",
     tag: "Deployment Guide",
     titleZh: "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南",

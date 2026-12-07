@@ -18,7 +18,8 @@
   <a href="#クイックスタート">⚡ クイックスタート</a> ·
   <a href="#sm86-コア最適化">🛠️ SM86 最適化</a> ·
   <a href="#マルチgpuトポロジー自動最適化">🔀 トポロジー</a> ·
-  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 パラメータ・ドキュメント</a>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 パラメータ・ドキュメント</a> ·
+  <a href="https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple">🚀 Qwen4 デプロイガイド</a>
 </p>
 
 <p>
@@ -67,7 +68,7 @@
 
 ## デプロイガイド
 
-完全なデプロイ手順については、公式の [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE デプロイガイド](https://tsukinokan-sglang.tsukinokan.com/#blog) を参照してください。
+完全なデプロイ手順については、公式の [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE デプロイガイド](https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple) を参照してください。
 
 ---
 
