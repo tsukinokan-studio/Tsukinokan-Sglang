@@ -67,7 +67,7 @@ Pass `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5` (or `ENABLE
 
 ## Deployment Guide
 
-See the official [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE deployment guide](https://tsukinokan-sglang.tsukinokan.com/#doc) for complete setup instructions.
+See the official [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE deployment guide](https://tsukinokan-sglang.tsukinokan.com/#blog) for complete setup instructions.
 
 ---
 
