@@ -18,6 +18,7 @@ import {
   DOC_SECTIONS,
   RELEASE_VERSION,
   buildInstallCommand,
+  getLocalizedCode,
 } from "./data/siteData";
 
 type Tab = "home" | "doc" | "blog";
@@ -177,6 +178,7 @@ function BlogView({
       <div className="blog-post-list">
         {BLOG_POSTS.map((post) => {
           const highlights = contentIsZh ? post.highlightsZh : post.highlightsEn;
+          const postCode = getLocalizedCode(post, contentIsZh);
 
           return (
             <article className="blog-card" key={post.slug}>
@@ -196,7 +198,7 @@ function BlogView({
                 ))}
               </ul>
               {post.link && (
-                <p style={{ marginBottom: post.code ? "14px" : 0 }}>
+                <p style={{ marginBottom: postCode ? "14px" : 0 }}>
                   <a
                     className="doc-link-btn"
                     href={post.link.href}
@@ -208,9 +210,9 @@ function BlogView({
                   </a>
                 </p>
               )}
-              {post.code && (
+              {postCode && (
                 <CodeBlock
-                  text={post.code}
+                  text={postCode}
                   title={strings.launchCmd}
                   copyLabel={strings.copy}
                   copiedLabel={strings.copied}
@@ -569,22 +571,26 @@ export default function App() {
           </aside>
 
           <div className="docs-content">
-            {DOC_SECTIONS.map((sec) => (
-              <article key={sec.id} id={sec.id} className="doc-card">
-                <h2>{contentIsZh ? sec.titleZh : sec.titleEn}</h2>
-                {(contentIsZh ? sec.bodyZh : sec.bodyEn).map((para, idx) => (
-                  <p key={idx}>{para}</p>
-                ))}
-                {sec.code && (
-                  <CodeBlock
-                    text={sec.code}
-                    title={t.runCmd}
-                    copyLabel={t.copy}
-                    copiedLabel={t.copied}
-                  />
-                )}
-              </article>
-            ))}
+            {DOC_SECTIONS.map((sec) => {
+              const secCode = getLocalizedCode(sec, contentIsZh);
+
+              return (
+                <article key={sec.id} id={sec.id} className="doc-card">
+                  <h2>{contentIsZh ? sec.titleZh : sec.titleEn}</h2>
+                  {(contentIsZh ? sec.bodyZh : sec.bodyEn).map((para, idx) => (
+                    <p key={idx}>{para}</p>
+                  ))}
+                  {secCode && (
+                    <CodeBlock
+                      text={secCode}
+                      title={t.runCmd}
+                      copyLabel={t.copy}
+                      copiedLabel={t.copied}
+                    />
+                  )}
+                </article>
+              );
+            })}
             <AdBanner label={t.adLabel} slotKey="doc-bottom" />
           </div>
         </main>

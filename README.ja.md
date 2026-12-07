@@ -110,6 +110,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**：`< SM89` 最適化（FP8 PLE ビットデコード、融合 QSA paged decode、IEEE FP8 E4M3FN、トポロジー自動最適化）+ 公式サイト（`website/`、<https://tsukinokan-sglang.tsukinokan.com/> へ自動デプロイ）（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest` を自動ビルド）
 - **`dev`**：Qwen4・Day-0 モデル対応ブランチ（上流 `qwen4` ベース + SM86 パッチ、`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev` を自動ビルド）
-- **`v100`**：Tesla V100（SM70）向けブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド）— **実験的 / 実機 V100 での十分なテスト未完了**
+- **`v100`**：Tesla V100（SM70）先行対応ブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド；`dev` と同様の先行開発スタイルで `main` + SM70 FP16 / Triton Split-K W4A16 パッチを統合、Day-0 新モデルベースは含まず；実機 V100 での十分なテストは未完了）
 
 > **アップストリームと Fork ネットワークについて：** 本リポジトリは [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）をベースにしており、引き続き上流の変更を追従しています。GitHub の Fork ネットワークに属していないのは、リポジトリ作成時に Fork ボタンから作成し忘れたためであり意図的なものではありません。すでにパッケージやリリースが稼働しているため、このまま維持しています。

@@ -172,6 +172,15 @@ export interface DocSection {
   bodyZh: string[];
   bodyEn: string[];
   code?: string;
+  codeZh?: string;
+  codeEn?: string;
+}
+
+export function getLocalizedCode(
+  item: { code?: string; codeZh?: string; codeEn?: string },
+  contentIsZh: boolean
+): string | undefined {
+  return contentIsZh ? (item.codeZh ?? item.code) : (item.codeEn ?? item.code);
 }
 
 export const DOC_SECTIONS: DocSection[] = [
@@ -187,7 +196,7 @@ export const DOC_SECTIONS: DocSection[] = [
       "Tsukinokan-Sglang provides a ready-to-run runtime image and launcher for < SM89 (Ampere SM86 and legacy NVIDIA GPUs), resolving native fp8e4nv errors while delivering faster kernels.",
       "Use scripts/launch.sh to launch with fp8_e4m3 KV cache and persistent /root/.cache JIT caching.",
     ],
-    code: [
+    codeZh: [
       "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
       "cd Tsukinokan-Sglang",
       "",
@@ -196,6 +205,17 @@ export const DOC_SECTIONS: DocSection[] = [
       "  scripts/launch.sh",
       "",
       "# 开启 HiCache（主机内存 + NVMe 持久化）",
+      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
+    ].join("\n"),
+    codeEn: [
+      "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+      "cd Tsukinokan-Sglang",
+      "",
+      "# Launch with default fp8_e4m3 KV cache and persistent /root/.cache",
+      "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  scripts/launch.sh",
+      "",
+      "# Enable HiCache (host RAM + NVMe persistence)",
       "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
     ].join("\n"),
   },
@@ -213,7 +233,26 @@ export const DOC_SECTIONS: DocSection[] = [
       "For PCIe-only or pairwise-NVLink topologies, use DP2 + TP2 + EP4; if NCCL raises CUDA error 205, also set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0.",
       "Enable HiCache for KV reuse across restarts with ENABLE_HICACHE=1 HICACHE_SIZE=10. Set AUTO_TOPOLOGY=1 to let the launcher choose the topology automatically.",
     ],
-    code: [
+    codeZh: [
+      "# TP4 + EP4",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 4 --ep 4 --host 0.0.0.0 --port 19080",
+      "",
+      "# DP2 + TP2 + EP4",
+      "NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0 \\",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 2 --attn-dp-size 2 --ep 4 \\",
+      "  --host 0.0.0.0 --port 19080",
+      "",
+      "# HiCache",
+      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
+      "",
+      "# 自动选择拓扑",
+      "AUTO_TOPOLOGY=1 scripts/launch.sh",
+    ].join("\n"),
+    codeEn: [
       "# TP4 + EP4",
       "python3 -m sglang.launch_server \\",
       "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
@@ -299,11 +338,18 @@ export const DOC_SECTIONS: DocSection[] = [
       "When running --attn-dp-size 2 on consumer PCIe GPUs, set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0 to prevent CUDA error 205 (CUDA_ERROR_MAP_FAILED). scripts/launch.sh handles this automatically when ATTN_DP_SIZE > 1.",
       "Run scripts/preflight_check.py before launch to validate SM capability, TP/EP alignment, and KV cache dtype support.",
     ],
-    code: [
+    codeZh: [
       "# 模拟 SM86 自检",
       "python3 scripts/preflight_check.py --simulate-sm 86 --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3",
       "",
       "# 查询已启动的 OpenAI 兼容接口",
+      "curl http://127.0.0.1:19080/v1/models",
+    ].join("\n"),
+    codeEn: [
+      "# Simulate SM86 preflight check",
+      "python3 scripts/preflight_check.py --simulate-sm 86 --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3",
+      "",
+      "# Query the running OpenAI-compatible API",
       "curl http://127.0.0.1:19080/v1/models",
     ].join("\n"),
   },
@@ -325,6 +371,8 @@ export interface BlogPost {
     href: string;
   };
   code?: string;
+  codeZh?: string;
+  codeEn?: string;
 }
 
 export const BLOG_POSTS: BlogPost[] = [
@@ -386,7 +434,14 @@ export const BLOG_POSTS: BlogPost[] = [
       "Unlocks --kv-cache-dtype fp8_e4m3 with bitwise-consistent decode semantics.",
       "Topology-aware launcher is merged into `main` and automatically tunes --tp 2 --attn-dp-size 2 and NCCL_P2P_LEVEL=NVL for pairwise-NVLink rigs.",
     ],
-    code: [
+    codeZh: [
+      "# 两两 NVLink 拓扑示例",
+      "NCCL_P2P_LEVEL=NVL \\",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 2 --attn-dp-size 2 --ep 4",
+    ].join("\n"),
+    codeEn: [
       "# Pairwise-NVLink example",
       "NCCL_P2P_LEVEL=NVL \\",
       "python3 -m sglang.launch_server \\",
