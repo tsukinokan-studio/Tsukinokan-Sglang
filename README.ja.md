@@ -67,7 +67,7 @@
 
 ## デプロイガイド
 
-完全なデプロイ手順については、公式の [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE デプロイガイド](https://tsukinokan-sglang.tsukinokan.com/) を参照してください。
+完全なデプロイ手順については、公式の [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE デプロイガイド](https://tsukinokan-sglang.tsukinokan.com/#doc) を参照してください。
 
 ---
 
