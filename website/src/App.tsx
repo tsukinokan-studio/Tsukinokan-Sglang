@@ -13,10 +13,12 @@ import {
 import { LANGUAGES, Lang, UI_STRINGS } from "./data/i18n";
 import {
   BLOG_POSTS,
+  BranchReleaseInfo,
+  BuildBranch,
   CudaVersion,
+  DEFAULT_BRANCH_RELEASES,
   DeployMode,
   DOC_SECTIONS,
-  RELEASE_VERSION,
   buildInstallCommand,
   getLocalizedCode,
 } from "./data/siteData";
@@ -284,12 +286,69 @@ export default function App() {
     };
   }, [languageOpen]);
 
+  const [build, setBuild] = useState<BuildBranch>("main");
   const [deploy, setDeploy] = useState<DeployMode>("uv");
   const [cuda, setCuda] = useState<CudaVersion>("cu130");
+  const [branchReleases, setBranchReleases] = useState<
+    Record<BuildBranch, BranchReleaseInfo>
+  >(DEFAULT_BRANCH_RELEASES);
 
+  useEffect(() => {
+    let cancelled = false;
+    fetch(
+      "https://api.github.com/repos/tsukinokan-studio/Tsukinokan-Sglang/releases?per_page=20"
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((items) => {
+        if (cancelled || !Array.isArray(items)) return;
+        const next: Record<BuildBranch, BranchReleaseInfo> = {
+          ...DEFAULT_BRANCH_RELEASES,
+        };
+        const findRelease = (pred: (tag: string, pre: boolean) => boolean) => {
+          for (const rel of items) {
+            const tag = typeof rel?.tag_name === "string" ? rel.tag_name : "";
+            const pre = Boolean(rel?.prerelease);
+            if (!tag || !pred(tag, pre)) continue;
+            const whlAsset = Array.isArray(rel.assets)
+              ? rel.assets.find(
+                  (a: { name?: string; browser_download_url?: string }) =>
+                    typeof a?.name === "string" && a.name.endsWith(".whl")
+                )
+              : null;
+            if (whlAsset?.browser_download_url) {
+              return { tag, whlUrl: whlAsset.browser_download_url as string };
+            }
+          }
+          return null;
+        };
+        const mainRel = findRelease(
+          (tag, pre) => !pre && !tag.includes("-dev") && !tag.includes("-v100")
+        );
+        const devRel = findRelease((tag) => tag.includes("-dev"));
+        const v100Rel = findRelease((tag) => tag.includes("-v100"));
+        if (mainRel) next.main = mainRel;
+        if (devRel) next.dev = devRel;
+        if (v100Rel) next.v100 = v100Rel;
+        setBranchReleases(next);
+      })
+      .catch(() => {
+        // Keep static fallback release info when offline or rate-limited.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const activeRelease = branchReleases[build];
   const command = useMemo(
-    () => buildInstallCommand({ deploy, cuda }),
-    [deploy, cuda]
+    () =>
+      buildInstallCommand({
+        deploy,
+        cuda,
+        build,
+        whlUrl: activeRelease.whlUrl,
+      }),
+    [deploy, cuda, build, activeRelease.whlUrl]
   );
 
   const isPythonPkg = deploy === "uv" || deploy === "pip";
@@ -456,11 +515,51 @@ export default function App() {
 
               <div className="selector-card">
                 <div className="selector-row">
+                  <span className="selector-label">Build</span>
+                  <div className="pill-group">
+                    {(
+                      [
+                        ["main", "main"],
+                        ["dev", "dev (Qwen4)"],
+                        ["v100", "v100 (SM70)"],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`pill-btn ${build === key ? "active" : ""}`}
+                        onClick={() => setBuild(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="selector-row">
+                  <span className="selector-label">Platform</span>
+                  <div className="pill-group">
+                    <button type="button" className="pill-btn active">
+                      CUDA
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      disabled
+                      style={{ opacity: 0.45, cursor: "not-allowed" }}
+                      title="Coming soon"
+                    >
+                      ROCm (Soon)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="selector-row">
                   <span className="selector-label">{t.pkgLabel}</span>
                   <div className="pill-group">
                     {(
                       [
-                        ["uv", `Python (uv) · ${RELEASE_VERSION}`],
+                        ["uv", `Python (uv) · ${activeRelease.tag}`],
                         ["pip", "Python (pip)"],
                         ["docker", "Docker"],
                         ["script", "launch.sh"],
@@ -503,6 +602,17 @@ export default function App() {
                 )}
 
                 <div className="command-divider" />
+                <p
+                  style={{
+                    margin: "0 0 10px",
+                    fontSize: "0.86rem",
+                    opacity: 0.85,
+                  }}
+                >
+                  {contentIsZh
+                    ? "提示：当前 Qwen4 模型请使用 dev 分支（Build 选择 dev / -b dev / :dev 镜像）。"
+                    : "Note: Qwen4 currently requires the dev branch (select Build: dev / -b dev / :dev image)."}
+                </p>
                 <CodeBlock
                   text={command}
                   title={t.runCmd}

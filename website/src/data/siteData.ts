@@ -4,15 +4,45 @@ export type { Lang };
 
 export type DeployMode = "uv" | "pip" | "docker" | "script" | "preflight";
 export type CudaVersion = "cu129" | "cu130";
+export type BuildBranch = "main" | "dev" | "v100";
+export type PlatformType = "cuda";
 
-export const RELEASE_VERSION = "v0.0.1";
+export interface BranchReleaseInfo {
+  tag: string;
+  whlUrl: string;
+}
+
+export const RELEASE_VERSION = "v0.0.2";
 export const RELEASE_WHL_URL = `https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/${RELEASE_VERSION}/sglang-${RELEASE_VERSION.slice(1)}-py3-none-any.whl`;
+
+export const DEFAULT_BRANCH_RELEASES: Record<BuildBranch, BranchReleaseInfo> = {
+  main: {
+    tag: "v0.0.2",
+    whlUrl:
+      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.2/sglang-0.0.2-py3-none-any.whl",
+  },
+  dev: {
+    tag: "v0.0.2-dev",
+    whlUrl:
+      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.2-dev/sglang-0.0.2.dev0-py3-none-any.whl",
+  },
+  v100: {
+    tag: "v0.0.2-v100",
+    whlUrl:
+      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.2-v100/sglang-0.0.2.post70-py3-none-any.whl",
+  },
+};
 
 export function buildInstallCommand(opts: {
   deploy: DeployMode;
   cuda: CudaVersion;
+  build?: BuildBranch;
+  whlUrl?: string;
 }): string {
-  const { deploy, cuda } = opts;
+  const { deploy, cuda, build = "main", whlUrl } = opts;
+  const resolvedWhlUrl = whlUrl || DEFAULT_BRANCH_RELEASES[build].whlUrl;
+  const dockerTag = build === "main" ? "latest" : build;
+  const cloneBranchFlag = build === "main" ? "" : ` -b ${build}`;
 
   if (deploy === "uv" || deploy === "pip") {
     const installer = deploy === "uv" ? "uv pip install" : "pip install";
@@ -20,7 +50,7 @@ export function buildInstallCommand(opts: {
     if (cuda === "cu130") {
       const lines = [
         `${installer} \\`,
-        `  "${RELEASE_WHL_URL}" \\`,
+        `  "${resolvedWhlUrl}" \\`,
         "  sglang-kernel \\",
         "  --extra-index-url https://sgl-project.github.io/whl/cu130/ \\",
         deploy === "uv"
@@ -47,37 +77,59 @@ export function buildInstallCommand(opts: {
       ...lines,
       "",
       `${installer} --no-deps --force-reinstall \\`,
-      `  "${RELEASE_WHL_URL}"`,
+      `  "${resolvedWhlUrl}"`,
     ].join("\n");
   }
 
   if (deploy === "preflight") {
+    const preflightCmd =
+      build === "v100"
+        ? "python3 scripts/preflight_check.py --simulate-sm 70"
+        : "python3 scripts/preflight_check.py";
     return [
-      "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+      `git clone${cloneBranchFlag} https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git`,
       "cd Tsukinokan-Sglang",
-      "python3 scripts/preflight_check.py",
+      preflightCmd,
     ].join("\n");
   }
 
   if (deploy === "script") {
+    const comment =
+      build === "dev"
+        ? "# dev branch: Qwen4 & Day-0 preview"
+        : build === "v100"
+          ? "# v100 branch: Tesla V100 (SM70) float16 + Triton Split-K W4A16 (note: Qwen4 requires dev)"
+          : "# main branch: < SM89 optimized runtime (note: Qwen4 currently requires dev)";
     return [
-      "# Qwen4 requires dev branch (as of 2026/12/07 Tokyo time, upstream sglang main does not yet support Qwen4)",
-      "git clone -b dev https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+      comment,
+      `git clone${cloneBranchFlag} https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git`,
       "cd Tsukinokan-Sglang",
       "scripts/launch.sh",
     ].join("\n");
   }
 
+  const dockerComment =
+    build === "dev"
+      ? "# :dev image: Qwen4 & Day-0 preview"
+      : build === "v100"
+        ? "# :v100 image: Tesla V100 (SM70) preview (note: Qwen4 currently requires :dev)"
+        : "# :latest image: < SM89 optimized runtime (note: Qwen4 currently requires :dev)";
+  const modelArg =
+    build === "dev"
+      ? "    --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\"
+      : build === "v100"
+        ? "    --model-path /models/Qwen2.5-7B-Instruct-GPTQ-Int4 --dtype float16 --kv-cache-dtype float16 --attention-backend triton \\"
+        : "    --model-path /models/Qwen2.5-7B-Instruct-GPTQ-Int4 \\";
   return [
-    "# Qwen4 requires :dev (as of 2026/12/07 Tokyo time, upstream sglang main/v1.0.0 does not yet support Qwen4)",
-    "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev",
+    dockerComment,
+    `docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:${dockerTag}`,
     "",
     "docker run --gpus all --ipc=host \\",
     "  -p 19080:19080 \\",
     "  -v /path/to/models:/models \\",
-    "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \\",
+    `  ghcr.io/tsukinokan-studio/tsukinokan-sglang:${dockerTag} \\`,
     "  python3 -m sglang.launch_server \\",
-    "    --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+    modelArg,
     "    --host 0.0.0.0 --port 19080",
   ].join("\n");
 }
