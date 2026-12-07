@@ -431,26 +431,24 @@ export const BLOG_POSTS: BlogPost[] = [
   {
     slug: "qwen4-35b-a3b-w4a16-autoround-fp8ple",
     date: "2026-12-07",
-    tag: "Model release",
-    titleZh: "推荐量化模型：Qwen4-35B-A3B W4A16 AutoRound + FP8 PLE",
-    titleEn: "Recommended Quant: Qwen4-35B-A3B W4A16 AutoRound + FP8 PLE",
+    tag: "Deployment Guide",
+    titleZh: "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南",
+    titleEn: "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE Deployment Guide",
     summaryZh:
-      "我们发布的 TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 采用 4-bit AutoRound（group_size=128）完整保留 256 个 MoE 专家与 moe_intermediate_size=512，并将约 20GB FP8 PLE 权重卸载至锁页主机内存，配合 Tsukinokan-Sglang 在 < SM89 老卡上也能高速稳定运行。",
+      "我们发布的 TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 采用 4-bit AutoRound（group_size=128）完整保留 256 个 MoE 专家与 moe_intermediate_size=512，并将约 20GB FP8 PLE 权重卸载至锁页主机内存，配合 Tsukinokan-Sglang（dev 分支 / :dev 镜像）在 < SM89 老卡上也能高速稳定运行。",
     summaryEn:
-      "TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE uses 4-bit AutoRound (group_size=128) while preserving all 256 MoE experts and moe_intermediate_size=512, offloading ~20GB FP8 PLE weights to pinned host RAM for fast, stable inference on < SM89 GPUs.",
+      "TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE uses 4-bit AutoRound (group_size=128) while preserving all 256 MoE experts and moe_intermediate_size=512, offloading ~20GB FP8 PLE weights to pinned host RAM for fast, stable inference on < SM89 GPUs via Tsukinokan-Sglang (dev branch / :dev image).",
     highlightsZh: [
-      "4-bit AutoRound：group_size=128，保留完整 256 个 MoE 专家与 moe_intermediate_size=512。",
+      "为什么必须开启 --tp 4 --ep 4：Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 单个 MoE 专家的 moe_intermediate_size = 512，而 AutoRound 量化分组 group_size = 128。若仅开 TP=4 而不开专家并行（EP），每卡专家维度会被切为 512 / 4 = 128，刚好撞上单组边界导致 Marlin INT4 down_proj 反量化损坏并输出乱码。开启 --tp 4 --ep 4 后每卡保留 64 颗完整专家，推理 100% 连贯且吞吐最高。",
       "FP8 PLE offload：约 20GB PLE 权重常驻锁页主机内存，大幅减轻多卡显存压力。",
-      "配合 --tp 4 --ep 4 保持量化分组对齐，推理 100% 连贯且吞吐更高。",
-      "完美适配 Tsukinokan-Sglang 的 < SM89 软件 FP8 位解码与融合 QSA 快路径。",
-      "截至 2026/12/07 东京时间，上游 sglang main 暂不支持 Qwen4，请拉取 dev 分支或 :dev 镜像。",
+      "完美适配 Tsukinokan-Sglang 的 < SM89 软件 FP8 位解码与融合 QSA 快路径（支持 --kv-cache-dtype fp8_e4m3）。",
+      "截至 2026/12/07 东京时间，上游 sglang main 暂不支持 Qwen4，请拉取 dev 分支或 ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev 镜像。",
     ],
     highlightsEn: [
-      "4-bit AutoRound with group_size=128, preserving all 256 MoE experts and moe_intermediate_size=512.",
+      "Why --tp 4 --ep 4 is required: each MoE expert has moe_intermediate_size = 512 with AutoRound group_size = 128. Pure TP=4 shards each expert to 512 / 4 = 128 == group_size, corrupting Marlin INT4 down_proj dequantization and producing gibberish. Enabling --tp 4 --ep 4 keeps 64 intact experts per GPU for 100% coherent output and peak throughput.",
       "FP8 PLE offload keeps ~20GB PLE weights in pinned host RAM, reducing multi-GPU VRAM pressure.",
-      "Runs cleanly with --tp 4 --ep 4 to preserve quantization-group alignment.",
-      "Natively accelerated by Tsukinokan-Sglang's < SM89 FP8 bitwise decode and fused QSA kernels.",
-      "As of 2026/12/07 (Tokyo time), upstream sglang main does not yet support Qwen4 — please pull the dev branch or :dev image.",
+      "Natively accelerated by Tsukinokan-Sglang's < SM89 FP8 bitwise decode and fused QSA kernels (--kv-cache-dtype fp8_e4m3).",
+      "As of 2026/12/07 (Tokyo time), upstream sglang main does not yet support Qwen4 — please pull the dev branch or ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev image.",
     ],
     link: {
       labelZh: "前往 Hugging Face 下载模型",
