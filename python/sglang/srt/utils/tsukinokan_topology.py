@@ -37,9 +37,12 @@ TOPOLOGY_PROBE_TIMEOUT = 3.0
 
 _GPU_ROW_RE = re.compile(r"^GPU(\d+)$")
 
-# NCCL knobs applied via ``os.environ.setdefault`` when NVLink is detected.
-_NCCL_DEFAULTS = (
-    ("NCCL_P2P_LEVEL", "NVL"),
+# NVLink hosts pin NCCL to the NVLink transport level. Pure-PCIe hosts must
+# NOT get this: NVL is stricter than PIX/PHB and would disable their P2P.
+_NVLINK_DEFAULTS = (("NCCL_P2P_LEVEL", "NVL"),)
+
+# Single-node defaults applied on every multi-GPU host (NVLink or not).
+_SINGLE_NODE_DEFAULTS = (
     ("NCCL_IB_DISABLE", "1"),
     ("NCCL_SHM_DISABLE", "0"),
 )
@@ -117,10 +120,6 @@ def parse_topology_matrix(output: str) -> Dict[str, object]:
             parts[idx + 1] == "X" or parts[idx + 1] == parts[0]
         ):
             rows[idx] = parts
-            # Trailing columns after the matrix are CPU Affinity, NUMA
-            # Affinity, and GPU NUMA ID; NUMA Affinity is second-to-last.
-            remainder = parts[idx + 1 :]
-            numa_affinity[idx] = remainder[-2] if len(remainder) >= 3 else None
 
     n = len(rows)
     if n == 0 or sorted(rows.keys()) != list(range(n)):
@@ -141,6 +140,15 @@ def parse_topology_matrix(output: str) -> Dict[str, object]:
             "island_size": None,
             "contiguous_device_order": None,
         }
+
+    # Trailing columns after the matrix are CPU Affinity, NUMA Affinity,
+    # and GPU NUMA ID; NUMA Affinity is the second-to-last column. Extract
+    # only after n is known and keys are validated, so the slice is the
+    # full matrix width (1 + n) and sparse indices cannot KeyError.
+    for idx in range(n):
+        parts = rows[idx]
+        remainder = parts[1 + n :]
+        numa_affinity[idx] = remainder[-2] if len(remainder) >= 3 else None
 
     matrix: List[List[str]] = []
     for idx in range(n):
@@ -182,7 +190,13 @@ def parse_topology_matrix(output: str) -> Dict[str, object]:
     ):
         # Every GPU has exactly one NVLink neighbor: pure pairs.
         classification = "pairwise_nvlink"
-    elif islands:
+    elif (
+        len(components) >= 2
+        and len({len(comp) for comp in components}) == 1
+        and len(components[0]) >= 3
+        and sum(len(comp) for comp in components) == n
+    ):
+        # Uniform NVLink islands covering every GPU.
         classification = "island_nvlink"
     else:
         classification = "partial_nvlink"
@@ -301,18 +315,24 @@ def select_gpus(ordered: List[int], topology: Dict[str, object], world: int) -> 
             if gpu not in taken:
                 chosen.append(gpu)
                 taken.add(gpu)
-    return sorted(chosen)
+    return chosen
 
 
-def _apply_nccl_defaults(*, cross_numa: bool = False) -> List[str]:
+def _apply_nccl_defaults(*, has_nvlink: bool, cross_numa: bool) -> List[str]:
     """``setdefault`` the Tsukinokan NCCL knobs; return what was applied.
 
     ``NCCL_P2P_DISABLE`` and ``NCCL_CUMEM_ENABLE`` are never written here:
     NVLink machines need P2P alive, and CUMEM ownership belongs to the
-    engine's symm-mem decision (``entrypoints/engine.py``).
+    engine's symm-mem decision (``entrypoints/engine.py``). ``NCCL_P2P_LEVEL``
+    is only set on NVLink hosts; pure-PCIe machines keep NCCL's auto-detect.
     """
     applied: List[str] = []
-    knobs = list(_NCCL_DEFAULTS)
+    knobs = list(_SINGLE_NODE_DEFAULTS)
+    if not has_nvlink and not cross_numa:
+        # Single-GPU or unknown topology: skip IB/SHM defaults entirely.
+        return applied
+    if has_nvlink:
+        knobs += list(_NVLINK_DEFAULTS)
     if cross_numa:
         knobs += list(_CROSS_NUMA_DEFAULTS)
     for key, value in knobs:
@@ -392,7 +412,7 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
             and world <= n
         ):
             selected = ordered if world == n else select_gpus(ordered, topology, world)
-            if selected != identity[:world] and sorted(selected) != list(range(world)):
+            if world > 1 and selected != identity[:world]:
                 os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(
                     str(gpu) for gpu in selected
                 )
@@ -403,23 +423,18 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
 
         # 2) NCCL defaults (explicit user env wins). NVLink machines keep P2P
         #    alive; MIN_NCHANNELS only for cross-NUMA, matching preflight.
-        if topology["nvlink_pairs"]:
-            applied = _apply_nccl_defaults(
-                cross_numa=bool(topology["nvlink_cross_numa"])
-                or bool(topology["cross_numa_pairs"])
+        has_nvlink = bool(topology["nvlink_pairs"])
+        cross_numa = bool(topology["nvlink_cross_numa"]) or bool(
+            topology["cross_numa_pairs"]
+        )
+        applied = _apply_nccl_defaults(
+            has_nvlink=has_nvlink, cross_numa=cross_numa
+        )
+        if applied:
+            logger.info(
+                "[Tsukinokan-Sglang] Auto-topology: NCCL defaults set: %s.",
+                ", ".join(applied),
             )
-            if applied:
-                logger.info(
-                    "[Tsukinokan-Sglang] Auto-topology: NCCL defaults set: %s.",
-                    ", ".join(applied),
-                )
-        elif topology["cross_numa_pairs"]:
-            applied = _apply_nccl_defaults(cross_numa=True)
-            if applied:
-                logger.info(
-                    "[Tsukinokan-Sglang] Auto-topology: cross-NUMA NCCL defaults set: %s.",
-                    ", ".join(applied),
-                )
 
         # 3) Disable custom all-reduce when the TP group exceeds the largest
         #    NVLink block, or on PCIe-only machines with tp_size > 2.
@@ -521,20 +536,20 @@ def run_self_test() -> int:
         for key in ("NCCL_P2P_LEVEL", "NCCL_IB_DISABLE", "NCCL_SHM_DISABLE",
                     "NCCL_MIN_NCHANNELS", "NCCL_P2P_DISABLE", "NCCL_CUMEM_ENABLE"):
             os.environ.pop(key, None)
-        _apply_nccl_defaults(cross_numa=False)
+        _apply_nccl_defaults(has_nvlink=True, cross_numa=False)
         assert "NCCL_P2P_DISABLE" not in os.environ
         assert "NCCL_CUMEM_ENABLE" not in os.environ
         assert "NCCL_MIN_NCHANNELS" not in os.environ
         assert os.environ["NCCL_P2P_LEVEL"] == "NVL"
         for key in ("NCCL_P2P_LEVEL", "NCCL_IB_DISABLE", "NCCL_SHM_DISABLE"):
             os.environ.pop(key, None)
-        _apply_nccl_defaults(cross_numa=True)
+        _apply_nccl_defaults(has_nvlink=False, cross_numa=True)
         assert os.environ["NCCL_MIN_NCHANNELS"] == "4"
         assert "NCCL_P2P_DISABLE" not in os.environ
         # User exports always win over setdefault.
         os.environ["NCCL_P2P_LEVEL"] = "PHB"
         os.environ.pop("NCCL_SHM_DISABLE", None)
-        _apply_nccl_defaults(cross_numa=True)
+        _apply_nccl_defaults(has_nvlink=True, cross_numa=True)
         assert os.environ["NCCL_P2P_LEVEL"] == "PHB"
     finally:
         os.environ.clear()
@@ -560,7 +575,7 @@ def run_self_test() -> int:
     assert ordered == [0, 2, 4, 6, 1, 3, 5, 7], ordered
     assert select_gpus(ordered, topo, 4) == [0, 2, 4, 6], ordered
     assert select_gpus(ordered, topo, 2) == [0, 2], ordered
-    assert select_gpus(ordered, topo, 8) == sorted(ordered), ordered
+    assert select_gpus(ordered, topo, 8) == ordered, ordered
 
     # 8-GPU 4x2 NVLink pairs, world=4: first two pairs, island-contiguous.
     pairs_4x2 = "\n".join(
@@ -580,7 +595,46 @@ def run_self_test() -> int:
     assert topo["classification"] == "pairwise_nvlink", topo
     ordered = order_by_islands(topo)
     assert ordered == [0, 2, 1, 3, 4, 6, 5, 7], ordered
-    assert select_gpus(ordered, topo, 4) == [0, 1, 2, 3], ordered
+    assert select_gpus(ordered, topo, 4) == [0, 2, 1, 3], ordered
+
+    # Pure-PCIe cross-NUMA host must NOT get NCCL_P2P_LEVEL=NVL.
+    saved = dict(os.environ)
+    try:
+        for key in ("NCCL_P2P_LEVEL", "NCCL_IB_DISABLE", "NCCL_SHM_DISABLE",
+                    "NCCL_MIN_NCHANNELS"):
+            os.environ.pop(key, None)
+        _apply_nccl_defaults(has_nvlink=False, cross_numa=True)
+        assert "NCCL_P2P_LEVEL" not in os.environ, "pure-PCIe must not get NVL"
+        assert os.environ["NCCL_MIN_NCHANNELS"] == "4"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+    # Non-uniform islands (3 NVLink + 1 PCIe) must be partial_nvlink.
+    mixed = chr(10).join(
+        [
+            chr(9) + "GPU0" + chr(9) + "GPU1" + chr(9) + "GPU2" + chr(9) + "GPU3",
+            "GPU0" + chr(9) + "X" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "PHB",
+            "GPU1" + chr(9) + "NV4" + chr(9) + "X" + chr(9) + "NV4" + chr(9) + "PHB",
+            "GPU2" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "X" + chr(9) + "PHB",
+            "GPU3" + chr(9) + "PHB" + chr(9) + "PHB" + chr(9) + "PHB" + chr(9) + "X",
+        ]
+    )
+    topo = parse_topology_matrix(mixed)
+    assert topo["classification"] == "partial_nvlink", topo
+
+    # NUMA column extraction must not leak matrix cells as node names.
+    no_numa_cols = chr(10).join(
+        [
+            chr(9) + "GPU0" + chr(9) + "GPU1" + chr(9) + "GPU2" + chr(9) + "GPU3",
+            "GPU0" + chr(9) + "X" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "NV4",
+            "GPU1" + chr(9) + "NV4" + chr(9) + "X" + chr(9) + "NV4" + chr(9) + "NV4",
+            "GPU2" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "X" + chr(9) + "NV4",
+            "GPU3" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "X",
+        ]
+    )
+    topo = parse_topology_matrix(no_numa_cols)
+    assert topo["numa_nodes"] is None, topo
 
     print(
         "[Tsukinokan-Sglang] run_self_test: all topology parsing checks passed."
