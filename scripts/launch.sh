@@ -56,6 +56,21 @@ Environment:
   NCCL_SHM_DISABLE           Override the NCCL shared-memory-disable flag. Set
                              to 0 automatically for PCIe-only and cross-NUMA
                              topologies; user exports are preserved.
+  NCCL_P2P_DISABLE           Override the NCCL peer-to-peer-disable flag. NVLink
+                             modes default it to 0 (P2P stays enabled); it is
+                             only forced to 1 for PCIe-only attention-DP setups.
+                             User exports always win.
+  NCCL_CUMEM_ENABLE          Override the NCCL cuMem-enable flag. Only defaulted
+                             (to 0) for PCIe-only attention-DP setups; the
+                             container's symm-mem logic owns it otherwise. User
+                             exports always win.
+  SGLANG_ENABLE_PCIE_IPC_ALLREDUCE
+                             Explicit opt-in (default: off) for the FlashInfer
+                             PCIe-IPC all-reduce backend. Requires a PCIe-only
+                             host, tp in {2,4,8}, bfloat16 dtype (>= SM80), and
+                             mainboard P2P compatibility; pair with
+                             SGLANG_PCIE_IPC_MAX_NUMEL to bound the workspace.
+                             Never enable it by default.
   TP_SIZE                    Tensor-parallel size. Default: 4, or 2 when
                              AUTO_TOPOLOGY detects pairwise NVLink.
   EP_SIZE                    Expert-parallel size. Default: 4
@@ -291,9 +306,13 @@ NCCL_CUMEM_ENABLE=""
 USER_NCCL_IB_DISABLE="${NCCL_IB_DISABLE-}"
 USER_NCCL_MIN_NCHANNELS="${NCCL_MIN_NCHANNELS-}"
 USER_NCCL_SHM_DISABLE="${NCCL_SHM_DISABLE-}"
+USER_NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE-}"
+USER_NCCL_CUMEM_ENABLE="${NCCL_CUMEM_ENABLE-}"
 NCCL_IB_DISABLE="${USER_NCCL_IB_DISABLE:-1}"
 NCCL_MIN_NCHANNELS="$USER_NCCL_MIN_NCHANNELS"
 NCCL_SHM_DISABLE="$USER_NCCL_SHM_DISABLE"
+NCCL_P2P_DISABLE="$USER_NCCL_P2P_DISABLE"
+NCCL_CUMEM_ENABLE="$USER_NCCL_CUMEM_ENABLE"
 
 if [[ "$AUTO_TOPOLOGY" == "1" ]] \
   && command -v python3 >/dev/null 2>&1 \
@@ -411,6 +430,10 @@ case "$TOPOLOGY_MODE" in
       fi
     fi
     NCCL_P2P_LEVEL="${RECOMMENDED_NCCL_P2P_LEVEL:-NVL}"
+    # NVLink hosts keep P2P alive; never override an explicit user export.
+    if [[ -z "$USER_NCCL_P2P_DISABLE" ]]; then
+      NCCL_P2P_DISABLE=0
+    fi
     if (( TP_SIZE <= ISLAND_SIZE )); then
       DISABLE_CUSTOM_ALL_REDUCE=0
     else
@@ -465,10 +488,14 @@ if (( CROSS_NUMA_DETECTED )); then
 fi
 
 if [[ "$TOPOLOGY_MODE" != "pairwise_nvlink" && "$TOPOLOGY_MODE" != "full_nvlink"   && "$TOPOLOGY_MODE" != "island_nvlink" && "$TOPOLOGY_MODE" != "multi_island_nvlink" ]]   && (( ATTN_DP_SIZE > 1 )); then
-  NCCL_P2P_DISABLE=1
-  NCCL_CUMEM_ENABLE=0
-  printf 'ATTN_DP_SIZE=%s: setting NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0
-' "$ATTN_DP_SIZE" >&2
+  if [[ -z "$USER_NCCL_P2P_DISABLE" ]]; then
+    NCCL_P2P_DISABLE=1
+  fi
+  if [[ -z "$USER_NCCL_CUMEM_ENABLE" ]]; then
+    NCCL_CUMEM_ENABLE=0
+  fi
+  printf 'ATTN_DP_SIZE=%s: setting NCCL_P2P_DISABLE=%s and NCCL_CUMEM_ENABLE=%s
+' "$ATTN_DP_SIZE" "$NCCL_P2P_DISABLE" "$NCCL_CUMEM_ENABLE" >&2
 fi
 
 if [[ ! -d "$MODEL_DIR" ]]; then
