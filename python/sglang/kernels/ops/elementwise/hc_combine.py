@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -43,6 +44,25 @@ def _jit_hc_combine_module(
             ("hc_combine_split", f"HcCombineSplitKernel<{args}>::run"),
         ],
     )
+
+
+def _use_sm70_fallback() -> bool:
+    cuda_arch = current_arch().cuda
+    return cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5)
+
+
+def _hc_combine_fallback(
+    y: torch.Tensor,
+    r: torch.Tensor,
+    n: torch.Tensor,
+    inject_weight: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    out: torch.Tensor,
+) -> None:
+    from sglang.kernels.ops.elementwise.triton_sm70_hc_combine import triton_hc_combine
+
+    triton_hc_combine(y, r, n, inject_weight, hc_count, hidden_size, out)
 
 
 def hc_combine(
@@ -87,6 +107,10 @@ def hc_combine(
     else:
         out = out.reshape(-1, hc_count * hidden_size)
 
+    if _use_sm70_fallback():
+        _hc_combine_fallback(y, r, n, inject_weight, hc_count, hidden_size, out)
+        return out.reshape(residual.shape)
+
     module = _jit_hc_combine_module(hc_count, hidden_size, residual.dtype)
     module.hc_combine(y, r, n, inject_weight, out)
     return out.reshape(residual.shape)
@@ -128,6 +152,10 @@ def hc_combine_split(
         out = torch.empty_like(r)
     else:
         out = out.reshape(-1, hc_count * hidden_size)
+    if _use_sm70_fallback():
+        _hc_combine_fallback(y, r, n, inject_weight, hc_count, hidden_size, out)
+        return out.reshape(residual.shape)
+
     rows = r.shape[0]
     partials = _get_partials(hc_count, r.device, rows)[:rows]
     module = _jit_hc_combine_module(hc_count, hidden_size, residual.dtype)

@@ -11,7 +11,10 @@ try:
     from torchcodec.decoders import VideoDecoder
 
     _BACKEND = "torchcodec"
-except (ImportError, RuntimeError):
+except (ImportError, OSError, RuntimeError):
+    # torchcodec can fail at import time beyond a plain ImportError:
+    # OSError (torch.ops.load_library) when a bundled CUDA/FFmpeg
+    # library cannot load, RuntimeError from backend initialization.
     _BACKEND = "decord"
 
 

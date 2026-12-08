@@ -272,7 +272,7 @@ class PenaltyStatusPool:
         tables = self.live_tables()
         if tables is None:
             return
-        if _is_cuda and token_ids.is_cuda:
+        if _is_cuda and _has_verify_kernel and token_ids.is_cuda:
             from sglang.kernels.ops.sampling.penalty_counts import (
                 accumulate_penalty_counts,
             )

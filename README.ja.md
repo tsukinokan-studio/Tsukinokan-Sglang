@@ -18,7 +18,8 @@
   <a href="#クイックスタート">⚡ クイックスタート</a> ·
   <a href="#sm86-コア最適化">🛠️ SM86 最適化</a> ·
   <a href="#マルチgpuトポロジー自動最適化">🔀 トポロジー</a> ·
-  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 パラメータ・ドキュメント</a>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 パラメータ・ドキュメント</a> ·
+  <a href="https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple">🚀 Qwen4 デプロイガイド</a>
 </p>
 
 <p>
@@ -65,9 +66,9 @@
 
 ---
 
-## なぜ `--tp 4 --ep 4` が必須なのか
+## デプロイガイド
 
-`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` は MoE エキスパートの中間次元 `moe_intermediate_size = 512`、AutoRound 量子化グループサイズ `group_size = 128` です。`TP=4` のみで分割すると各 GPU の次元が `512 / 4 = 128 == group_size` となり、Marlin INT4 `down_proj` の逆量子化が破綻して文字化けします。**`--tp 4 --ep 4`** を有効にすることで各 GPU に 64 個の完全なエキスパートを保持でき、100% 正常かつ最高スループットで推論できます。
+完全なデプロイ手順については、公式の [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE デプロイガイド](https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple) と [Tsukinokan 追加フラグ・既定値変更一覧](https://tsukinokan-sglang.tsukinokan.com/#doc/tsukinokan-defaults) を参照してください。
 
 ---
 
@@ -77,6 +78,16 @@
 
 - **`pairwise_nvlink`**（例：4 GPU で `0↔1` と `2↔3` が NVLink 接続）：`TP=2 + ATTN_DP_SIZE=2 + EP=4` を自動推奨し、NVLink ペアが隣接するよう `CUDA_VISIBLE_DEVICES` を並び替え、`NCCL_P2P_LEVEL=NVL` と NVLink 内 CustomAllReduce を維持します。
 - **`pcie_only`**（例：4× SM86 PCIe 構成）：NUMA 跨ぎ（`SYS`）を検出し、`NCCL_SHM_DISABLE=0`、`TP > 2` 時の CustomAllReduce 無効化、`ATTN_DP_SIZE > 1` 時のみの `NCCL_P2P_DISABLE=1` / `NCCL_CUMEM_ENABLE=0` を自動設定します。
+
+---
+
+## Prefill CUDA Graph ポリシー（`v0.0.6+`）
+
+Tsukinokan-Sglang はデフォルトで **Prefill CUDA Graph を無効化し、Decode CUDA Graph のみを維持** します（詳細は [Prefill CUDA Graph メモリポリシー](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph) を参照）。上流のデフォルト `breakable` プリフィルグラフは約 50 バケット（`bs=4..4096`）をキャプチャするため、`< SM89` GPU では `cuGraphInstantiateWithFlags` 時にドライバメモリが枯渇しやすくなります。
+
+- **デフォルト動作**：Decode CUDA Graph **有効**、Prefill CUDA Graph **無効**。
+- **手動有効化とバケット制限**：`--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（または `--cuda-graph-bs-prefill 16 64 256 1024`、あるいは `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1`）。
+- **旧イメージ・上流イメージ**：`--disable-prefill-cuda-graph` を使用し、**`--disable-cuda-graph` は使用しないでください**。
 
 ---
 
@@ -110,6 +121,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**：`< SM89` 最適化（FP8 PLE ビットデコード、融合 QSA paged decode、IEEE FP8 E4M3FN、トポロジー自動最適化）+ 公式サイト（`website/`、<https://tsukinokan-sglang.tsukinokan.com/> へ自動デプロイ）（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest` を自動ビルド）
 - **`dev`**：Qwen4・Day-0 モデル対応ブランチ（上流 `qwen4` ベース + SM86 パッチ、`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev` を自動ビルド）
-- **`v100`**：Tesla V100（SM70）向けブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド）— **実験的 / 実機 V100 での十分なテスト未完了**
+- **`v100`**：Tesla V100（SM70） (CUDA 12.8 / cu128)先行対応ブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド；`dev` と同様の先行開発スタイルで `main` + SM70 FP16 / Triton Split-K W4A16 パッチを統合、Day-0 新モデルベースは含まず；実機 V100 での十分なテストは未完了）
 
 > **アップストリームと Fork ネットワークについて：** 本リポジトリは [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）をベースにしており、引き続き上流の変更を追従しています。GitHub の Fork ネットワークに属していないのは、リポジトリ作成時に Fork ボタンから作成し忘れたためであり意図的なものではありません。すでにパッケージやリリースが稼働しているため、このまま維持しています。

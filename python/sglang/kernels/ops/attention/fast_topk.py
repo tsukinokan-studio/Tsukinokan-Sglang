@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -62,6 +63,30 @@ def fast_topk(
     CUDA int32 tensor [B, topk]
     """
     batch = score.shape[0]
+    cuda_arch = current_arch().cuda
+    if cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5):
+        seq_len = score.shape[1]
+        cols = torch.arange(seq_len, device=score.device, dtype=torch.int32).unsqueeze(0)
+        starts = (
+            torch.zeros((batch, 1), device=score.device, dtype=torch.int32)
+            if row_starts is None
+            else row_starts.to(torch.int32).unsqueeze(1)
+        )
+        lens = lengths.to(torch.int32).unsqueeze(1)
+        valid = (cols >= starts) & (cols < starts + lens)
+        masked_score = score.masked_fill(~valid, float("-inf"))
+        k = min(topk, seq_len)
+        _, idx = torch.topk(masked_score, k=k, dim=-1, sorted=False)
+        rel_idx = idx.to(torch.int32) - starts
+        slot_pos = torch.arange(k, device=score.device, dtype=torch.int32).unsqueeze(0)
+        rel_idx = torch.where(slot_pos < lens, rel_idx, torch.full_like(rel_idx, -1))
+        if k < topk:
+            pad = torch.full(
+                (batch, topk - k), -1, device=score.device, dtype=torch.int32
+            )
+            return torch.cat([rel_idx, pad], dim=-1)
+        return rel_idx
+
     indices = score.new_empty((batch, topk), dtype=torch.int32)
 
     module = _jit_fast_topk_module(topk)

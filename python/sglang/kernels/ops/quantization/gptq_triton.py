@@ -218,7 +218,8 @@ def _gptq_w4a16_skinny_gemm_kernel(
                 mask=offs_n < N,
                 other=0,
             )
-            zero = (zero_word >> (4 * (offs_n % 8))) & 0xF
+            # AutoGPTQ stores qzeros biased by one: unpacked 7 means zp 8.
+            zero = ((zero_word >> (4 * (offs_n % 8))) & 0xF) + 1
             b = (b - zero[:, None]).to(scales.dtype) * scales[:, None]
         else:
             b = (b - ZP_BIAS).to(scales.dtype) * scales[:, None]
@@ -240,7 +241,7 @@ def _gptq_w4a16_splitk_gemv_kernel(
     b_ptr,
     scales_ptr,
     zeros_ptr,
-    c_fp32_ptr,
+    partials_ptr,
     N,
     K,
     K8,
@@ -252,7 +253,7 @@ def _gptq_w4a16_splitk_gemv_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """Split-K W4A16 M=1 decode GEMV reading ExLlama-shuffled [N, K/8] weights."""
+    """Write one FP32 Split-K partial per program without atomics."""
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -297,14 +298,43 @@ def _gptq_w4a16_splitk_gemv_kernel(
                 mask=mask_n,
                 other=0,
             )
-            zero = (zero_word >> (4 * (offs_n % 8))) & 0xF
+            # AutoGPTQ stores qzeros biased by one: unpacked 7 means zp 8.
+            zero = ((zero_word >> (4 * (offs_n % 8))) & 0xF) + 1
             b_f32 = (b - zero[:, None]).to(tl.float32) * scales[:, None]
         else:
             b_f32 = (b - ZP_BIAS).to(tl.float32) * scales[:, None]
 
         acc += tl.sum(a[None, :] * b_f32, axis=1)
 
-    tl.atomic_add(c_fp32_ptr + offs_n, acc, mask=mask_n)
+    tl.store(
+        partials_ptr + pid_k.to(tl.int64) * N + offs_n,
+        acc,
+        mask=mask_n,
+    )
+
+
+@triton.jit
+def _gptq_w4a16_splitk_gemv_reduce_kernel(
+    partials_ptr,
+    out_ptr,
+    N,
+    SPLIT_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Reduce GEMV Split-K partials in fixed FP32 order and cast on store."""
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+    for split_idx in range(SPLIT_K):
+        acc += tl.load(
+            partials_ptr + split_idx * N + offs_n,
+            mask=mask_n,
+            other=0.0,
+        )
+
+    tl.store(out_ptr + offs_n, acc.to(out_ptr.type.element_ty), mask=mask_n)
 
 
 @triton.jit
@@ -313,7 +343,7 @@ def _gptq_w4a16_splitk_gemm_kernel(
     b_ptr,
     scales_ptr,
     zeros_ptr,
-    c_fp32_ptr,
+    partials_ptr,
     M,
     N,
     K,
@@ -327,7 +357,7 @@ def _gptq_w4a16_splitk_gemm_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """Split-K W4A16 skinny GEMM for small batch sizes (2 <= M <= 16)."""
+    """Write one FP32 Split-K partial per program without atomics."""
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     pid_k = tl.program_id(2)
@@ -380,21 +410,80 @@ def _gptq_w4a16_splitk_gemm_kernel(
                 mask=mask_n,
                 other=0,
             )
-            zero = (zero_word >> (4 * (offs_n % 8))) & 0xF
+            # AutoGPTQ stores qzeros biased by one: unpacked 7 means zp 8.
+            zero = ((zero_word >> (4 * (offs_n % 8))) & 0xF) + 1
             b = (b - zero[:, None]).to(scales.dtype) * scales[:, None]
         else:
             b = (b - ZP_BIAS).to(scales.dtype) * scales[:, None]
 
         accumulator += tl.dot(a, tl.trans(b.to(a.dtype)), out_dtype=tl.float32)
 
-    c_ptrs = c_fp32_ptr + offs_m_i64[:, None] * N + offs_n[None, :]
-    tl.atomic_add(c_ptrs, accumulator, mask=mask_m[:, None] & mask_n[None, :])
+    partial_ptrs = (
+        partials_ptr
+        + pid_k.to(tl.int64) * M * N
+        + offs_m_i64[:, None] * N
+        + offs_n[None, :]
+    )
+    tl.store(
+        partial_ptrs,
+        accumulator,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+@triton.jit
+def _gptq_w4a16_splitk_gemm_reduce_kernel(
+    partials_ptr,
+    out_ptr,
+    M,
+    N,
+    SPLIT_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Reduce GEMM Split-K partials in fixed FP32 order and cast on store."""
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_m_i64 = offs_m.to(tl.int64)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for split_idx in range(SPLIT_K):
+        acc += tl.load(
+            partials_ptr
+            + split_idx * M.to(tl.int64) * N
+            + offs_m_i64[:, None] * N
+            + offs_n[None, :],
+            mask=mask_m[:, None] & mask_n[None, :],
+            other=0.0,
+        )
+
+    tl.store(
+        out_ptr + offs_m_i64[:, None] * N + offs_n[None, :],
+        acc.to(out_ptr.type.element_ty),
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _cuda_device_capability(device: torch.device) -> tuple[int, int, int]:
+    """Return ``(major, minor, num_sms)`` for a CUDA device.
+
+    Cached because the W4A16 decode dispatch queries it once per layer per
+    forward; the capability and SM count never change at runtime.
+    """
+    major, minor = torch.cuda.get_device_capability(device)
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    return major, minor, num_sms
 
 
 def _is_sm70_cuda(device: torch.device) -> bool:
     if device.type != "cuda" or not torch.cuda.is_available():
         return False
-    major, minor = torch.cuda.get_device_capability(device)
+    major, minor, _ = _cuda_device_capability(device)
     return major == 7 and minor == 0
 
 
@@ -442,22 +531,35 @@ def gptq_w4a16_skinny_gemm(
     # For low-concurrency decode on CUDA (especially V100 SM70 with 80 SMs),
     # Split-K keeps all SMs saturated without writing dequantized weights to HBM.
     if is_cuda and m == 1 and k >= 512:
-        block_n = 32 if n >= 2048 else 16
+        if is_sm70:
+            # V100 (SM70): 80 SMs, ~900 GB/s HBM2, 96KB shared memory.
+            # A 32-wide N tile gives each of the 128 threads 2 packed weight
+            # words per k-iteration (more memory-level parallelism than the
+            # 16-wide ROCm tile), and split-K targets 2 resident CTAs per SM.
+            # For N >= 1024 the grid cdiv(N, block_n) * split_k then always
+            # saturates all 80 SMs (>= 80 CTAs, 160 where the grid allows).
+            block_n = 32
+            target_ctas = 2 * _cuda_device_capability(input.device)[2]
+        else:
+            block_n = 32 if n >= 2048 else 16
+            target_ctas = 128
         block_k = min(64, effective_group_size)
         num_k_blocks = triton.cdiv(k, block_k)
         grid_n = triton.cdiv(n, block_n)
-        target_ctas = 160 if is_sm70 else 128
+        # split_k <= 16 and k_blocks_per_split >= 1 keep every split non-empty.
         split_k = min(16, max(1, triton.cdiv(target_ctas, grid_n)), num_k_blocks)
         if split_k > 1:
             k_blocks_per_split = triton.cdiv(num_k_blocks, split_k)
             actual_splits = triton.cdiv(num_k_blocks, k_blocks_per_split)
-            out_fp32 = torch.zeros((m, n), dtype=torch.float32, device=input.device)
+            partials = torch.empty(
+                (actual_splits, m, n), dtype=torch.float32, device=input.device
+            )
             _gptq_w4a16_splitk_gemv_kernel[(grid_n, actual_splits)](
                 input,
                 qweight,
                 scales,
                 qzeros if qzeros is not None else scales,
-                out_fp32,
+                partials,
                 n,
                 k,
                 k8,
@@ -471,7 +573,16 @@ def gptq_w4a16_skinny_gemm(
                 num_warps=4,
                 num_stages=2 if is_sm70 else 1,
             )
-            return out_fp32.to(input.dtype)
+            output = torch.empty((m, n), dtype=input.dtype, device=input.device)
+            _gptq_w4a16_splitk_gemv_reduce_kernel[(grid_n,)](
+                partials,
+                output,
+                n,
+                SPLIT_K=actual_splits,
+                BLOCK_N=block_n,
+                num_warps=4,
+            )
+            return output
 
     if is_cuda and 1 < m <= 16 and k >= 512:
         block_m = 16
@@ -480,20 +591,33 @@ def gptq_w4a16_skinny_gemm(
         num_k_blocks = triton.cdiv(k, block_k)
         grid_m = triton.cdiv(m, block_m)
         grid_n = triton.cdiv(n, block_n)
-        target_ctas = 160 if is_sm70 else 128
+        if is_sm70:
+            # V100 (SM70): target 2 resident CTAs per SM; allow up to 16
+            # splits so small-N shapes can still reach 80+ CTAs.
+            target_ctas = 2 * _cuda_device_capability(input.device)[2]
+            max_split_k = 16
+        else:
+            target_ctas = 128
+            max_split_k = 8
+        # split_k <= 16 and k_blocks_per_split >= 1 keep every split non-empty
+        # while cdiv(M, block_m) * cdiv(N, block_n) * split_k saturates 80 SMs.
         split_k = min(
-            8, max(1, triton.cdiv(target_ctas, grid_m * grid_n)), num_k_blocks
+            max_split_k,
+            max(1, triton.cdiv(target_ctas, grid_m * grid_n)),
+            num_k_blocks,
         )
         if split_k > 1:
             k_blocks_per_split = triton.cdiv(num_k_blocks, split_k)
             actual_splits = triton.cdiv(num_k_blocks, k_blocks_per_split)
-            out_fp32 = torch.zeros((m, n), dtype=torch.float32, device=input.device)
+            partials = torch.empty(
+                (actual_splits, m, n), dtype=torch.float32, device=input.device
+            )
             _gptq_w4a16_splitk_gemm_kernel[(grid_m, grid_n, actual_splits)](
                 input,
                 qweight,
                 scales,
                 qzeros if qzeros is not None else scales,
-                out_fp32,
+                partials,
                 m,
                 n,
                 k,
@@ -509,7 +633,18 @@ def gptq_w4a16_skinny_gemm(
                 num_warps=4,
                 num_stages=2 if is_sm70 else 1,
             )
-            return out_fp32.to(input.dtype)
+            output = torch.empty((m, n), dtype=input.dtype, device=input.device)
+            _gptq_w4a16_splitk_gemm_reduce_kernel[(grid_m, grid_n)](
+                partials,
+                output,
+                m,
+                n,
+                SPLIT_K=actual_splits,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_warps=4,
+            )
+            return output
 
     tuned_config = (
         None if is_cuda else _gfx1151_w4a16_config(m, k, n, effective_group_size)

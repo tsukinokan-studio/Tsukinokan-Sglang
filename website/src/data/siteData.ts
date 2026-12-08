@@ -3,24 +3,214 @@ import type { Lang } from "./i18n";
 export type { Lang };
 
 export type DeployMode = "uv" | "pip" | "docker" | "script" | "preflight";
-export type CudaVersion = "cu129" | "cu130";
+export type CudaVersion = "cu128" | "cu129" | "cu130";
+export type BuildBranch = "main" | "dev" | "v100";
+export type PlatformType = "cuda";
 
-export const RELEASE_VERSION = "v0.0.1";
+export interface BranchReleaseInfo {
+  tag: string;
+  whlUrl: string;
+}
+
+export const RELEASE_VERSION = "v0.0.6";
 export const RELEASE_WHL_URL = `https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/${RELEASE_VERSION}/sglang-${RELEASE_VERSION.slice(1)}-py3-none-any.whl`;
 
-export function buildInstallCommand(opts: {
-  deploy: DeployMode;
+export const DEFAULT_BRANCH_RELEASES: Record<BuildBranch, BranchReleaseInfo> = {
+  main: {
+    tag: "v0.0.6",
+    whlUrl:
+      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.6/sglang-0.0.6-py3-none-any.whl",
+  },
+  dev: {
+    tag: "v0.0.6-dev",
+    whlUrl:
+      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.6-dev/sglang-0.0.6.dev0-py3-none-any.whl",
+  },
+  v100: {
+    tag: "v0.0.6-v100",
+    whlUrl:
+      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.6-v100/sglang-0.0.6.post70-py3-none-any.whl",
+  },
+};
+
+export const DEPLOY_GUIDE_SLUG = "qwen4-35b-a3b-w4a16-autoround-fp8ple";
+export const TSUKINOKAN_DEFAULTS_SLUG = "tsukinokan-defaults";
+
+export interface GuideCode {
+  titleZh: string;
+  titleEn: string;
+  codeZh: string;
+  codeEn: string;
+}
+
+export interface GuideSection {
+  id: string;
+  titleZh: string;
+  titleEn: string;
+  bodyZh: string[];
+  bodyEn: string[];
+  link?: { labelZh: string; labelEn: string; href: string };
+  codes?: GuideCode[];
+}
+
+export interface DeployGuide {
+  slug: string;
+  titleZh: string;
+  titleEn: string;
+  subtitleZh: string;
+  subtitleEn: string;
+  hfUrl: string;
+  sections: GuideSection[];
+}
+
+export const DEPLOY_GUIDE: DeployGuide = {
+  slug: DEPLOY_GUIDE_SLUG,
+  titleZh: "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南",
+  titleEn: "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE Deployment Guide",
+  subtitleZh:
+    "在 < SM89（Ampere SM86 及更早 NVIDIA GPU）上使用 Tsukinokan-Sglang（dev 分支 / :dev 镜像）运行 Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE：模型概览、为什么必须开启 --tp 4 --ep 4、FP8 PLE 主机内存卸载，以及推荐启动命令。",
+  subtitleEn:
+    "Run Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE on < SM89 (Ampere SM86 and older NVIDIA GPUs) with Tsukinokan-Sglang (dev branch / :dev image): model overview, why --tp 4 --ep 4 is mandatory, FP8 PLE host offload, and recommended launch commands.",
+  hfUrl: "https://huggingface.co/TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE",
+  sections: [
+    {
+      id: "guide-overview",
+      titleZh: "模型概览与 Hugging Face",
+      titleEn: "Model Overview & Hugging Face",
+      bodyZh: [
+        "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 是 TSUKINOKAN-STUDIO 发布的 4-bit AutoRound 量化 MoE 模型：256 个 MoE 专家完整保留（moe_intermediate_size = 512，量化 group_size = 128），并将约 20GB FP8 PLE 权重卸载至锁页主机内存。",
+        "本页是独立部署指南：说明为什么必须开启 --tp 4 --ep 4、FP8 PLE 主机卸载与 < SM89 加速如何工作，以及推荐启动命令。",
+      ],
+      bodyEn: [
+        "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE is a 4-bit AutoRound-quantized MoE model published by TSUKINOKAN-STUDIO: all 256 MoE experts are preserved intact (moe_intermediate_size = 512, quantization group_size = 128), with ~20GB of FP8 PLE weights offloaded to pinned host RAM.",
+        "This page is the standalone deployment guide: it explains why --tp 4 --ep 4 is mandatory, how FP8 PLE host offload and < SM89 acceleration work, and the recommended launch commands.",
+      ],
+      link: {
+        labelZh: "前往 Hugging Face 下载模型",
+        labelEn: "Download on Hugging Face",
+        href: "https://huggingface.co/TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE",
+      },
+    },
+    {
+      id: "guide-tp-ep",
+      titleZh: "为什么必须开启 --tp 4 --ep 4",
+      titleEn: "Why --tp 4 --ep 4 Is Mandatory",
+      bodyZh: [
+        "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 单个 MoE 专家的 moe_intermediate_size = 512，而 AutoRound 量化分组 group_size = 128。若仅开 TP=4 而不开专家并行（EP），每卡专家维度会被切为 512 / 4 = 128，刚好撞上单组边界导致 Marlin INT4 down_proj 反量化损坏并输出乱码。开启 --tp 4 --ep 4 后每卡保留 64 颗完整专家，推理 100% 连贯且吞吐最高。",
+      ],
+      bodyEn: [
+        "The moe_intermediate_size of a single MoE expert in Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE is 512, while the AutoRound quantization group_size = 128. With only TP=4 and no expert parallelism (EP), each GPU's expert dimension is sharded to 512 / 4 = 128, which exactly hits the single-group boundary, corrupting Marlin INT4 down_proj dequantization and producing gibberish. Enabling --tp 4 --ep 4 keeps 64 intact experts per GPU, with 100% coherent inference and peak throughput.",
+      ],
+    },
+    {
+      id: "guide-fp8-ple",
+      titleZh: "FP8 PLE 主机卸载与 < SM89 加速",
+      titleEn: "FP8 PLE Host Offload & < SM89 Acceleration",
+      bodyZh: [
+        "约 20GB FP8 PLE 权重常驻锁页主机内存（pinned host RAM），大幅减轻多卡显存压力。",
+        "Tsukinokan-Sglang 为 < SM89 GPU 提供 IEEE 754 E4M3FN → fp32 → bf16 位级 FP8 解码，配合融合 Split-KV QSA 快路径（支持 --kv-cache-dtype fp8_e4m3），在老架构显卡上实现高速稳定推理。",
+      ],
+      bodyEn: [
+        "~20GB of FP8 PLE weights stay resident in pinned host RAM, greatly reducing multi-GPU VRAM pressure.",
+        "Tsukinokan-Sglang provides bitwise IEEE 754 E4M3FN → fp32 → bf16 FP8 decoding for < SM89 GPUs without native fp8e4nv instructions, paired with the fused Split-KV QSA fast path (--kv-cache-dtype fp8_e4m3) for fast, stable inference on legacy GPUs.",
+      ],
+    },
+    {
+      id: "guide-launch",
+      titleZh: "推荐启动命令",
+      titleEn: "Recommended Launch Commands",
+      bodyZh: [
+        "以下两种启动方式均启用 --tp 4 --ep 4，请将模型路径指向 Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 权重目录。",
+      ],
+      bodyEn: [
+        "Both launch methods below enable --tp 4 --ep 4; point the model path at the Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE weights directory.",
+      ],
+      codes: [
+        {
+          titleZh: "scripts/launch.sh",
+          titleEn: "scripts/launch.sh",
+          codeZh: [
+            "git clone -b dev https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+            "cd Tsukinokan-Sglang",
+            "",
+            "# 默认 fp8_e4m3 KV + 持久化 /root/.cache 启动",
+            "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+            "  scripts/launch.sh",
+          ].join("\n"),
+          codeEn: [
+            "git clone -b dev https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+            "cd Tsukinokan-Sglang",
+            "",
+            "# Launch with default fp8_e4m3 KV cache and persistent /root/.cache",
+            "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+            "  scripts/launch.sh",
+          ].join("\n"),
+        },
+        {
+          titleZh: "sglang serve",
+          titleEn: "sglang serve",
+          codeZh: [
+            "python3 -m sglang.launch_server \\",
+            "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+            "  --tp 4 --ep 4 \\",
+            "  --host 0.0.0.0 --port 19080",
+          ].join("\n"),
+          codeEn: [
+            "python3 -m sglang.launch_server \\",
+            "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+            "  --tp 4 --ep 4 \\",
+            "  --host 0.0.0.0 --port 19080",
+          ].join("\n"),
+        },
+      ],
+    },
+    {
+      id: "guide-branch-image",
+      titleZh: "分支 / 镜像提示",
+      titleEn: "Branch / Image Notice",
+      bodyZh: [
+        "截至 2026-12-07（东京时间），上游 sglang main 暂不支持 Qwen4，请使用 dev 分支或 ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev 镜像；main / :latest 构建目前面向 < SM89 优化运行时。",
+      ],
+      bodyEn: [
+        "As of 2026-12-07 (Tokyo time), upstream sglang main does not yet support Qwen4 — please use the dev branch or the ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev image; the main / :latest builds currently target the < SM89 optimized runtime.",
+      ],
+    },
+  ],
+};
+
+export function buildInstallCommand(opts: {  deploy: DeployMode;
   cuda: CudaVersion;
+  build?: BuildBranch;
+  whlUrl?: string;
 }): string {
-  const { deploy, cuda } = opts;
+  const { deploy, cuda, build = "main", whlUrl } = opts;
+  const resolvedWhlUrl = whlUrl || DEFAULT_BRANCH_RELEASES[build].whlUrl;
+  const dockerTag = build === "main" ? "latest" : build;
+  const cloneBranchFlag = build === "main" ? "" : ` -b ${build}`;
 
   if (deploy === "uv" || deploy === "pip") {
     const installer = deploy === "uv" ? "uv pip install" : "pip install";
 
+    if (cuda === "cu128") {
+      const lines = [
+        `${installer} \\`,
+        `  "${resolvedWhlUrl}" \\`,
+        "  sglang-kernel \\",
+        "  --extra-index-url https://sgl-project.github.io/whl/cu128/ \\",
+        deploy === "uv"
+          ? "  --extra-index-url https://download.pytorch.org/whl/cu128 \\"
+          : "  --extra-index-url https://download.pytorch.org/whl/cu128",
+      ];
+      if (deploy === "uv") {
+        lines.push("  --index-strategy unsafe-best-match");
+      }
+      return lines.join("\n");
+    }
+
     if (cuda === "cu130") {
       const lines = [
         `${installer} \\`,
-        `  "${RELEASE_WHL_URL}" \\`,
+        `  "${resolvedWhlUrl}" \\`,
         "  sglang-kernel \\",
         "  --extra-index-url https://sgl-project.github.io/whl/cu130/ \\",
         deploy === "uv"
@@ -47,35 +237,59 @@ export function buildInstallCommand(opts: {
       ...lines,
       "",
       `${installer} --no-deps --force-reinstall \\`,
-      `  "${RELEASE_WHL_URL}"`,
+      `  "${resolvedWhlUrl}"`,
     ].join("\n");
   }
 
   if (deploy === "preflight") {
+    const preflightCmd =
+      build === "v100"
+        ? "python3 scripts/preflight_check.py --simulate-sm 70"
+        : "python3 scripts/preflight_check.py";
     return [
-      "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+      `git clone${cloneBranchFlag} https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git`,
       "cd Tsukinokan-Sglang",
-      "python3 scripts/preflight_check.py",
+      preflightCmd,
     ].join("\n");
   }
 
   if (deploy === "script") {
+    const comment =
+      build === "dev"
+        ? "# dev branch: Qwen4 & Day-0 preview"
+        : build === "v100"
+          ? "# v100 branch: Tesla V100 (SM70) float16 + Triton Split-K W4A16 (note: Qwen4 requires dev)"
+          : "# main branch: < SM89 optimized runtime (note: Qwen4 currently requires dev)";
     return [
-      "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+      comment,
+      `git clone${cloneBranchFlag} https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git`,
       "cd Tsukinokan-Sglang",
       "scripts/launch.sh",
     ].join("\n");
   }
 
+  const dockerComment =
+    build === "dev"
+      ? "# :dev image: Qwen4 & Day-0 preview"
+      : build === "v100"
+        ? "# :v100 image: Tesla V100 (SM70) preview (note: Qwen4 currently requires :dev)"
+        : "# :latest image: < SM89 optimized runtime (note: Qwen4 currently requires :dev)";
+  const modelArg =
+    build === "dev"
+      ? "    --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\"
+      : build === "v100"
+        ? "    --model-path /models/Qwen2.5-7B-Instruct-GPTQ-Int4 --dtype float16 --kv-cache-dtype float16 --attention-backend triton \\"
+        : "    --model-path /models/Qwen2.5-7B-Instruct-GPTQ-Int4 \\";
   return [
-    "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest",
+    dockerComment,
+    `docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:${dockerTag}`,
     "",
     "docker run --gpus all --ipc=host \\",
     "  -p 19080:19080 \\",
     "  -v /path/to/models:/models \\",
-    "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest \\",
+    `  ghcr.io/tsukinokan-studio/tsukinokan-sglang:${dockerTag} \\`,
     "  python3 -m sglang.launch_server \\",
-    "    --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+    modelArg,
     "    --host 0.0.0.0 --port 19080",
   ].join("\n");
 }
@@ -170,9 +384,59 @@ export interface DocSection {
   bodyZh: string[];
   bodyEn: string[];
   code?: string;
+  codeZh?: string;
+  codeEn?: string;
+}
+
+export function getLocalizedCode(
+  item: { code?: string; codeZh?: string; codeEn?: string },
+  contentIsZh: boolean
+): string | undefined {
+  return contentIsZh ? (item.codeZh ?? item.code) : (item.codeEn ?? item.code);
 }
 
 export const DOC_SECTIONS: DocSection[] = [
+  {
+    id: TSUKINOKAN_DEFAULTS_SLUG,
+    titleZh: "0. Tsukinokan 额外参数与修改的默认行为总览",
+    titleEn: "0. Tsukinokan Custom Flags & Modified Defaults",
+    bodyZh: [
+      "本页汇总 Tsukinokan-Sglang 相比上游 SGLang 额外新增的启动参数、默认行为改动与运行时自动优化（独立链接：#doc/tsukinokan-defaults）：",
+      "1. Prefill CUDA Graph 默认关闭（v0.0.6+，cuda_graph_config.py / memory_hook.py）：default_prefill_backend() 默认返回 disabled，完整保留 Decode CUDA Graph 加速，避免上游默认捕获 ~50 档分段图（bs=4..4096）在 cuGraphInstantiateWithFlags 阶段撑爆 < SM89 显卡驱动内存。大显存如需手动开启并限档，可使用 --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512（或 --cuda-graph-bs-prefill 16 64 256 1024），或设置 SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1；显式开启时非 MLA Prefill 图显存预留也由 8 MB/档提升至 32 MB/档。",
+      "2. 动态 MTP 并发阈值 --speculative-adaptive-max-bs N（spec.py / adaptive_spec_params.py / eagle_worker_v2.py）：Tsukinokan 额外新增 CLI 参数（SM86 甜蜜点推荐设为 5）。batch_size < N 时自动走 NEXTN MTP 加速单路生成，batch_size >= N 时自动退化为 0 步跳过 draft 保住高并发吞吐（注意 MTP 权重仍常驻显存）。",
+      "3. < SM89 软件 FP8 位级解码与默认 PLE 卸载（qwen4_exp.py / qwen_sparse_attn_backend.py / sparse_attn.py）：CUDA + bfloat16 下默认自动开启 --ple-offload-embedding（将 ~20GB FP8 PLE 权重卸载至锁页主机内存）；通过软件 IEEE 754 E4M3FN 位级解码与 Fused Split-KV QSA Paged Decode，在 < SM89 显卡上解锁 --kv-cache-dtype fp8_e4m3。",
+      "4. GPU 拓扑与 NCCL 自动调优（tsukinokan_topology.py / launch_server.py / scripts/launch.sh）：启动时自动解析 nvidia-smi topo -m（设置 TSUKINOKAN_AUTO_TOPOLOGY=0 可关闭）：纯 PCIe 且 TP > 2 时自动禁用 CustomAllReduce；两两 NVLink 时自动重排 CUDA_VISIBLE_DEVICES 并注入 NCCL_P2P_LEVEL=NVL；ATTN_DP_SIZE > 1 时自动注入 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0。",
+      "5. Tesla V100（SM70）v100 分支专属改动：CUDA 12.8 (cu128) PyTorch 运行时、强制 float16 路径，以及 Triton Split-K W4A16 / RoPE / RMSNorm / SiLU / GPTQ 回退实现。",
+    ],
+    bodyEn: [
+      "This page summarizes all custom CLI flags, modified defaults, and runtime auto-tuning added in Tsukinokan-Sglang compared to upstream SGLang (permalink: #doc/tsukinokan-defaults):",
+      "1. Prefill CUDA Graph Disabled by Default (v0.0.6+, cuda_graph_config.py / memory_hook.py): default_prefill_backend() returns disabled while keeping Decode CUDA Graph active, preventing upstream's ~50-bucket piecewise prefill capture (bs=4..4096) from exhausting driver memory in cuGraphInstantiateWithFlags on < SM89 GPUs. Opt in with --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512 (or --cuda-graph-bs-prefill 16 64 256 1024, or SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1); non-MLA prefill graph memory reserve is raised from 8 MB to 32 MB per bucket.",
+      "2. Adaptive MTP Concurrency Threshold --speculative-adaptive-max-bs N (spec.py / adaptive_spec_params.py / eagle_worker_v2.py): Custom CLI flag (recommended N=5 on SM86). Runs NEXTN MTP when batch_size < N for fast single-stream decode and drops drafting to 0 steps when batch_size >= N to preserve high-concurrency throughput (MTP weights remain resident in VRAM).",
+      "3. < SM89 Software FP8 Bitwise Decode & Auto PLE Offload (qwen4_exp.py / qwen_sparse_attn_backend.py / sparse_attn.py): Automatically enables --ple-offload-embedding on CUDA + bfloat16 (~20GB FP8 PLE in pinned host RAM) and unlocks --kv-cache-dtype fp8_e4m3 on < SM89 via IEEE 754 E4M3FN bitwise decode and Fused Split-KV QSA Paged Decode.",
+      "4. GPU Topology & NCCL Auto-Tuning (tsukinokan_topology.py / launch_server.py / scripts/launch.sh): Parses nvidia-smi topo -m on startup (disable via TSUKINOKAN_AUTO_TOPOLOGY=0): disables CustomAllReduce on PCIe-only TP > 2, reorders CUDA_VISIBLE_DEVICES and sets NCCL_P2P_LEVEL=NVL on pairwise NVLink, and injects NCCL_P2P_DISABLE=1 + NCCL_CUMEM_ENABLE=0 when ATTN_DP_SIZE > 1.",
+      "5. Tesla V100 (SM70) v100 Branch Extras: CUDA 12.8 (cu128) PyTorch runtime, float16 routing, and Triton Split-K W4A16 / RoPE / RMSNorm / SiLU / GPTQ fallbacks.",
+    ],
+    codeZh: [
+      "# 手动开启并限制 Prefill CUDA Graph 档位（v0.0.6+ 默认关闭）",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "",
+      "# 动态 MTP 甜蜜点阈值（< 5 路开启 MTP，>= 5 路自动跳过）",
+      "--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --speculative-adaptive-max-bs 5",
+      "",
+      "# 关闭自动 GPU 拓扑调优（如需完全手动控制 NCCL）",
+      "TSUKINOKAN_AUTO_TOPOLOGY=0 sglang serve ...",
+    ].join("\n"),
+    codeEn: [
+      "# Opt in to Prefill CUDA Graph with capped buckets (disabled by default in v0.0.6+)",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "",
+      "# Adaptive MTP threshold (MTP on for batch_size < 5, skipped for >= 5)",
+      "--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --speculative-adaptive-max-bs 5",
+      "",
+      "# Disable automatic GPU topology & NCCL tuning",
+      "TSUKINOKAN_AUTO_TOPOLOGY=0 sglang serve ...",
+    ].join("\n"),
+  },
   {
     id: "quickstart",
     titleZh: "1. 快速安装与一键启动",
@@ -185,7 +449,7 @@ export const DOC_SECTIONS: DocSection[] = [
       "Tsukinokan-Sglang provides a ready-to-run runtime image and launcher for < SM89 (Ampere SM86 and legacy NVIDIA GPUs), resolving native fp8e4nv errors while delivering faster kernels.",
       "Use scripts/launch.sh to launch with fp8_e4m3 KV cache and persistent /root/.cache JIT caching.",
     ],
-    code: [
+    codeZh: [
       "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
       "cd Tsukinokan-Sglang",
       "",
@@ -194,6 +458,17 @@ export const DOC_SECTIONS: DocSection[] = [
       "  scripts/launch.sh",
       "",
       "# 开启 HiCache（主机内存 + NVMe 持久化）",
+      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
+    ].join("\n"),
+    codeEn: [
+      "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
+      "cd Tsukinokan-Sglang",
+      "",
+      "# Launch with default fp8_e4m3 KV cache and persistent /root/.cache",
+      "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  scripts/launch.sh",
+      "",
+      "# Enable HiCache (host RAM + NVMe persistence)",
       "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
     ].join("\n"),
   },
@@ -211,7 +486,26 @@ export const DOC_SECTIONS: DocSection[] = [
       "For PCIe-only or pairwise-NVLink topologies, use DP2 + TP2 + EP4; if NCCL raises CUDA error 205, also set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0.",
       "Enable HiCache for KV reuse across restarts with ENABLE_HICACHE=1 HICACHE_SIZE=10. Set AUTO_TOPOLOGY=1 to let the launcher choose the topology automatically.",
     ],
-    code: [
+    codeZh: [
+      "# TP4 + EP4",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 4 --ep 4 --host 0.0.0.0 --port 19080",
+      "",
+      "# DP2 + TP2 + EP4",
+      "NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0 \\",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 2 --attn-dp-size 2 --ep 4 \\",
+      "  --host 0.0.0.0 --port 19080",
+      "",
+      "# HiCache",
+      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
+      "",
+      "# 自动选择拓扑",
+      "AUTO_TOPOLOGY=1 scripts/launch.sh",
+    ].join("\n"),
+    codeEn: [
       "# TP4 + EP4",
       "python3 -m sglang.launch_server \\",
       "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
@@ -297,12 +591,46 @@ export const DOC_SECTIONS: DocSection[] = [
       "When running --attn-dp-size 2 on consumer PCIe GPUs, set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0 to prevent CUDA error 205 (CUDA_ERROR_MAP_FAILED). scripts/launch.sh handles this automatically when ATTN_DP_SIZE > 1.",
       "Run scripts/preflight_check.py before launch to validate SM capability, TP/EP alignment, and KV cache dtype support.",
     ],
-    code: [
+    codeZh: [
       "# 模拟 SM86 自检",
       "python3 scripts/preflight_check.py --simulate-sm 86 --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3",
       "",
       "# 查询已启动的 OpenAI 兼容接口",
       "curl http://127.0.0.1:19080/v1/models",
+    ].join("\n"),
+    codeEn: [
+      "# Simulate SM86 preflight check",
+      "python3 scripts/preflight_check.py --simulate-sm 86 --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3",
+      "",
+      "# Query the running OpenAI-compatible API",
+      "curl http://127.0.0.1:19080/v1/models",
+    ].join("\n"),
+  },
+  {
+    id: "prefill-cuda-graph",
+    titleZh: "7. Prefill CUDA Graph 显存策略（v0.0.6+）",
+    titleEn: "7. Prefill CUDA Graph Memory Policy (v0.0.6+)",
+    bodyZh: [
+      "Tsukinokan-Sglang v0.0.6+ 默认关闭 Prefill CUDA Graph，同时完整保留 Decode CUDA Graph 加速。上游默认开启的 breakable 分段 Prefill 图会捕获约 50 档（bs=4..4096），在 < SM89 卡配合 --mem-fraction-static 或长上下文时易在 cuGraphInstantiateWithFlags 阶段耗尽 CUDA 驱动内核节点显存。",
+      "若大显存场景需要手动开启 Prefill 图，建议通过 --cuda-graph-max-bs-prefill 或 --cuda-graph-bs-prefill 限制档位（或设置 SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1）；若在未更新镜像遇到同类报错，请使用 --disable-prefill-cuda-graph，切勿使用 --disable-cuda-graph。",
+    ],
+    bodyEn: [
+      "Tsukinokan-Sglang v0.0.6+ disables Prefill CUDA Graph by default while keeping Decode CUDA Graph active. Upstream's default breakable prefill backend captures ~50 buckets (bs=4..4096), which can exhaust CUDA driver kernel-node memory in cuGraphInstantiateWithFlags on < SM89 GPUs.",
+      "For large-VRAM opt-in, cap buckets with --cuda-graph-max-bs-prefill or --cuda-graph-bs-prefill (or set SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1). On older/upstream images, use --disable-prefill-cuda-graph—never --disable-cuda-graph.",
+    ],
+    codeZh: [
+      "# 高级用户手动开启并限制 Prefill CUDA Graph 档位",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "",
+      "# 或仅捕获指定档位",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 16 64 256 1024",
+    ].join("\n"),
+    codeEn: [
+      "# Opt-in to Prefill CUDA Graph with a capped bucket ceiling",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "",
+      "# Or capture only specific token buckets",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 16 64 256 1024",
     ].join("\n"),
   },
 ];
@@ -311,6 +639,7 @@ export interface BlogPost {
   slug: string;
   date: string;
   tag: string;
+  guideSlug?: string;
   titleZh: string;
   titleEn: string;
   summaryZh: string;
@@ -323,30 +652,33 @@ export interface BlogPost {
     href: string;
   };
   code?: string;
+  codeZh?: string;
+  codeEn?: string;
 }
 
 export const BLOG_POSTS: BlogPost[] = [
   {
-    slug: "qwen4-35b-a3b-w4a16-autoround-fp8ple",
+    slug: DEPLOY_GUIDE_SLUG,
+    guideSlug: DEPLOY_GUIDE_SLUG,
     date: "2026-12-07",
-    tag: "Model release",
-    titleZh: "推荐量化模型：Qwen4-35B-A3B W4A16 AutoRound + FP8 PLE",
-    titleEn: "Recommended Quant: Qwen4-35B-A3B W4A16 AutoRound + FP8 PLE",
+    tag: "Deployment Guide",
+    titleZh: "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南",
+    titleEn: "Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE Deployment Guide",
     summaryZh:
-      "我们发布的 TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 采用 4-bit AutoRound（group_size=128）完整保留 256 个 MoE 专家与 moe_intermediate_size=512，并将约 20GB FP8 PLE 权重卸载至锁页主机内存，配合 Tsukinokan-Sglang 在 < SM89 老卡上也能高速稳定运行。",
+      "我们发布的 TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 采用 4-bit AutoRound（group_size=128）完整保留 256 个 MoE 专家与 moe_intermediate_size=512，并将约 20GB FP8 PLE 权重卸载至锁页主机内存，配合 Tsukinokan-Sglang（dev 分支 / :dev 镜像）在 < SM89 老卡上也能高速稳定运行。",
     summaryEn:
-      "TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE uses 4-bit AutoRound (group_size=128) while preserving all 256 MoE experts and moe_intermediate_size=512, offloading ~20GB FP8 PLE weights to pinned host RAM for fast, stable inference on < SM89 GPUs.",
+      "TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE uses 4-bit AutoRound (group_size=128) while preserving all 256 MoE experts and moe_intermediate_size=512, offloading ~20GB FP8 PLE weights to pinned host RAM for fast, stable inference on < SM89 GPUs via Tsukinokan-Sglang (dev branch / :dev image).",
     highlightsZh: [
-      "4-bit AutoRound：group_size=128，保留完整 256 个 MoE 专家与 moe_intermediate_size=512。",
+      "为什么必须开启 --tp 4 --ep 4：Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 单个 MoE 专家的 moe_intermediate_size = 512，而 AutoRound 量化分组 group_size = 128。若仅开 TP=4 而不开专家并行（EP），每卡专家维度会被切为 512 / 4 = 128，刚好撞上单组边界导致 Marlin INT4 down_proj 反量化损坏并输出乱码。开启 --tp 4 --ep 4 后每卡保留 64 颗完整专家，推理 100% 连贯且吞吐最高。",
       "FP8 PLE offload：约 20GB PLE 权重常驻锁页主机内存，大幅减轻多卡显存压力。",
-      "配合 --tp 4 --ep 4 保持量化分组对齐，推理 100% 连贯且吞吐更高。",
-      "完美适配 Tsukinokan-Sglang 的 < SM89 软件 FP8 位解码与融合 QSA 快路径。",
+      "完美适配 Tsukinokan-Sglang 的 < SM89 软件 FP8 位解码与融合 QSA 快路径（支持 --kv-cache-dtype fp8_e4m3）。",
+      "截至 2026/12/07 东京时间，上游 sglang main 暂不支持 Qwen4，请拉取 dev 分支或 ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev 镜像。",
     ],
     highlightsEn: [
-      "4-bit AutoRound with group_size=128, preserving all 256 MoE experts and moe_intermediate_size=512.",
+      "Why --tp 4 --ep 4 is required: each MoE expert has moe_intermediate_size = 512 with AutoRound group_size = 128. Pure TP=4 shards each expert to 512 / 4 = 128 == group_size, corrupting Marlin INT4 down_proj dequantization and producing gibberish. Enabling --tp 4 --ep 4 keeps 64 intact experts per GPU for 100% coherent output and peak throughput.",
       "FP8 PLE offload keeps ~20GB PLE weights in pinned host RAM, reducing multi-GPU VRAM pressure.",
-      "Runs cleanly with --tp 4 --ep 4 to preserve quantization-group alignment.",
-      "Natively accelerated by Tsukinokan-Sglang's < SM89 FP8 bitwise decode and fused QSA kernels.",
+      "Natively accelerated by Tsukinokan-Sglang's < SM89 FP8 bitwise decode and fused QSA kernels (--kv-cache-dtype fp8_e4m3).",
+      "As of 2026/12/07 (Tokyo time), upstream sglang main does not yet support Qwen4 — please pull the dev branch or ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev image.",
     ],
     link: {
       labelZh: "前往 Hugging Face 下载模型",
@@ -382,7 +714,14 @@ export const BLOG_POSTS: BlogPost[] = [
       "Unlocks --kv-cache-dtype fp8_e4m3 with bitwise-consistent decode semantics.",
       "Topology-aware launcher is merged into `main` and automatically tunes --tp 2 --attn-dp-size 2 and NCCL_P2P_LEVEL=NVL for pairwise-NVLink rigs.",
     ],
-    code: [
+    codeZh: [
+      "# 两两 NVLink 拓扑示例",
+      "NCCL_P2P_LEVEL=NVL \\",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 2 --attn-dp-size 2 --ep 4",
+    ].join("\n"),
+    codeEn: [
       "# Pairwise-NVLink example",
       "NCCL_P2P_LEVEL=NVL \\",
       "python3 -m sglang.launch_server \\",

@@ -966,8 +966,84 @@ pre {
   margin-top: 20px;
 }
 
-/* Blog / Updates & Models */
-.blog-layout {
+/* Standalone deployment guide (#doc/<slug>) */
+.guide-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 128px 24px 84px;
+}
+
+.guide-intro {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.guide-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 26px;
+  padding: 8px 15px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--control-bg);
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    color 0.2s ease,
+    border-color 0.2s ease,
+    background-color 0.2s ease;
+}
+
+.guide-back-btn:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.guide-title {
+  margin: 10px 0 12px;
+  color: var(--text);
+  font-size: clamp(28px, 4vw, 40px);
+  font-weight: 780;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+.guide-subtitle {
+  margin: 0;
+  max-width: 64ch;
+  color: var(--text-muted);
+  font-size: 15px;
+  line-height: 1.8;
+}
+
+.guide-section {
+  scroll-margin-top: 112px;
+}
+
+.guide-link-row {
+  margin: 16px 0 0;
+}
+
+.guide-entry {
+  padding: 16px 20px;
+  border: 1px dashed var(--accent-border);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+}
+
+.blog-guide-row {
+  margin: 0 0 14px;
+}
+
+/* Blog / Updates & Models */.blog-layout {
   display: flex;
   flex-direction: column;
   gap: 28px;

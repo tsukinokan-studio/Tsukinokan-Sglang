@@ -20,10 +20,26 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
 )
 from sglang.srt.utils import is_cuda
 
-# The compiled causal conv1d is CUDA-only -- the sgl_kernel wheel never built it
-# for ROCm / MUSA either, so the old import probe always fell through to Triton
-# there. Select that fallback directly instead of via a failed import.
-_HAS_CONV1D_KERNEL = is_cuda()
+
+def _conv1d_kernel_supported() -> bool:
+    """Whether the local GPU can run the JIT causal conv1d kernel.
+
+    The compiled kernel is CUDA-only (the sgl_kernel wheel never built it for
+    ROCm / MUSA), and CUDA 13's nvcc dropped sm_70, so pre-SM75 devices such as
+    the Tesla V100 cannot build it via JIT either. Those devices must use the
+    Triton fallback. Mirrors the ``_use_sm70_fallback`` pattern in
+    ``sglang.kernels.ops.elementwise.hc_combine``.
+    """
+    from sglang.kernels.arch import current_arch
+
+    cuda_arch = current_arch().cuda
+    return cuda_arch is not None and cuda_arch.is_sm_at_least(7, 5)
+
+
+# The compiled causal conv1d is CUDA-only and requires SM75+; on ROCm/MUSA and
+# pre-SM75 CUDA devices select the Triton fallback directly instead of via a
+# failed import or a failed JIT build.
+_HAS_CONV1D_KERNEL = is_cuda() and _conv1d_kernel_supported()
 
 if _HAS_CONV1D_KERNEL:
     from sglang.kernels.ops.mamba import (

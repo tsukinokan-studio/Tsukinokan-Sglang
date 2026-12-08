@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -83,6 +84,26 @@ if _is_xpu:
             "XPU rotary embedding will use the generic rotary_embedding kernel. "
             "Upgrade sgl_kernel to enable the fused XPU kernel."
         )
+
+
+@lru_cache(maxsize=1)
+def _is_sm70_or_older() -> bool:
+    """Return True on CUDA devices with compute capability below sm_75.
+
+    Pre-Turing devices cannot run the sgl_kernel JIT rope kernels built with
+    -gencode=arch=compute_70,code=sm_70, which fail under CUDA 13.0 nvcc, so
+    RotaryEmbedding must use the native torch implementation instead.
+    """
+    try:
+        return bool(
+            _is_cuda
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() < (7, 5)
+        )
+    except Exception:
+        return False
+
+
 # Head sizes sgl_kernel.rotary_embedding accepts on XPU; it raises on any other.
 _XPU_ROTARY_EMBEDDING_HEAD_SIZES = (32, 64, 96, 128, 256)
 
@@ -114,6 +135,18 @@ class RotaryEmbedding(BaseFusedOp):
         self._force_native = (
             publish_role() is not None
             and get_exec().deterministic.rl_on_policy_target is not None
+        )
+        # Pre-Turing CUDA devices cannot run the sgl_kernel JIT rope kernels
+        # (see _is_sm70_or_older). Route plain RotaryEmbedding to a
+        # single-launch Triton kernel instead of the torch.compile-wrapped
+        # native path (zero nvcc, zero torch.compile overhead), unless a
+        # deterministic RL target requires the native implementation.
+        # Subclasses (MRoPE, YaRN, ...) keep the native path: the Triton
+        # kernel only implements the plain RoPE layouts.
+        self._use_triton_sm70 = (
+            type(self) is RotaryEmbedding
+            and not self._force_native
+            and _is_sm70_or_older()
         )
 
         cache = self._compute_cos_sin_cache()
@@ -152,6 +185,9 @@ class RotaryEmbedding(BaseFusedOp):
             and self.use_fallback_kernel
             and self.is_neox_style
             and not self._force_native
+            # bf16_rope_scale_store is an sgl_kernel JIT op that cannot run
+            # on pre-Turing devices; keep it off the sm70 Triton path.
+            and not self._use_triton_sm70
         )
 
         self.cos_sin_cache: torch.Tensor
@@ -166,6 +202,15 @@ class RotaryEmbedding(BaseFusedOp):
                 dynamic=True,
                 disable=_is_npu,
             )(apply_rotary_emb)
+        elif self._use_triton_sm70:
+            # Single-launch Triton RoPE for pre-Turing CUDA: no nvcc, no
+            # torch.compile overhead.
+            self._forward_method = self.forward_triton_sm70
+        elif _is_sm70_or_older():
+            # sm70 subclasses (MRoPE, YaRN, ...) keep the native path without
+            # the torch.compile wrapper; the Triton kernel only covers the
+            # plain RotaryEmbedding layouts.
+            self._forward_method = self.forward_native
         self.position_cos, self.position_sin = None, None
 
     def try_bf16_rope_store(
@@ -362,6 +407,46 @@ class RotaryEmbedding(BaseFusedOp):
         key_pass = key[..., self.rotary_dim :]
         key_rot = self._apply_rotary_emb_wrapped(key_rot, cos, sin, self.is_neox_style)
         key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
+        return query, key
+
+    def forward_triton_sm70(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        offsets: Optional[torch.Tensor] = None,
+        fused_set_kv_buffer_arg: Optional[FusedSetKVBufferArg] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Single-launch Triton RoPE for pre-Turing (sm < 7.5) CUDA devices.
+
+        Replaces the ``torch.compile``-wrapped native path with one fused
+        kernel launch: zero nvcc, zero torch.compile overhead. The fused KV
+        buffer store path is not supported here; it falls through to
+        ``forward_native``, which rejects it.
+        """
+        if fused_set_kv_buffer_arg is not None:
+            return self.forward_native(
+                positions, query, key, offsets, fused_set_kv_buffer_arg
+            )
+        from sglang.kernels.ops.attention.triton_sm70_rope import (
+            triton_rotary_embedding,
+        )
+
+        # The attention path hands us flat (num_tokens, num_heads * head_size)
+        # tensors; the kernel wants (num_tokens, num_heads, head_size).
+        num_tokens = positions.size(0)
+        q = query if query.dim() == 3 else query.view(num_tokens, -1, self.head_size)
+        k = key if key.dim() == 3 else key.view(num_tokens, -1, self.head_size)
+        triton_rotary_embedding(
+            positions,
+            q,
+            k,
+            self.head_size,
+            self.rotary_dim,
+            self.cos_sin_cache,
+            self.is_neox_style,
+            offsets=offsets,
+        )
         return query, key
 
     def forward_npu(

@@ -3,7 +3,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -101,14 +103,47 @@ SUPPORTED_ACTIVATIONS = {"silu", "gelu", "gelu_tanh"}
 SUPPORTED_UNARY_ACTIVATIONS = {"relu2"}
 
 
+def _use_sm70_fallback() -> bool:
+    cuda_arch = current_arch().cuda
+    return cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5)
+
+
+def _activation_fallback_2d(
+    op_name: str, input_2d: torch.Tensor, out_2d: torch.Tensor, clamp_limit: float = 0.0
+) -> None:
+    if op_name == "silu" and clamp_limit == 0.0:
+        from sglang.kernels.ops.activation.triton_sm70_silu import triton_silu_and_mul
+
+        triton_silu_and_mul(input_2d, out=out_2d)
+        return
+    hidden_size = out_2d.shape[-1]
+    gate = input_2d[:, :hidden_size].float()
+    up = input_2d[:, hidden_size:].float()
+    if op_name == "silu":
+        act = F.silu(gate)
+        if clamp_limit > 0.0:
+            act = act.clamp(max=clamp_limit)
+            up = up.clamp(min=-clamp_limit, max=clamp_limit)
+    elif op_name == "gelu":
+        act = F.gelu(gate)
+    elif op_name == "gelu_tanh":
+        act = F.gelu(gate, approximate="tanh")
+    else:
+        raise AssertionError(f"Unsupported activation: {op_name}")
+    out_2d.copy_((act * up).to(out_2d.dtype))
+
+
 @register_custom_op(mutates_args=["out"])
 def _run_activation_inplace(
     op_name: str, input: torch.Tensor, out: torch.Tensor
 ) -> None:
     hidden_size = input.shape[-1] // 2
-    module = activation_module(input.dtype, fast_math=True)
     input_2d = input.view(-1, hidden_size * 2)
     out_2d = out.view(-1, hidden_size)
+    if _use_sm70_fallback():
+        _activation_fallback_2d(op_name, input_2d, out_2d)
+        return
+    module = activation_module(input.dtype, fast_math=True)
     module.run_activation(input_2d, out_2d, op_name)
 
 
@@ -117,10 +152,13 @@ def _run_activation_with_rounding_inplace(
     op_name: str, input: torch.Tensor, out: torch.Tensor, clamp_limit: float = 0.0
 ) -> None:
     hidden_size = input.shape[-1] // 2
-    # Fast-math changes FP16 SiLU at eager rounding boundaries on SM90.
-    module = activation_module(input.dtype, fast_math=False)
     input_2d = input.view(-1, hidden_size * 2)
     out_2d = out.view(-1, hidden_size)
+    if _use_sm70_fallback():
+        _activation_fallback_2d(op_name, input_2d, out_2d, clamp_limit=clamp_limit)
+        return
+    # Fast-math changes FP16 SiLU at eager rounding boundaries on SM90.
+    module = activation_module(input.dtype, fast_math=False)
     table = (
         _silu_rounding_table(input) if op_name == "silu" and not clamp_limit else None
     )
@@ -133,8 +171,11 @@ def _run_activation_with_rounding_inplace(
 @register_custom_op(mutates_args=["input"])
 def _run_silu_and_mul_with_rounding_inplace(input: torch.Tensor) -> None:
     hidden_size = input.shape[-1] // 2
-    module = activation_module(input.dtype, fast_math=False)
     input_2d = input.view(-1, hidden_size * 2)
+    if _use_sm70_fallback():
+        _activation_fallback_2d("silu", input_2d, input_2d[:, :hidden_size])
+        return
+    module = activation_module(input.dtype, fast_math=False)
     table = _silu_rounding_table(input)
     if table is not None:
         module.run_silu_and_mul_rounded_table_input_inplace(
@@ -155,9 +196,12 @@ def _run_activation_filtered_inplace(
     expert_step: int,
 ) -> None:
     hidden_size = input.shape[-1] // 2
-    module = activation_module(input.dtype, fast_math=True)
     input_2d = input.view(-1, hidden_size * 2)
     out_2d = out.view(-1, hidden_size)
+    if _use_sm70_fallback():
+        _activation_fallback_2d(op_name, input_2d, out_2d)
+        return
+    module = activation_module(input.dtype, fast_math=True)
     module.run_activation_filtered(input_2d, out_2d, expert_ids, expert_step, op_name)
 
 
@@ -173,6 +217,11 @@ def _run_activation_sorted_filtered_inplace(
     num_valid_tokens: int,
 ) -> None:
     hidden_size = input.shape[-1] // 2
+    if _use_sm70_fallback():
+        _activation_fallback_2d(
+            op_name, input.view(-1, hidden_size * 2), out.view(-1, hidden_size)
+        )
+        return
     module = activation_module(input.dtype, fast_math=True)
     module.run_activation_sorted_filtered(
         input.view(-1, hidden_size * 2),
@@ -245,6 +294,12 @@ def _run_unary_activation_inplace(
     op_name: str, input: torch.Tensor, out: torch.Tensor, fast_math: bool = True
 ) -> None:
     last = input.shape[-1]
+    if _use_sm70_fallback():
+        if op_name == "relu2":
+            x = input.view(-1, last).float()
+            out.view(-1, last).copy_((F.relu(x) ** 2).to(out.dtype))
+            return
+        raise AssertionError(f"Unsupported unary activation: {op_name}")
     module = activation_module(input.dtype, fast_math=fast_math)
     module.run_unary_activation(input.view(-1, last), out.view(-1, last), op_name)
 

@@ -18,7 +18,8 @@
   <a href="#快速启动">⚡ 快速启动</a> ·
   <a href="#核心-sm86-底层优化">🛠️ SM86 优化</a> ·
   <a href="#多卡拓扑自适应">🔀 拓扑调优</a> ·
-  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 参数与文档</a>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 参数与文档</a> ·
+  <a href="https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple">🚀 Qwen4 部署指南</a>
 </p>
 
 <p>
@@ -65,9 +66,9 @@
 
 ---
 
-## 为什么必须开启 `--tp 4 --ep 4`
+## 部署指南
 
-`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` 单个 MoE 专家的 `moe_intermediate_size = 512`，而 AutoRound 量化分组 `group_size = 128`。若仅开 `TP=4` 而不开专家并行（EP），每卡专家维度会被切为 `512 / 4 = 128`，刚好撞上单组边界导致 Marlin INT4 `down_proj` 反量化损坏并输出乱码。开启 **`--tp 4 --ep 4`** 后每卡保留 64 颗完整专家，推理 100% 连贯且吞吐最高。
+完整部署说明请参阅官方 [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 部署指南](https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple) 与 [Tsukinokan 额外参数与修改的默认行为总览](https://tsukinokan-sglang.tsukinokan.com/#doc/tsukinokan-defaults)。
 
 ---
 
@@ -77,6 +78,16 @@
 
 - **两两 NVLink（如 4 卡 `0↔1`、`2↔3` 桥接）**：自动推荐 `TP=2 + ATTN_DP_SIZE=2 + EP=4`，自动重排 `CUDA_VISIBLE_DEVICES` 让 NVLink 配对相邻，设置 `NCCL_P2P_LEVEL=NVL` 保留 NVLink 内核 P2P，并放行 `CustomAllReduce`。
 - **纯 PCIe 多卡（如 4× SM86 PCIe）**：检测跨 NUMA（`SYS`）连接，开启 `NCCL_SHM_DISABLE=0`，在 `TP > 2` 时禁用 `CustomAllReduce`，并仅在开启 `ATTN_DP_SIZE > 1` 时自动注入 `NCCL_P2P_DISABLE=1` 与 `NCCL_CUMEM_ENABLE=0`。
+
+---
+
+## Prefill CUDA Graph 策略（`v0.0.6+`）
+
+Tsukinokan-Sglang 默认**关闭 Prefill CUDA Graph 捕获，并完整保留 Decode CUDA Graph 加速**（详见 [Prefill CUDA Graph 显存策略文档](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph)）。上游默认的 `breakable` 分段 Prefill 图会捕获约 50 档（`bs=4..4096`），在 `< SM89` 显卡上易在 `cuGraphInstantiateWithFlags` 阶段耗尽驱动显存。
+
+- **默认行为**：Decode CUDA Graph **开启**，Prefill CUDA Graph **关闭**。
+- **手动开启并限档**：`--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（或 `--cuda-graph-bs-prefill 16 64 256 1024`，或设置 `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1`）。
+- **旧镜像/上游镜像**：请使用 `--disable-prefill-cuda-graph`，**切勿使用 `--disable-cuda-graph`**。
 
 ---
 
@@ -110,6 +121,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**：`< SM89` 优化（FP8 PLE 位级解码、融合 QSA paged decode、IEEE FP8 E4M3FN、拓扑自适应）+ 项目官网（`website/`，自动部署至 <https://tsukinokan-sglang.tsukinokan.com/>）（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`）
 - **`dev`**：Qwen4 与 Day-0 新模型预览分支（基于上游 `qwen4` 基础镜像 + SM86 补丁，自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`）
-- **`v100`**：Tesla V100（SM70）适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`）—— **实验性 / 尚未在真实 V100 硬件上充分测试**
+- **`v100`**：Tesla V100（SM70） (CUDA 12.8 / cu128)抢先适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`；按 `dev` 同款快速迭代方式跟进 `main` + SM70 FP16 / Triton Split-K W4A16 补丁，仅不含 Day-0 新模型基座；尚未在真实 V100 硬件上充分测试）
 
 > **关于上游与 Fork 网络的说明：** 本仓库基于 [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）构建并持续跟进上游主线。未出现在 GitHub 官方 Fork 网络中只是建库时忘记通过 Fork 按钮创建，并非故意脱离；由于镜像包和发布流水线已上线，便直接沿用当前仓库了。

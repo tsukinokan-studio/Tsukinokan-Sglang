@@ -1,0 +1,20 @@
+Tsukinokan-Sglang
+Copyright 2026 Tsukinokan Studio
+https://tsukinokan-sglang.tsukinokan.com/
+
+This product includes software developed as part of the SGLang project:
+
+Upstream SGLang
+Copyright 2023-2026 SGLang Contributors
+https://github.com/sgl-project/sglang
+Licensed under the Apache License, Version 2.0
+
+NOTICE
+
+Per Section 4(d) of the Apache License, Version 2.0, all redistributions of this
+work in any source, binary, or other form must retain a copy of this NOTICE file
+and the original copyright headers, and must clearly state the changes made in
+any modified files.
+
+The full text of the Apache License, Version 2.0 is available in the LICENSE file
+at the root of this repository and at http://www.apache.org/licenses/LICENSE-2.0

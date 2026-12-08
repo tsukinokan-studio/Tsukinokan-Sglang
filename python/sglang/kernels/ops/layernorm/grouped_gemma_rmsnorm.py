@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -67,6 +68,28 @@ def grouped_gemma_rmsnorm(
     """
     hidden_size = input.size(-1)
     x = input.reshape(-1, hidden_size)
+
+    cuda_arch = current_arch().cuda
+    if cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5):
+        if group_size == hidden_size and out is None:
+            from sglang.kernels.ops.layernorm.triton_sm70_rmsnorm import (
+                triton_rmsnorm,
+            )
+
+            return triton_rmsnorm(x, weight, eps, weight_offset=1.0).reshape(
+                input.shape
+            )
+        num_groups = hidden_size // group_size
+        x_g = x.view(-1, num_groups, group_size).float()
+        rstd = torch.rsqrt(x_g.pow(2).mean(dim=-1, keepdim=True) + eps)
+        normed = (x_g * rstd).to(input.dtype).reshape(-1, hidden_size) * (
+            1.0 + weight
+        )
+        if out is not None:
+            out.reshape(-1, hidden_size).copy_(normed)
+            return out
+        return normed.reshape(input.shape)
+
     if out is None:
         out = torch.empty_like(x)
     else:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from typing import Dict, Type
+import torch
 
 from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
 from sglang.srt.layers.quantization.awq import (
@@ -134,6 +135,16 @@ if is_cpu():
 
 
 if is_hip():
+    BASE_QUANTIZATION_METHODS.update(
+        {
+            "gptq": GPTQConfig,
+        }
+    )
+
+
+if is_cuda() and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8:
+    # Pre-SM80 GPUs (e.g. Tesla V100 SM70) have no GPTQ Marlin kernel, so the
+    # GPTQTritonLinearScheme path via plain GPTQConfig is used instead.
     BASE_QUANTIZATION_METHODS.update(
         {
             "gptq": GPTQConfig,

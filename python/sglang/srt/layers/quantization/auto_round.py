@@ -36,6 +36,18 @@ _GPTQ_DEFAULTS = {
 }
 
 
+def _cuda_compute_capability() -> Optional[int]:
+    if not torch.cuda.is_available():
+        return None
+    major, minor = torch.cuda.get_device_capability()
+    return major * 10 + minor
+
+
+def _is_pre_sm80_cuda() -> bool:
+    capability = _cuda_compute_capability()
+    return capability is not None and capability < 80
+
+
 class AutoRoundConfig(QuantizationConfig):
     """Config class for AutoRound.
 
@@ -125,6 +137,9 @@ class AutoRoundConfig(QuantizationConfig):
 
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+        if not _is_cpu and _is_pre_sm80_cuda():
+            # Pre-SM80 devices have no native BF16 tensor-core path.
+            return [torch.half]
         return [torch.half, torch.bfloat16]
 
     @classmethod
@@ -375,7 +390,10 @@ class AutoRoundConfig(QuantizationConfig):
                 return AWQLinearMethod(quant_args)
             return None
 
-        if backend == "auto" or "marlin" in backend:
+        if _is_pre_sm80_cuda():
+            # Marlin requires SM80+. Keep pre-SM80 on the native Triton path.
+            use_marlin = False
+        elif backend == "auto" or "marlin" in backend:
             AWQ_TYPE_MAP = {
                 4: scalar_types.uint4,
                 8: scalar_types.uint8,
@@ -513,7 +531,17 @@ class AutoRoundConfig(QuantizationConfig):
 
             return None
 
-        if backend == "auto" or "marlin" in backend:
+        pre_sm80_cuda = _is_pre_sm80_cuda()
+        if pre_sm80_cuda:
+            if weight_bits != 4:
+                raise ValueError(
+                    "AutoRound on pre-SM80 CUDA supports only 4-bit W4A16; "
+                    f"got {weight_bits}-bit."
+                )
+            # SM70 uses the Triton W4A16 kernels. Do not probe or dispatch
+            # Marlin, which is only valid on SM80 and newer GPUs.
+            use_marlin = False
+        elif backend == "auto" or "marlin" in backend:
             GPTQ_TYPE_MAP = {
                 (4, True): scalar_types.uint4b8,
                 (8, True): scalar_types.uint8b128,
@@ -549,6 +577,9 @@ class AutoRoundConfig(QuantizationConfig):
             quant_args = GPTQConfig(
                 **self.get_gptq_config_kwargs(weight_bits, group_size),
             )
+            # Preserve the checkpoint semantics exactly. Symmetric W4A16 may
+            # omit qzeros (zp_bias=8); asymmetric AutoGPTQ qzeros stay packed
+            # and the Triton kernel applies AutoGPTQ's zero-minus-one bias.
             quant_args.sym = sym
 
         if isinstance(layer, FusedMoE):

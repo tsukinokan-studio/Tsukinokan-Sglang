@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
     silu_and_mul_block_quant_two_group,
@@ -165,6 +166,11 @@ def _activation_row_filter(
 
 def _use_moe_sum_reduce_torch_compile(num_tokens: int) -> bool:
     return num_tokens <= 32 and not is_batch_invariant_mode_enabled()
+
+
+def _is_sm70_or_older() -> bool:
+    cuda_arch = current_arch().cuda
+    return cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5)
 
 
 @register_custom_op(mutates_args=["hidden_states"])
@@ -1080,6 +1086,12 @@ def moe_combine_topk(
                         out_hidden_states,
                         routed_scaling_factor,
                     )
+            elif _is_sm70_or_older():
+                moe_sum_reduce_triton(
+                    intermediate_cache3.view(*intermediate_cache3.shape),
+                    out_hidden_states,
+                    routed_scaling_factor,
+                )
             else:
                 moe_sum_reduce(
                     intermediate_cache3.view(*intermediate_cache3.shape),

@@ -2,6 +2,7 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -80,7 +81,18 @@ def _jit_silu_mul_quant_varlen_module(
     )
 
 
+def _use_sm70_fallback() -> bool:
+    cuda_arch = current_arch().cuda
+    return cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5)
+
+
 def mask_topk_ids(topk_ids: torch.Tensor, num_token_non_padded: torch.Tensor):
+    if _use_sm70_fallback():
+        rows = torch.arange(
+            topk_ids.shape[0], device=topk_ids.device, dtype=num_token_non_padded.dtype
+        )
+        topk_ids.masked_fill_((rows >= num_token_non_padded)[:, None], -1)
+        return
     return _jit_mask_topk_module().run(topk_ids, num_token_non_padded)
 
 

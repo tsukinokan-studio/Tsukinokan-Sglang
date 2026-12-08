@@ -34,7 +34,12 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 def can_argmax(logits: torch.Tensor) -> bool:
     """Whether `argmax` accepts ``logits``: CUDA, a supported dtype, rows of aligned vectors."""
     cuda_arch = current_arch().cuda
-    if cuda_arch is None or logits.dtype not in _SUPPORTED_DTYPES or logits.ndim != 2:
+    if (
+        cuda_arch is None
+        or not cuda_arch.is_sm_at_least(7, 5)
+        or logits.dtype not in _SUPPORTED_DTYPES
+        or logits.ndim != 2
+    ):
         return False
     vec_bytes = cuda_arch.max_vec_bytes
     vec_size = vec_bytes // logits.element_size()

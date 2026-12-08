@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Tsukinokan Studio (https://tsukinokan-sglang.tsukinokan.com/)
+"""Triton JIT RoPE kernel for pre-Turing (sm70 and older) CUDA devices.
+
+sgl_kernel's fused rope kernels are built with
+``-gencode=arch=compute_70,code=sm_70`` and fail under CUDA 13.0 nvcc, so
+``RotaryEmbedding`` needs an alternative path on devices below sm_75. This
+module provides a single-launch, CUDA-graph-safe Triton kernel that replaces
+the ``torch.compile``-wrapped native path: rotary embeddings are applied
+in-place on query and key with one kernel launch, zero nvcc and zero
+torch.compile overhead.
+
+Layout contract (mirrors ``sglang.srt.layers.rotary_embedding``):
+
+- ``query`` / ``key``: ``(num_tokens, num_heads, head_size)``, rotated
+  in-place; entries beyond ``rotary_dim`` are left untouched.
+- ``cos_sin_cache``: ``(max_pos, rotary_dim)`` in fp32; the first
+  ``rotary_dim // 2`` entries of each row are ``cos``, the second half is
+  ``sin``.
+- ``head_size >= rotary_dim``; ``rotary_dim`` is even.
+- ``is_neox_style=True``: half-split pairs ``(i, i + rotary_dim // 2)``.
+  ``is_neox_style=False``: interleaved (GPT-J style) pairs ``(2i, 2i + 1)``.
+- Rotation math runs in fp32 and is stored back in the query/key dtype.
+"""
+
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _tsuki_luna_rope_kernel(
+    q_ptr,
+    k_ptr,
+    cos_sin_cache_ptr,
+    positions_ptr,
+    q_stride,
+    k_stride,
+    pos_stride,
+    n_qh: tl.constexpr,
+    n_kh: tl.constexpr,
+    hd: tl.constexpr,
+    rd: tl.constexpr,
+    pad_n_qh: tl.constexpr,
+    pad_n_kh: tl.constexpr,
+    pad_hd: tl.constexpr,
+    is_neox_style: tl.constexpr,
+):
+    """Rotate one token's query and key heads in-place.
+
+    One program per token: loads the position, reads the fp32 ``[cos | sin]``
+    row from ``cos_sin_cache``, performs the rotation in fp32, and stores the
+    result back in the query/key dtype.
+    """
+    moon_tok_idx = tl.program_id(0)
+    q_ptr = q_ptr + moon_tok_idx * q_stride
+    k_ptr = k_ptr + moon_tok_idx * k_stride
+    moon_pos = tl.load(positions_ptr + moon_tok_idx * pos_stride).to(tl.int64)
+    moon_half_rd = rd // 2
+    moon_cos_ptr = cos_sin_cache_ptr + moon_pos * rd
+    moon_sin_ptr = moon_cos_ptr + moon_half_rd
+    moon_dim = tl.arange(0, pad_hd // 2)[None, :]
+
+    if is_neox_style:
+        # Half-split: pair (i, i + rd // 2) for i in [0, rd // 2).
+        hq = tl.arange(0, pad_n_qh)[:, None]
+        hk = tl.arange(0, pad_n_kh)[:, None]
+        qm = (hq < n_qh) & (moon_dim < moon_half_rd)
+        km = (hk < n_kh) & (moon_dim < moon_half_rd)
+        tsuki_cos = tl.load(moon_cos_ptr + moon_dim, mask=moon_dim < moon_half_rd, other=0.0).to(tl.float32)
+        tsuki_sin = tl.load(moon_sin_ptr + moon_dim, mask=moon_dim < moon_half_rd, other=0.0).to(tl.float32)
+        q_off1 = hq * hd + moon_dim
+        q_off2 = q_off1 + moon_half_rd
+        k_off1 = hk * hd + moon_dim
+        k_off2 = k_off1 + moon_half_rd
+        q1 = tl.load(q_ptr + q_off1, mask=qm, other=0.0).to(tl.float32)
+        q2 = tl.load(q_ptr + q_off2, mask=qm, other=0.0).to(tl.float32)
+        k1 = tl.load(k_ptr + k_off1, mask=km, other=0.0).to(tl.float32)
+        k2 = tl.load(k_ptr + k_off2, mask=km, other=0.0).to(tl.float32)
+        tl.store(
+            q_ptr + q_off1,
+            (q1 * tsuki_cos - q2 * tsuki_sin).to(q_ptr.dtype.element_ty),
+            mask=qm,
+        )
+        tl.store(
+            q_ptr + q_off2,
+            (q2 * tsuki_cos + q1 * tsuki_sin).to(q_ptr.dtype.element_ty),
+            mask=qm,
+        )
+        tl.store(
+            k_ptr + k_off1,
+            (k1 * tsuki_cos - k2 * tsuki_sin).to(k_ptr.dtype.element_ty),
+            mask=km,
+        )
+        tl.store(
+            k_ptr + k_off2,
+            (k2 * tsuki_cos + k1 * tsuki_sin).to(k_ptr.dtype.element_ty),
+            mask=km,
+        )
+    else:
+        # Interleaved (GPT-J style): pair (2i, 2i + 1) for i in [0, rd // 2).
+        hq = tl.arange(0, pad_n_qh)[:, None]
+        hk = tl.arange(0, pad_n_kh)[:, None]
+        qm = (hq < n_qh) & (moon_dim < moon_half_rd)
+        km = (hk < n_kh) & (moon_dim < moon_half_rd)
+        tsuki_cos = tl.load(moon_cos_ptr + moon_dim, mask=moon_dim < moon_half_rd, other=0.0).to(tl.float32)
+        tsuki_sin = tl.load(moon_sin_ptr + moon_dim, mask=moon_dim < moon_half_rd, other=0.0).to(tl.float32)
+        q_even = hq * hd + 2 * moon_dim
+        q_odd = q_even + 1
+        k_even = hk * hd + 2 * moon_dim
+        k_odd = k_even + 1
+        qe = tl.load(q_ptr + q_even, mask=qm, other=0.0).to(tl.float32)
+        qo = tl.load(q_ptr + q_odd, mask=qm, other=0.0).to(tl.float32)
+        ke = tl.load(k_ptr + k_even, mask=km, other=0.0).to(tl.float32)
+        ko = tl.load(k_ptr + k_odd, mask=km, other=0.0).to(tl.float32)
+        tl.store(
+            q_ptr + q_even,
+            (qe * tsuki_cos - qo * tsuki_sin).to(q_ptr.dtype.element_ty),
+            mask=qm,
+        )
+        tl.store(
+            q_ptr + q_odd,
+            (qo * tsuki_cos + qe * tsuki_sin).to(q_ptr.dtype.element_ty),
+            mask=qm,
+        )
+        tl.store(
+            k_ptr + k_even,
+            (ke * tsuki_cos - ko * tsuki_sin).to(k_ptr.dtype.element_ty),
+            mask=km,
+        )
+        tl.store(
+            k_ptr + k_odd,
+            (ko * tsuki_cos + ke * tsuki_sin).to(k_ptr.dtype.element_ty),
+            mask=km,
+        )
+
+
+def triton_rotary_embedding(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    head_size: int,
+    rotary_dim: int,
+    cos_sin_cache: torch.Tensor,
+    is_neox_style: bool,
+    offsets: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Apply rotary embeddings in-place to ``query`` and ``key``.
+
+    One fused kernel launch; CUDA-graph safe (no host sync, no autotuning).
+
+    Args:
+        positions: ``(num_tokens,)`` absolute positions.
+        query: ``(num_tokens, num_q_heads, head_size)``, rotated in-place.
+        key: ``(num_tokens, num_k_heads, head_size)``, rotated in-place.
+        head_size: per-head dimension; ``head_size >= rotary_dim``.
+        rotary_dim: number of rotated entries per head; must be even.
+        cos_sin_cache: ``(max_pos, rotary_dim)`` fp32 cache; first half is
+            ``cos``, second half is ``sin``.
+        is_neox_style: True for half-split pairs, False for interleaved
+            (GPT-J style) pairs.
+        offsets: optional position offsets (``pos = positions + offsets``).
+
+    Returns:
+        The same ``(query, key)`` tensors, rotated in-place.
+    """
+    if offsets is not None:
+        positions = positions + offsets
+    positions = positions.flatten()
+    num_tokens = positions.shape[0]
+    if num_tokens == 0:
+        return query, key
+    assert query.dim() == 3 and key.dim() == 3, (
+        "query/key must be 3D: (num_tokens, num_heads, head_size)"
+    )
+    assert query.is_contiguous() and key.is_contiguous(), (
+        "query/key must be contiguous"
+    )
+    assert rotary_dim <= head_size, "rotary_dim must be <= head_size"
+    assert rotary_dim % 2 == 0, "rotary_dim must be even"
+
+    n_qh = query.shape[1]
+    n_kh = key.shape[1]
+    pad_n_qh = triton.next_power_of_2(n_qh)
+    pad_n_kh = triton.next_power_of_2(n_kh)
+    pad_hd = triton.next_power_of_2(head_size)
+    num_warps = 4 if pad_n_qh * pad_hd <= 8192 else 8
+    _tsuki_luna_rope_kernel[(num_tokens,)](
+        query,
+        key,
+        cos_sin_cache,
+        positions,
+        query.stride(0),
+        key.stride(0),
+        positions.stride(0),
+        n_qh=n_qh,
+        n_kh=n_kh,
+        hd=head_size,
+        rd=rotary_dim,
+        pad_n_qh=pad_n_qh,
+        pad_n_kh=pad_n_kh,
+        pad_hd=pad_hd,
+        is_neox_style=is_neox_style,
+        num_warps=num_warps,
+    )
+    return query, key

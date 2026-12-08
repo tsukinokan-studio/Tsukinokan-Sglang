@@ -117,10 +117,16 @@ class PhaseConfig:
 
 
 def default_prefill_backend() -> str:
-    """Enable BCG by default on CUDA; other platforms remain opt-in."""
+    """Keep prefill CUDA graphs opt-in on CUDA to avoid cuGraphInstantiateWithFlags OOM."""
+    import os
+
     from sglang.srt.utils import is_cuda
 
-    return Backend.BREAKABLE if is_cuda() else Backend.DISABLED
+    if is_cuda() and os.environ.get(
+        "SGLANG_ENABLE_PREFILL_CUDA_GRAPH", ""
+    ).lower() in ("1", "true", "yes"):
+        return Backend.BREAKABLE
+    return Backend.DISABLED
 
 
 def with_phase(config: "CudaGraphConfig", phase: str, **changes) -> "CudaGraphConfig":

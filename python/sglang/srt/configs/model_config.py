@@ -2642,6 +2642,23 @@ def _get_and_verify_dtype(
     else:
         raise ValueError(f"Unknown dtype: {dtype}")
 
+    # Global pre-SM80 guard: compute capability < 8.0 lacks native
+    # bfloat16, so any bfloat16 resolution falls back to float16 with an
+    # informative warning. This generalizes the Gemma-only auto path above
+    # and also covers explicit dtype requests; CPU/non-CUDA environments
+    # are unaffected.
+    if torch_dtype == torch.bfloat16:
+        try:
+            if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8:
+                logger.warning(
+                    "Pre-SM80 GPU (compute capability < 8.0) lacks native "
+                    "bfloat16 support; falling back from bfloat16 to "
+                    "float16."
+                )
+                torch_dtype = torch.float16
+        except Exception:
+            pass
+
     # Verify the dtype.
     if torch_dtype != config_dtype:
         if torch_dtype == torch.float32:

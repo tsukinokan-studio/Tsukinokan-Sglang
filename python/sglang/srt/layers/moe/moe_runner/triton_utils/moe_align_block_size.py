@@ -29,6 +29,113 @@ if _is_cuda:
 _CUDA_SMALL_BATCH_MAX_BUCKETS = 64
 
 
+def _is_pre_sm75_cuda() -> bool:
+    """Whether the local GPU is CUDA with compute capability below SM 7.5.
+
+    The AOT ``sgl_kernel.moe_align_block_size`` binary ships no SM70 image and
+    its launch errors are not checked with ``cudaGetLastError()``, so on
+    pre-SM75 devices (e.g. Tesla V100) the call silently fails and leaves the
+    output buffers uninitialized. The CUDA C++ JIT backend cannot help either:
+    CUDA 13's nvcc removed sm_70 support. Such devices must use the
+    pure-PyTorch equivalent below.
+    """
+    from sglang.kernels.arch import current_arch
+
+    cuda_arch = current_arch().cuda
+    return cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5)
+
+
+def _moe_align_block_size_pre_sm75(
+    topk_ids: torch.Tensor,
+    num_buckets: int,
+    block_size: int,
+    sorted_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_pad: torch.Tensor,
+    cumsum_buffer: torch.Tensor,
+    *,
+    ignore_invalid_expert: bool = False,
+    write_inactive_prefix_count: bool = False,
+    pad_expert_ids: bool = False,
+) -> None:
+    """Pure-PyTorch ``moe_align_block_size`` for pre-SM75 CUDA devices.
+
+    Neither the AOT ``sgl_kernel`` binary (no SM70 image, unchecked launch
+    errors) nor the CUDA C++ JIT backend (CUDA 13 nvcc dropped sm_70) can serve
+    Tesla V100 and older, so this reproduces the kernel's "+1 offset" bucket
+    contract with SM70-native torch ops only:
+
+    - bucket = expert_id + 1; ids must live in ``[-1, num_buckets - 2]``.
+      ``ignore_invalid_expert`` drops negative ids instead (AOT semantics).
+    - every bucket's population is padded up to a ``block_size`` multiple and
+      buckets are laid out in ascending bucket order;
+    - ``sorted_ids`` is pre-filled with the pre-filter ``topk_ids.numel()``
+      (the sentinel both the CUDA kernel and ``fused_moe.py``'s
+      ``num_valid_tokens`` use, even when ``ignore_invalid_expert`` drops
+      negative ids) and real token indices are scattered at their stable
+      intra-bucket ranks (the CUDA kernel's atomicAdd order is
+      scheduling-dependent; stability is invisible to consumers);
+    - ``expert_ids[b]`` = bucket - 1 per used block; blocks past the published
+      total read -1 (the ``pad_expert_ids`` convention, applied unconditionally
+      because consumers only read below ``num_tokens_post_pad``);
+    - ``cumsum_buffer`` receives the exclusive bucket starts plus the total,
+      mirroring the kernel's ``cumsum`` output.
+
+    Everything stays on-device (no ``.item()``), so the routine is CUDA-graph
+    capture safe.
+    """
+    device = topk_ids.device
+    # Pad-slot sentinel: both the CUDA kernel and fused_moe.py's
+    # num_valid_tokens use the *pre-filter* topk_ids.numel(), so capture it
+    # before any invalid experts are dropped.
+    fill_value = topk_ids.numel()
+    flat = topk_ids.reshape(-1)
+    if ignore_invalid_expert:
+        flat = flat[flat >= 0]
+    numel = flat.numel()
+
+    buckets = flat.to(torch.int64) + 1 if numel else torch.empty(
+        0, dtype=torch.int64, device=device
+    )
+    counts = torch.zeros(num_buckets, dtype=torch.int32, device=device)
+    if numel:
+        counts.scatter_add_(0, buckets, torch.ones_like(buckets, dtype=torch.int32))
+
+    padded = ((counts + (block_size - 1)) // block_size) * block_size
+    starts = torch.zeros(num_buckets + 1, dtype=torch.int32, device=device)
+    torch.cumsum(padded, 0, out=starts[1:])
+    total = starts[num_buckets]
+
+    # Publish the padded totals and the exclusive bucket starts.
+    cumsum_buffer[: num_buckets + 1] = starts
+    num_tokens_post_pad[0] = total
+    if write_inactive_prefix_count:
+        num_tokens_post_pad[1] = (counts[0] + (block_size - 1)) // block_size
+
+    # Per-block expert id: binary-search each block's start offset in `starts`.
+    max_blocks = expert_ids.numel()
+    block_starts = torch.arange(max_blocks, device=device, dtype=torch.int32)
+    block_starts = block_starts * block_size
+    used = block_starts < total
+    bucket_of_block = torch.searchsorted(starts, block_starts, right=True) - 1
+    expert_ids.copy_(
+        torch.where(used, bucket_of_block - 1, torch.full_like(bucket_of_block, -1))
+    )
+
+    sorted_ids.fill_(fill_value)
+    if numel:
+        order = torch.argsort(buckets, stable=True)
+        sorted_buckets = buckets[order]
+        # Rank of each sorted element within its own bucket: its hole-free
+        # stream position minus the bucket's first position.
+        exclusive_counts = torch.cumsum(counts, 0) - counts
+        rank = torch.arange(numel, device=device, dtype=torch.int64) - (
+            exclusive_counts[sorted_buckets]
+        )
+        pos = starts[sorted_buckets] + rank
+        sorted_ids[pos] = order.to(torch.int32)
+
+
 def moe_align_block_size(
     topk_ids: torch.Tensor,
     block_size: int,
@@ -52,7 +159,7 @@ def moe_align_block_size(
     - sorted_token_ids: A tensor containing the sorted token indices according
         to their allocated expert.
     - expert_ids: A tensor indicating the assigned expert index for each block.
-    - num_tokens_post_padded: The total number of tokens after padding,
+    - num_tokens_post_pad: The total number of tokens after padding,
         ensuring divisibility by block_size. Opting into ``return_inactive_prefix_count``
         returns int32 ``[padded_tokens, inactive_blocks]`` from a supporting local
         producer; the second word counts negative physical blocks, not tokens.
@@ -87,8 +194,10 @@ def moe_align_block_size(
             raise ValueError(
                 "Inactive-prefix counts require CUDA alignment with at most 8191 experts and the +1 bucket convention"
             )
+
+    pre_sm75 = _is_cuda and _is_pre_sm75_cuda()
     # ===== TO BE REFACTORED ====
-    if _SGLANG_EXPERIMENTAL_LORA_OPTI and not pad_expert_ids:
+    if _SGLANG_EXPERIMENTAL_LORA_OPTI and not pre_sm75 and not pad_expert_ids:
         from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
 
         if lora_envs.SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN.get() and num_experts <= 8191:
@@ -158,6 +267,25 @@ def moe_align_block_size(
             expert_ids,
             num_tokens_post_pad,
             write_inactive_prefix_count=return_inactive_prefix_count,
+        )
+        return sorted_ids, expert_ids, num_tokens_post_pad
+
+    # The AOT sgl_kernel binary has no SM70 image and does not check launch
+    # errors, and the CUDA C++ JIT backend cannot target SM70 with CUDA 13's
+    # nvcc. Route pre-SM75 devices to the pure-PyTorch equivalent; the Triton
+    # small-numel path above already handled its own corner cases.
+    if pre_sm75:
+        _moe_align_block_size_pre_sm75(
+            topk_ids,
+            num_experts + 1,
+            block_size,
+            sorted_ids,
+            expert_ids,
+            num_tokens_post_pad,
+            cumsum_buffer,
+            ignore_invalid_expert=ignore_invalid_expert,
+            write_inactive_prefix_count=return_inactive_prefix_count,
+            pad_expert_ids=pad_expert_ids,
         )
         return sorted_ids, expert_ids, num_tokens_post_pad
 

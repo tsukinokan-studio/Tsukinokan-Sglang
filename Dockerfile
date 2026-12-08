@@ -1,49 +1,170 @@
-ARG BASE_IMAGE=lmsysorg/sglang:qwen4
-FROM ${BASE_IMAGE}
+# syntax=docker/dockerfile:1
+# ============================================================================
+# Tsukinokan-Sglang - v100 branch image (Tesla V100 / SM70 target)
+#
+# CUDA 12.8 toolkit + PyTorch cu126 wheels + TORCH_CUDA_ARCH_LIST=7.0.
+#
+# This branch is intentionally independent from the CUDA 13 upstream base:
+# the image is built from source on a clean CUDA 12.8 toolkit, so it ships
+# no CUDA 13 / cu130 components. The V100 runtime path uses Triton JIT
+# kernels compiled for sm_70 and a float16 code path; the CUDA-13-only
+# Python extras (flashinfer[cu13], humming-kernels[cu13], cutlass-dsl[cu13],
+# nvshmem4py-cu13, cuda-python>=13) are excluded at install time.
+#
+# sglang's pyproject.toml pins torch==2.14.1 / torchaudio==2.11.0, but the
+# download.pytorch.org cu128 index publishes no 2.14.x wheels, so the stack
+# uses the cu126 local variant -- the CUDA-12 series build that still
+# carries sm_70 (Volta) kernels.
+#
+# VERIFICATION: the cu126 wheels pinned below (torch 2.14.1+cu126,
+# torchvision 0.29.1+cu126, torchaudio 2.11.0+cu126) are published on
+# download.pytorch.org/whl/cu126 (checked 2026-12-08); the SM70 hard gate
+# below verifies sm_70 at build time.
+# ============================================================================
+
+ARG CUDA_VERSION=12.8.1
+ARG UV_VERSION=latest
+ARG PYTHON_VERSION=3.12
+
+# PyTorch stack: cu126 local variant of the versions sglang pins.
+ARG TORCH_VERSION=2.14.1+cu126
+ARG TORCHVISION_VERSION=0.29.1+cu126
+ARG TORCHAUDIO_VERSION=2.11.0+cu126
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu126
+
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu22.04 AS base
+
+ARG PYTHON_VERSION
+ARG TORCH_VERSION
+ARG TORCHVISION_VERSION
+ARG TORCHAUDIO_VERSION
+ARG TORCH_INDEX_URL
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda \
+    TORCH_CUDA_ARCH_LIST="7.0" \
+    PATH="/usr/local/cuda/bin:${PATH}" \
+    LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
 
 LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsukinokan-Sglang" \
-      org.opencontainers.image.description="Tsukinokan-Sglang optimized for < SM89 (Ampere & legacy NVIDIA GPUs) with FP8 PLE bit-decode, fused QSA decode, and topology auto-tuning." \
+      org.opencontainers.image.description="Tsukinokan-Sglang v100 branch: Tesla V100 (SM70) target on CUDA 12.8 + PyTorch cu128, Triton JIT + float16 runtime." \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.url="https://tsukinokan.com/"
 
-COPY python/sglang/srt/models/qwen4_exp.py /sgl-workspace/sglang/python/sglang/srt/models/qwen4_exp.py
-COPY python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py /sgl-workspace/sglang/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
-COPY python/sglang/srt/layers/attention/qsa/sparse_attn.py /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py
-COPY python/sglang/srt/arg_groups/fields/spec.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/fields/spec.py
-COPY python/sglang/srt/arg_groups/field_order.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py
-COPY python/sglang/srt/arg_groups/speculative_hook.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py
-COPY python/sglang/srt/speculative/adaptive_spec_params.py /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py
-COPY python/sglang/srt/model_executor/model_runner_components/load_model_utils.py /sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
-COPY python/sglang/srt/configs/model_config.py /sgl-workspace/sglang/python/sglang/srt/configs/model_config.py
-COPY python/sglang/srt/model_executor/model_runner.py /sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner.py
-COPY python/sglang/srt/arg_groups/model_override_base.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/model_override_base.py
-COPY python/sglang/kernels/ops/attention/extend_attention.py /sgl-workspace/sglang/python/sglang/kernels/ops/attention/extend_attention.py
-COPY python/sglang/kernels/ops/quantization/gptq_triton.py /sgl-workspace/sglang/python/sglang/kernels/ops/quantization/gptq_triton.py
-COPY python/sglang/srt/layers/quantization/gptq/gptq.py /sgl-workspace/sglang/python/sglang/srt/layers/quantization/gptq/gptq.py
-COPY python/sglang/srt/hardware_backend/gpu/quantization/gptq_triton_kernels.py /sgl-workspace/sglang/python/sglang/srt/hardware_backend/gpu/quantization/gptq_triton_kernels.py
-COPY python/sglang/srt/layers/layernorm.py /sgl-workspace/sglang/python/sglang/srt/layers/layernorm.py
-COPY python/sglang/srt/layers/activation.py /sgl-workspace/sglang/python/sglang/srt/layers/activation.py
-COPY python/sglang/srt/layers/sampler.py /sgl-workspace/sglang/python/sglang/srt/layers/sampler.py
-COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
+# --- Python 3.12 venv (uv-managed, matching the repo image pattern) ---
+ARG UV_VERSION
+COPY --from=uv /uv /uvx /usr/local/bin/
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_PYTHON_PREFERENCE=only-managed \
+    UV_LINK_MODE=copy \
+    VIRTUAL_ENV=/opt/sglang
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv --version \
+    && uv python install ${PYTHON_VERSION} \
+    && uv venv --seed --python ${PYTHON_VERSION} /opt/sglang \
+    && uv pip install --upgrade pip \
+    && uv pip install "setuptools>=61" "wheel" "setuptools-scm>=8" \
+    && /opt/sglang/bin/python -VV
+ENV PATH="/opt/sglang/bin:${PATH}"
 
-RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
-    python3 -m py_compile \
-      /sgl-workspace/sglang/python/sglang/srt/models/qwen4_exp.py \
-      /sgl-workspace/sglang/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py \
-      /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py \
-      /sgl-workspace/sglang/python/sglang/srt/arg_groups/fields/spec.py \
-      /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py \
-      /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py \
-      /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py \
-      /sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py \
-      /sgl-workspace/sglang/python/sglang/srt/configs/model_config.py \
-      /sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner.py \
-      /sgl-workspace/sglang/python/sglang/srt/arg_groups/model_override_base.py \
-      /sgl-workspace/sglang/python/sglang/kernels/ops/attention/extend_attention.py \
-      /sgl-workspace/sglang/python/sglang/kernels/ops/quantization/gptq_triton.py \
-      /sgl-workspace/sglang/python/sglang/srt/layers/quantization/gptq/gptq.py \
-      /sgl-workspace/sglang/python/sglang/srt/hardware_backend/gpu/quantization/gptq_triton_kernels.py \
-      /sgl-workspace/sglang/python/sglang/srt/layers/layernorm.py \
-      /sgl-workspace/sglang/python/sglang/srt/layers/activation.py \
-      /sgl-workspace/sglang/python/sglang/srt/layers/sampler.py \
-      /usr/local/bin/tsukinokan-preflight
+# --- System build dependencies ---
+RUN --mount=type=cache,target=/var/cache/apt,id=v100-apt \
+    apt-get update \
+    && apt-get install -y --no-install-recommends \
+       build-essential cmake git curl wget ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# --- PyTorch cu126 wheels; the cu126 build carries sm_70 (Volta) kernels ---
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install \
+      "torch==${TORCH_VERSION}" \
+      "torchvision==${TORCHVISION_VERSION}" \
+      "torchaudio==${TORCHAUDIO_VERSION}" \
+      --index-strategy unsafe-best-match \
+      --index-url ${TORCH_INDEX_URL} \
+      --extra-index-url https://pypi.org/simple
+
+# --- Install sglang from the v100 source tree (already contains the SM70
+#     patches). CUDA-13-only dependencies are stripped from a temporary copy
+#     of pyproject.toml before the install.
+COPY python/ /tmp/sglang_src/
+RUN sed -i \
+      -e '/cuda-python>=13\.0/d' \
+      -e '/flashinfer_python\[cu13\]/d' \
+      -e '/humming-kernels\[cu13\]/d' \
+      -e '/nvidia-cutlass-dsl\[cu13\]/d' \
+      -e '/nvshmem4py-cu13/d' \
+      /tmp/sglang_src/pyproject.toml \
+    && SGLANG_BUILD_RUST_EXTS=none \
+       SETUPTOOLS_SCM_PRETEND_VERSION=0.0.6.post70 \
+       /opt/sglang/bin/python -m pip install --no-build-isolation \
+         --extra-index-url https://pypi.org/simple \
+         /tmp/sglang_src \
+    && rm -rf /tmp/sglang_src
+
+# --- Remove CUDA-13-only wheels that cannot run on the CUDA 12.8 / SM70
+#     (Tesla V100) target. The sglang source tree pulls these Hopper+ /
+#     CUDA-13 AOT packages in by default, but they all link against
+#     lib*.so.13 and ship no SM70 build; the V100 kernel path uses the
+#     Triton/JIT backends instead (triton_sm70_* op modules).
+#     torchcodec's PyPI default wheel is CUDA-13-linked too, and no
+#     0.17.0+cu126/cu128 build exists on download.pytorch.org (its cu126
+#     and cu128 indexes stop at 0.9.1), so video decoding falls back to
+#     decord (installed below). torch_memory_saver keeps its cu12 hooks;
+#     only the unused cu13 hook binaries are removed. Triton's CUDA-13
+#     cupti-blackwell profiling variant (150 MB, used only on Blackwell+
+#     GPUs per triton/profiler/profile.py) is removed as well, so the
+#     image ships no .so.13 file at all. sglang-kernel is handled in the
+#     next step: the package stays (sglang imports its wrappers at module
+#     level) but its CUDA-13 binaries are stripped and its loader neutered.
+RUN /opt/sglang/bin/python -m pip uninstall -y \
+      torchcodec \
+      sgl-fa3 \
+      sgl-flash-mla \
+      sgl-deep-ep \
+      sgl-deep-gemm \
+    && rm -f /opt/sglang/lib/python3.12/site-packages/torch_memory_saver_hook_mode_*_cu13.abi3.so \
+    && rm -rf /opt/sglang/lib/python3.12/site-packages/triton/backends/nvidia/lib/cupti-blackwell \
+    && /opt/sglang/bin/python -m pip install --no-cache-dir "decord==0.6.0"
+
+# --- Keep the sglang-kernel Python package but strip every CUDA-13 AOT
+#     binary (sm90/sm100 common_ops + the cp311 infllm_ops): no SM70 build
+#     exists. The loader is patched to return None instead of raising when
+#     no common_ops binary is present, so `import sgl_kernel` succeeds and
+#     the Triton/JIT backends serve the V100 runtime path.
+RUN find /opt/sglang/lib/python3.12/site-packages/sgl_kernel -type f \( -name '*.so' -o -name '*.so.*' \) -delete \
+    && /opt/sglang/bin/python - <<'PYEOF'
+p = "/opt/sglang/lib/python3.12/site-packages/sgl_kernel/load_utils.py"
+with open(p, encoding="utf-8") as f:
+    s = f.read()
+old = '    logger.debug(error_msg)\n    raise ImportError(error_msg)'
+new = ('    logger.debug(error_msg)\n'
+       '    # No AOT common_ops for this GPU (e.g. SM70 / CUDA 12.8): return\n'
+       '    # None so the package stays importable; the Triton/JIT backends\n'
+       '    # serve such devices instead.\n'
+       '    logger.info("[sgl_kernel] AOT kernels disabled: no common_ops for this GPU")\n'
+       '    return None')
+assert s.count(old) == 1, s.count(old)
+with open(p, "w", encoding="utf-8", newline="\n") as f:
+    f.write(s.replace(old, new))
+print("sgl_kernel loader patched for SM70")
+PYEOF
+
+# --- SM70 hard gate: fail the build unless nvcc is CUDA 12.8 and the
+#     installed PyTorch reports sm_70 in its compiled architecture list.
+RUN set -eu; \
+    nvcc --version; \
+    if ! nvcc --version | grep -q "release 12.8"; then echo "ERROR: expected nvcc CUDA 12.8"; exit 1; fi; \
+    /opt/sglang/bin/python -c "import torch; a = torch.cuda.get_arch_list(); print('torch arch list:', a); assert 'sm_70' in a, 'sm_70 missing from torch arch list: ' + str(a); print('SM70 gate passed: nvcc 12.8 + sm_70 in torch arch list')"; \
+    if find /opt/sglang/lib/python3.12/site-packages -type f \( -name '*.so' -o -name '*.so.*' \) \
+         -exec readelf -d {} + 2>/dev/null \
+       | grep -E '\.so\.13\]|\[libcufft\.so\.12\]'; then \
+      echo 'ERROR: CUDA 13 soname dependency found in site-packages'; exit 1; \
+    fi; \
+    echo 'No CUDA 13 soname dependencies in site-packages'
+
+WORKDIR /sgl-workspace
+COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
+RUN chmod +x /usr/local/bin/tsukinokan-preflight

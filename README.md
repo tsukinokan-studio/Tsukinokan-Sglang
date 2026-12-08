@@ -18,7 +18,8 @@
   <a href="#quick-start">⚡ Quick Start</a> ·
   <a href="#core-sm86-optimizations">🛠️ SM86 Kernels</a> ·
   <a href="#topology-auto-tuning">🔀 Topology</a> ·
-  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 Parameters &amp; Docs</a>
+  <a href="https://tsukinokan-sglang.tsukinokan.com/">📖 Parameters &amp; Docs</a> ·
+  <a href="https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple">🚀 Qwen4 Deployment Guide</a>
 </p>
 
 <p>
@@ -65,9 +66,9 @@ Pass `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5` (or `ENABLE
 
 ---
 
-## Why `--tp 4 --ep 4`
+## Deployment Guide
 
-`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` has `moe_intermediate_size = 512` with AutoRound `group_size = 128`. Pure `TP=4` shards each expert down to `512 / 4 = 128 == group_size`, corrupting Marlin INT4 `down_proj` dequantization and producing gibberish. Enabling **`--tp 4 --ep 4`** keeps whole experts on each rank (64 complete experts per GPU).
+See the official [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE deployment guide](https://tsukinokan-sglang.tsukinokan.com/#doc/qwen4-35b-a3b-w4a16-autoround-fp8ple) and [Tsukinokan Custom Flags & Modified Defaults](https://tsukinokan-sglang.tsukinokan.com/#doc/tsukinokan-defaults) for complete setup instructions.
 
 ---
 
@@ -77,6 +78,16 @@ On `main`, topology auto-tuning is merged directly into the branch: `scripts/pre
 
 - **`pairwise_nvlink`** (e.g. 4-GPU systems with `0↔1` and `2↔3` NVLink bridges): recommends `TP=2 + ATTN_DP_SIZE=2 + EP=4`, reorders `CUDA_VISIBLE_DEVICES` to keep NVLink pairs contiguous, sets `NCCL_P2P_LEVEL=NVL`, and keeps intra-NVLink CustomAllReduce enabled.
 - **`pcie_only`** (e.g. 4-GPU PCIe-only Ampere systems): checks cross-NUMA `SYS` links, enables `NCCL_SHM_DISABLE=0`, disables CustomAllReduce when `TP > 2`, and applies `NCCL_P2P_DISABLE=1` + `NCCL_CUMEM_ENABLE=0` only when `ATTN_DP_SIZE > 1`.
+
+---
+
+## Prefill CUDA Graph Policy (`v0.0.6+`)
+
+By default, Tsukinokan-Sglang **disables Prefill CUDA Graph capture while keeping Decode CUDA Graph enabled** (see the [Prefill CUDA Graph Memory Policy doc](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph)). Upstream's default `breakable` prefill backend captures ~50 buckets (`bs=4..4096`), which can exhaust `cuGraphInstantiateWithFlags` driver memory on `< SM89` GPUs.
+
+- **Default**: Decode CUDA Graph **on**, Prefill CUDA Graph **off**.
+- **Opt-in with bucket limits**: `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512` (or `--cuda-graph-bs-prefill 16 64 256 1024`, or `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1`).
+- **Older/upstream images**: use `--disable-prefill-cuda-graph` (**never** `--disable-cuda-graph`).
 
 ---
 
@@ -110,6 +121,6 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 
 - **`main`**: `< SM89` optimizations (FP8 PLE bitwise decode, fused QSA paged decode, IEEE FP8 E4M3FN, topology auto-tuning) + project website (`website/`, auto-deployed to <https://tsukinokan-sglang.tsukinokan.com/>) (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`)
 - **`dev`**: Qwen4 & Day-0 upstream preview branch (pinned to upstream `qwen4` base + SM86 patches; builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`)
-- **`v100`**: Tesla V100 (SM70) branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`) — **Experimental / Not yet fully tested on real V100 hardware**
+- **`v100`**: Tesla V100 (SM70, CUDA 12.8 / cu128) preview & adaptation branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`; follows the `dev` fast-track model with `main` + SM70 FP16 / Triton Split-K W4A16 patches, without Day-0 new-model base; not yet fully tested on real V100 hardware)
 
 > **Note on Upstream & Fork Network:** This repository is built directly on top of [`sgl-project/sglang`](https://github.com/sgl-project/sglang) (Apache-2.0) and continues to track upstream SGLang. It is not in the GitHub Fork network simply because we forgot to create it via the Fork button when initializing the repo—not intentionally detached, and since packages and releases are already live, we kept it as-is.

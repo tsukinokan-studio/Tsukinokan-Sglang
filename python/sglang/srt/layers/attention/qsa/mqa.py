@@ -7,6 +7,7 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.utils.device import (
     is_gfx95_supported,
     is_gfx942_supported,
@@ -21,15 +22,21 @@ try:
 except ImportError:
     pass
 
-try:
-    import tilelang
-    from tilelang import language as T
-
-    HAS_TILELANG = True
-except ImportError:
+_cuda_arch = current_arch().cuda
+if _cuda_arch is not None and not _cuda_arch.is_sm_at_least(7, 5):
     tilelang = None
     T = None
     HAS_TILELANG = False
+else:
+    try:
+        import tilelang
+        from tilelang import language as T
+
+        HAS_TILELANG = True
+    except ImportError:
+        tilelang = None
+        T = None
+        HAS_TILELANG = False
 
 
 def _validate_q(q: torch.Tensor) -> None:

@@ -373,6 +373,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if not _is_cpu
             else config.linear_num_key_heads_cpu
         )
+        if (
+            self.num_k_heads % self.attn_tp_size != 0
+            or self.num_v_heads % self.attn_tp_size != 0
+        ):
+            raise ValueError(
+                "GatedDeltaNet head counts must be divisible by the attention "
+                "tensor-parallel size: num_k_heads="
+                f"{self.num_k_heads}, num_v_heads={self.num_v_heads}, "
+                f"attn_tp_size={self.attn_tp_size}."
+            )
         self.head_k_dim = config.linear_key_head_dim
         self.head_v_dim = config.linear_value_head_dim
         self.key_dim = self.head_k_dim * self.num_k_heads

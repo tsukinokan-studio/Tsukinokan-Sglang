@@ -6,6 +6,7 @@ from typing import Optional, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -134,6 +135,9 @@ class QSAIndexer(MultiPlatformOp):
 
     def _use_fused_prep(self, tensor: torch.Tensor) -> bool:
         """Whether the fused indexer-prep kernels support this configuration."""
+        cuda_arch = current_arch().cuda
+        if cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5):
+            return False
         return (
             not _is_npu
             and tensor.is_cuda

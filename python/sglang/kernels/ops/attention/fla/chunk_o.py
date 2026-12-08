@@ -301,6 +301,7 @@ def chunk_fwd_o(
         def grid(meta):
             return (triton.cdiv(V, meta["BV"]), NT, B * H)
 
+        _high_smem = check_shared_mem("ampere")
         chunk_fwd_kernel_o[grid](
             q,
             k,
@@ -317,13 +318,13 @@ def chunk_fwd_o(
             K=K,
             V=V,
             BT=BT,
-            BK=128,
+            BK=128 if _high_smem else 64,
             BV=64,
             USE_G=g is not None,
             IS_VARLEN=cu_seqlens is not None,
             output_indices=output_indices,
             HAS_OUTPUT_INDICES=output_indices is not None,
             num_warps=4,
-            num_stages=2,
+            num_stages=2 if _high_smem else 1,
         )
     return o

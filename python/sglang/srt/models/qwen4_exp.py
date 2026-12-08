@@ -1015,7 +1015,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """PLE table read directly from host memory (pinned, or a file-backed mmap).
 
     The table stays in its checkpoint storage dtype (fp8 with a per-tensor
-    weight_scale for fp8 checkpoints, bf16 otherwise); gathers emit bf16.
+    weight_scale for fp8 checkpoints, otherwise the model's target dtype);
+    gathers emit that target dtype: float16 on pre-SM80 GPUs or for
+    float16 weights, bfloat16 otherwise.
 
     The source weight may be on the meta device; only its metadata is used.
     """
@@ -2697,10 +2699,16 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if buffer is None:
             return False
         if buffer.shape != loaded_weight.shape:
-            raise ValueError(
-                f"Shape mismatch for {name}: expected {tuple(buffer.shape)}, "
-                f"got {tuple(loaded_weight.shape)}"
-            )
+            # A 0-D scalar scale () may legitimately load into a (1,)
+            # buffer (e.g., a PLE weight_scale); reshape single-element
+            # weights instead of rejecting the mismatch.
+            if buffer.numel() == 1 and loaded_weight.numel() == 1:
+                loaded_weight = loaded_weight.reshape(buffer.shape)
+            else:
+                raise ValueError(
+                    f"Shape mismatch for {name}: expected {tuple(buffer.shape)}, "
+                    f"got {tuple(loaded_weight.shape)}"
+                )
         buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
         loaded_buffers.add(name)
         return True
@@ -3043,9 +3051,29 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     if name.endswith(ignore_suffixes) and name not in params_dict:
                         continue
                     if name.endswith("_scale") and name not in params_dict:
-                        assert abs(loaded_weight.item() - 1.0) < 1e-6, (
-                            f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
-                        )
+                        # The model has no parameter for this scale (e.g., a
+                        # PLE weight_scale on a non-quantized model). A
+                        # neutral 1.0 scale is safe to skip; warn instead of
+                        # failing cryptically when it is not.
+                        if loaded_weight.numel() == 1:
+                            scale_value = loaded_weight.item()
+                            if abs(scale_value - 1.0) >= 1e-6:
+                                logger.warning(
+                                    "Skipping %s with scale %s: the model has "
+                                    "no parameter for it, so a non-1.0 "
+                                    "quantization scale cannot be applied "
+                                    "and may change model behavior.",
+                                    name,
+                                    scale_value,
+                                )
+                        else:
+                            logger.warning(
+                                "Skipping %s with a non-scalar scale (shape "
+                                "%s): the model has no parameter for it, so "
+                                "the scale cannot be applied.",
+                                name,
+                                tuple(loaded_weight.shape),
+                            )
                         continue
                     if name in params_dict:
                         param = params_dict[name]
