@@ -2,7 +2,7 @@ import type { Lang } from "./i18n";
 
 export type { Lang };
 
-export type DeployMode = "uv" | "pip" | "docker" | "script" | "preflight";
+export type DeployMode = "uv" | "pip" | "docker" | "preflight";
 export type CudaVersion = "cu129" | "cu130";
 export type BuildBranch = "main" | "dev" | "v100";
 export type PlatformType = "cuda";
@@ -127,23 +127,35 @@ export const DEPLOY_GUIDE: DeployGuide = {
       ],
       codes: [
         {
-          titleZh: "scripts/launch.sh",
-          titleEn: "scripts/launch.sh",
+          titleZh: "docker run",
+          titleEn: "docker run",
           codeZh: [
-            "git clone -b dev https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
-            "cd Tsukinokan-Sglang",
+            "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev",
             "",
             "# 默认 fp8_e4m3 KV + 持久化 /root/.cache 启动",
-            "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
-            "  scripts/launch.sh",
+            "docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \\",
+            "  -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \\",
+            "  -v ./cache/sglang:/root/.cache \\",
+            "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \\",
+            "  python3 -m sglang.launch_server \\",
+            "    --model-path /models --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \\",
+            "    --attention-backend triton --ple-offload-embedding \\",
+            "    --trust-remote-code --mem-fraction-static 0.78 \\",
+            "    --host 0.0.0.0 --port 19080",
           ].join("\n"),
           codeEn: [
-            "git clone -b dev https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
-            "cd Tsukinokan-Sglang",
+            "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev",
             "",
             "# Launch with default fp8_e4m3 KV cache and persistent /root/.cache",
-            "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
-            "  scripts/launch.sh",
+            "docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \\",
+            "  -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \\",
+            "  -v ./cache/sglang:/root/.cache \\",
+            "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \\",
+            "  python3 -m sglang.launch_server \\",
+            "    --model-path /models --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \\",
+            "    --attention-backend triton --ple-offload-embedding \\",
+            "    --trust-remote-code --mem-fraction-static 0.78 \\",
+            "    --host 0.0.0.0 --port 19080",
           ].join("\n"),
         },
         {
@@ -234,21 +246,6 @@ export function buildInstallCommand(opts: {  deploy: DeployMode;
       `git clone${cloneBranchFlag} https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git`,
       "cd Tsukinokan-Sglang",
       preflightCmd,
-    ].join("\n");
-  }
-
-  if (deploy === "script") {
-    const comment =
-      build === "dev"
-        ? "# dev branch: Qwen4 & Day-0 preview"
-        : build === "v100"
-          ? "# v100 branch: Tesla V100 (SM70) float16 + Triton Split-K W4A16 (note: Qwen4 requires dev)"
-          : "# main branch: < SM89 optimized runtime (note: Qwen4 currently requires dev)";
-    return [
-      comment,
-      `git clone${cloneBranchFlag} https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git`,
-      "cd Tsukinokan-Sglang",
-      "scripts/launch.sh",
     ].join("\n");
   }
 
@@ -389,7 +386,7 @@ export const DOC_SECTIONS: DocSection[] = [
       "1. Prefill CUDA Graph 默认关闭（v0.0.6+，cuda_graph_config.py / memory_hook.py）：default_prefill_backend() 默认返回 disabled，完整保留 Decode CUDA Graph 加速，避免上游默认捕获 ~50 档分段图（bs=4..4096）在 cuGraphInstantiateWithFlags 阶段撑爆 < SM89 显卡驱动内存。大显存如需手动开启并限档，可使用 --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512（或 --cuda-graph-bs-prefill 16 64 256 1024），或设置 SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1；显式开启时非 MLA Prefill 图显存预留也由 8 MB/档提升至 32 MB/档。",
       "2. 动态 MTP 并发阈值 --speculative-adaptive-max-bs N（spec.py / adaptive_spec_params.py / eagle_worker_v2.py）：Tsukinokan 额外新增 CLI 参数（SM86 甜蜜点推荐设为 5）。batch_size < N 时自动走 NEXTN MTP 加速单路生成，batch_size >= N 时自动退化为 0 步跳过 draft 保住高并发吞吐（注意 MTP 权重仍常驻显存）。",
       "3. < SM89 软件 FP8 位级解码与默认 PLE 卸载（qwen4_exp.py / qwen_sparse_attn_backend.py / sparse_attn.py）：CUDA + bfloat16 下默认自动开启 --ple-offload-embedding（将 ~20GB FP8 PLE 权重卸载至锁页主机内存）；通过软件 IEEE 754 E4M3FN 位级解码与 Fused Split-KV QSA Paged Decode，在 < SM89 显卡上解锁 --kv-cache-dtype fp8_e4m3。",
-      "4. GPU 拓扑与 NCCL 自动调优（tsukinokan_topology.py / launch_server.py / scripts/launch.sh）：启动时自动解析 nvidia-smi topo -m（设置 TSUKINOKAN_AUTO_TOPOLOGY=0 可关闭）：纯 PCIe 且 TP > 2 时自动禁用 CustomAllReduce；两两 NVLink 时自动重排 CUDA_VISIBLE_DEVICES 并注入 NCCL_P2P_LEVEL=NVL；ATTN_DP_SIZE > 1 时自动注入 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0。",
+      "4. GPU 拓扑与 NCCL 自动调优（tsukinokan_topology.py / launch_server.py）：启动时自动解析 nvidia-smi topo -m（设置 TSUKINOKAN_AUTO_TOPOLOGY=0 可关闭）：纯 PCIe 且 TP > 2 时自动禁用 CustomAllReduce；两两/岛状 NVLink 时自动重排 CUDA_VISIBLE_DEVICES 并注入 NCCL_P2P_LEVEL=NVL（保持 P2P 开启）；纯 PCIe 且 --attn-dp-size > 1 时自动注入 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0。",
       "5. Tesla V100（SM70）v100 分支专属改动：cu126 PyTorch 运行时、强制 float16 路径，以及 Triton Split-K W4A16 / RoPE / RMSNorm / SiLU / GPTQ 回退实现。",
     ],
     bodyEn: [
@@ -397,7 +394,7 @@ export const DOC_SECTIONS: DocSection[] = [
       "1. Prefill CUDA Graph Disabled by Default (v0.0.6+, cuda_graph_config.py / memory_hook.py): default_prefill_backend() returns disabled while keeping Decode CUDA Graph active, preventing upstream's ~50-bucket piecewise prefill capture (bs=4..4096) from exhausting driver memory in cuGraphInstantiateWithFlags on < SM89 GPUs. Opt in with --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512 (or --cuda-graph-bs-prefill 16 64 256 1024, or SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1); non-MLA prefill graph memory reserve is raised from 8 MB to 32 MB per bucket.",
       "2. Adaptive MTP Concurrency Threshold --speculative-adaptive-max-bs N (spec.py / adaptive_spec_params.py / eagle_worker_v2.py): Custom CLI flag (recommended N=5 on SM86). Runs NEXTN MTP when batch_size < N for fast single-stream decode and drops drafting to 0 steps when batch_size >= N to preserve high-concurrency throughput (MTP weights remain resident in VRAM).",
       "3. < SM89 Software FP8 Bitwise Decode & Auto PLE Offload (qwen4_exp.py / qwen_sparse_attn_backend.py / sparse_attn.py): Automatically enables --ple-offload-embedding on CUDA + bfloat16 (~20GB FP8 PLE in pinned host RAM) and unlocks --kv-cache-dtype fp8_e4m3 on < SM89 via IEEE 754 E4M3FN bitwise decode and Fused Split-KV QSA Paged Decode.",
-      "4. GPU Topology & NCCL Auto-Tuning (tsukinokan_topology.py / launch_server.py / scripts/launch.sh): Parses nvidia-smi topo -m on startup (disable via TSUKINOKAN_AUTO_TOPOLOGY=0): disables CustomAllReduce on PCIe-only TP > 2, reorders CUDA_VISIBLE_DEVICES and sets NCCL_P2P_LEVEL=NVL on pairwise NVLink, and injects NCCL_P2P_DISABLE=1 + NCCL_CUMEM_ENABLE=0 when ATTN_DP_SIZE > 1.",
+      "4. GPU Topology & NCCL Auto-Tuning (tsukinokan_topology.py / launch_server.py): Parses nvidia-smi topo -m on startup (disable via TSUKINOKAN_AUTO_TOPOLOGY=0): disables CustomAllReduce on PCIe-only TP > 2, reorders CUDA_VISIBLE_DEVICES and sets NCCL_P2P_LEVEL=NVL (keeping P2P enabled) on NVLink topologies, and injects NCCL_P2P_DISABLE=1 + NCCL_CUMEM_ENABLE=0 on PCIe-only --attn-dp-size > 1.",
       "5. Tesla V100 (SM70) v100 Branch Extras: cu126 PyTorch runtime, float16 routing, and Triton Split-K W4A16 / RoPE / RMSNorm / SiLU / GPTQ fallbacks.",
     ],
     codeZh: [
@@ -423,37 +420,45 @@ export const DOC_SECTIONS: DocSection[] = [
   },
   {
     id: "quickstart",
-    titleZh: "1. 快速安装与一键启动",
-    titleEn: "1. Quick Start & One-Click Launcher",
+    titleZh: "1. 快速安装与直接启动",
+    titleEn: "1. Quick Start & Direct Launch",
     bodyZh: [
-      "Tsukinokan-Sglang 为 < SM89（Ampere SM86 及老架构 NVIDIA GPU）提供开箱即用的高性能推理镜像与启动脚本，彻底解决缺少原生 fp8e4nv 指令导致的报错问题。",
-      "推荐使用仓库内置的 scripts/launch.sh，默认启用 fp8_e4m3 KV Cache，并持久化挂载 /root/.cache 避免每次重启重复编译 TileLang/Triton 内核。",
+      "Tsukinokan-Sglang 为 < SM89（Ampere SM86 及老架构 NVIDIA GPU）提供开箱即用的高性能推理镜像，彻底解决缺少原生 fp8e4nv 指令导致的报错问题。",
+      "推荐直接使用 docker run 或 python3 -m sglang.launch_server 启动（也可使用首页一键命令生成器），启用 fp8_e4m3 KV Cache 并持久化挂载 /root/.cache 避免每次重启重复编译 TileLang/Triton 内核。",
     ],
     bodyEn: [
-      "Tsukinokan-Sglang provides a ready-to-run runtime image and launcher for < SM89 (Ampere SM86 and legacy NVIDIA GPUs), resolving native fp8e4nv errors while delivering faster kernels.",
-      "Use scripts/launch.sh to launch with fp8_e4m3 KV cache and persistent /root/.cache JIT caching.",
+      "Tsukinokan-Sglang provides a ready-to-run runtime image for < SM89 (Ampere SM86 and legacy NVIDIA GPUs), resolving native fp8e4nv errors while delivering faster kernels.",
+      "Launch directly with docker run or python3 -m sglang.launch_server (or generate the command on the homepage) using fp8_e4m3 KV cache and persistent /root/.cache JIT caching.",
     ],
     codeZh: [
-      "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
-      "cd Tsukinokan-Sglang",
+      "# 拉取预构建镜像（Qwen4 使用 :dev）",
+      "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev",
       "",
       "# 默认 fp8_e4m3 KV + 持久化 /root/.cache 启动",
-      "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
-      "  scripts/launch.sh",
-      "",
-      "# 开启 HiCache（主机内存 + NVMe 持久化）",
-      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
+      "docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \\",
+      "  -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \\",
+      "  -v ./cache/sglang:/root/.cache \\",
+      "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \\",
+      "  python3 -m sglang.launch_server \\",
+      "    --model-path /models --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \\",
+      "    --attention-backend triton --ple-offload-embedding \\",
+      "    --trust-remote-code --mem-fraction-static 0.78 \\",
+      "    --host 0.0.0.0 --port 19080",
     ].join("\n"),
     codeEn: [
-      "git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git",
-      "cd Tsukinokan-Sglang",
+      "# Pull the prebuilt image (use :dev for Qwen4)",
+      "docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev",
       "",
       "# Launch with default fp8_e4m3 KV cache and persistent /root/.cache",
-      "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
-      "  scripts/launch.sh",
-      "",
-      "# Enable HiCache (host RAM + NVMe persistence)",
-      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
+      "docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \\",
+      "  -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \\",
+      "  -v ./cache/sglang:/root/.cache \\",
+      "  ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \\",
+      "  python3 -m sglang.launch_server \\",
+      "    --model-path /models --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \\",
+      "    --attention-backend triton --ple-offload-embedding \\",
+      "    --trust-remote-code --mem-fraction-static 0.78 \\",
+      "    --host 0.0.0.0 --port 19080",
     ].join("\n"),
   },
   {
@@ -462,13 +467,13 @@ export const DOC_SECTIONS: DocSection[] = [
     titleEn: "Quick Start · Topology & Parallelism Examples",
     bodyZh: [
       "四卡 SM86 机器优先使用 TP4 + EP4，保持 MoE 专家完整并启用专家并行。",
-      "纯 PCIe 或两两 NVLink 拓扑可使用 DP2 + TP2 + EP4；遇到 NCCL CUDA 205 时同时设置 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0。",
-      "需要跨重启复用 KV 时启用 HiCache：ENABLE_HICACHE=1 HICACHE_SIZE=10。让启动脚本自动选择拓扑可设置 AUTO_TOPOLOGY=1。",
+      "纯 PCIe 或两两 NVLink 拓扑可使用 DP2 + TP2 + EP4；tsukinokan_topology.py 会自动处理拓扑重排与 NCCL 参数（遇到消费级 PCIe NCCL CUDA 205 时会自动注入 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0）。",
+      "需要跨重启复用 KV 时可开启 HiCache（--enable-hierarchical-cache --hicache-size 10 --hicache-storage-backend file）。",
     ],
     bodyEn: [
       "On a four-GPU SM86 machine, prefer TP4 + EP4 so MoE experts stay intact while expert parallelism is enabled.",
-      "For PCIe-only or pairwise-NVLink topologies, use DP2 + TP2 + EP4; if NCCL raises CUDA error 205, also set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0.",
-      "Enable HiCache for KV reuse across restarts with ENABLE_HICACHE=1 HICACHE_SIZE=10. Set AUTO_TOPOLOGY=1 to let the launcher choose the topology automatically.",
+      "For PCIe-only or pairwise-NVLink topologies, use DP2 + TP2 + EP4; tsukinokan_topology.py handles island ordering and NCCL defaults automatically (setting NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0 on PCIe-only DP attention).",
+      "Enable HiCache for KV reuse across restarts with --enable-hierarchical-cache --hicache-size 10 --hicache-storage-backend file.",
     ],
     codeZh: [
       "# TP4 + EP4",
@@ -477,17 +482,18 @@ export const DOC_SECTIONS: DocSection[] = [
       "  --tp 4 --ep 4 --host 0.0.0.0 --port 19080",
       "",
       "# DP2 + TP2 + EP4",
-      "NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0 \\",
       "python3 -m sglang.launch_server \\",
       "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
       "  --tp 2 --attn-dp-size 2 --ep 4 \\",
       "  --host 0.0.0.0 --port 19080",
       "",
       "# HiCache",
-      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
-      "",
-      "# 自动选择拓扑",
-      "AUTO_TOPOLOGY=1 scripts/launch.sh",
+      "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR=/hicache \\",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 4 --ep 4 --enable-hierarchical-cache \\",
+      "  --hicache-size 10 --hicache-storage-backend file \\",
+      "  --host 0.0.0.0 --port 19080",
     ].join("\n"),
     codeEn: [
       "# TP4 + EP4",
@@ -496,17 +502,18 @@ export const DOC_SECTIONS: DocSection[] = [
       "  --tp 4 --ep 4 --host 0.0.0.0 --port 19080",
       "",
       "# DP2 + TP2 + EP4",
-      "NCCL_P2P_DISABLE=1 NCCL_CUMEM_ENABLE=0 \\",
       "python3 -m sglang.launch_server \\",
       "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
       "  --tp 2 --attn-dp-size 2 --ep 4 \\",
       "  --host 0.0.0.0 --port 19080",
       "",
       "# HiCache",
-      "ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh",
-      "",
-      "# Automatic topology",
-      "AUTO_TOPOLOGY=1 scripts/launch.sh",
+      "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR=/hicache \\",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path /models/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 4 --ep 4 --enable-hierarchical-cache \\",
+      "  --hicache-size 10 --hicache-storage-backend file \\",
+      "  --host 0.0.0.0 --port 19080",
     ].join("\n"),
   },
   {
@@ -555,24 +562,24 @@ export const DOC_SECTIONS: DocSection[] = [
     titleEn: "5. MTP (NEXTN) & Auto-Threshold Flag",
     bodyZh: [
       "单路（C1）开启 NEXTN MTP (steps=3) 可显著提升单路生成速度（实测从 115 tok/s 提至 ~160 tok/s）；但 8/16 并发下 verify 开销会拉低总吞吐。",
-      "新增 --speculative-adaptive-max-bs N（或 ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh）：并发 < N 自动开启 MTP，并发 >= N 自动退化为 0 步关闭 MTP（SM86 推荐设为 5，兼顾单并发提速与高并发 ~1005 tok/s 吞吐；注：MTP 权重仍常驻显存）。",
+      "新增 --speculative-adaptive-max-bs N：并发 < N 自动开启 MTP，并发 >= N 自动退化为 0 步关闭 MTP（SM86 推荐设为 5，兼顾单并发提速与高并发 ~1005 tok/s 吞吐；注：MTP 权重仍常驻显存）。",
     ],
     bodyEn: [
       "Enabling NEXTN MTP (steps=3) boosts single-stream (C1) decode from ~115 tok/s to ~160 tok/s, while at c=8/16 draft verification reduces aggregate throughput.",
-      "Use --speculative-adaptive-max-bs N (or ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh): automatically runs MTP when batch_size < N and drops drafting to 0 steps when batch_size >= N (recommended N=5 for SM86; MTP weights remain resident in VRAM).",
+      "Use --speculative-adaptive-max-bs N: automatically runs MTP when batch_size < N and drops drafting to 0 steps when batch_size >= N (recommended N=5 for SM86; MTP weights remain resident in VRAM).",
     ],
-    code: "ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh",
+    code: "--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5",
   },
   {
     id: "troubleshooting",
     titleZh: "6. 自检与常见排障",
     titleEn: "6. Preflight & Troubleshooting",
     bodyZh: [
-      "消费级 PCIe 多卡运行 --attn-dp-size 2 创建 2 卡 NCCL 子通信域时可能触发 205 CUDA_ERROR_MAP_FAILED。请设置 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0（scripts/launch.sh 会在 ATTN_DP_SIZE > 1 时自动注入）。",
+      "消费级 PCIe 多卡运行 --attn-dp-size 2 创建 2 卡 NCCL 子通信域时可能触发 205 CUDA_ERROR_MAP_FAILED。请设置 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0（tsukinokan_topology.py 会在纯 PCIe + --attn-dp-size > 1 时自动注入）。",
       "运行 scripts/preflight_check.py 可在启动前自动校验 SM 架构、TP/EP 对齐与 KV 精度支持。",
     ],
     bodyEn: [
-      "When running --attn-dp-size 2 on consumer PCIe GPUs, set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0 to prevent CUDA error 205 (CUDA_ERROR_MAP_FAILED). scripts/launch.sh handles this automatically when ATTN_DP_SIZE > 1.",
+      "When running --attn-dp-size 2 on consumer PCIe GPUs, set NCCL_P2P_DISABLE=1 and NCCL_CUMEM_ENABLE=0 to prevent CUDA error 205 (CUDA_ERROR_MAP_FAILED). tsukinokan_topology.py injects this automatically on PCIe-only --attn-dp-size > 1.",
       "Run scripts/preflight_check.py before launch to validate SM capability, TP/EP alignment, and KV cache dtype support.",
     ],
     codeZh: [
@@ -671,9 +678,10 @@ export const BLOG_POSTS: BlogPost[] = [
     },
     code: [
       "# Hugging Face: https://huggingface.co/TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE",
-      "MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
-      "ENABLE_HICACHE=1 HICACHE_SIZE=10 \\",
-      "  scripts/launch.sh",
+      "python3 -m sglang.launch_server \\",
+      "  --model-path /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \\",
+      "  --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \\",
+      "  --enable-hierarchical-cache --hicache-size 10 --hicache-storage-backend file",
     ].join("\n"),
   },
   {

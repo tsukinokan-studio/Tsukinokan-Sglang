@@ -13,28 +13,67 @@ import argparse
 import importlib.util
 import json
 import shutil
+import site
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-# Single source of truth for GPU topology parsing/classification: the
-# sglang-side module is pure stdlib. Load it by file path so the host never
-# needs torch/sglang installed (package import would pull the torch chain).
-_TOPOLOGY_MODULE_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "python"
-    / "sglang"
-    / "srt"
-    / "utils"
-    / "tsukinokan_topology.py"
-)
-_spec = importlib.util.spec_from_file_location(
-    "tsukinokan_topology", _TOPOLOGY_MODULE_PATH
-)
-_topology_mod = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_topology_mod)
+
+def _load_topology_module():
+    """Load tsukinokan_topology by file path without importing sglang/torch."""
+    rel_subpath = Path("sglang") / "srt" / "utils" / "tsukinokan_topology.py"
+    candidates: List[Path] = [
+        Path(__file__).resolve().parent.parent / "python" / rel_subpath,
+        Path("/sgl-workspace/sglang/python") / rel_subpath,
+    ]
+    search_roots = list(sys.path)
+    try:
+        search_roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if user_site:
+            search_roots.append(user_site)
+    except Exception:
+        pass
+    for root in search_roots:
+        if not root:
+            continue
+        try:
+            candidates.append(Path(root) / rel_subpath)
+        except (OSError, ValueError):
+            continue
+
+    seen = set()
+    searched: List[str] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        searched.append(key)
+        if not candidate.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location("tsukinokan_topology", candidate)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    raise RuntimeError(
+        "Unable to locate tsukinokan_topology.py; searched: " + ", ".join(searched)
+    )
+
+
+_topology_mod = _load_topology_module()
 _parse_topology_matrix_core = _topology_mod.parse_topology_matrix
 
 SM_CHOICES = (70, 75, 80, 86, 89, 90)
@@ -811,9 +850,10 @@ def _cross_numa_launch_tuning(
     }
     if numa_nodes and any(node is not None for node in numa_nodes):
         scope = "NVLink island's ranks" if nvlink_cross_numa else "GPU rank"
+        unit = "per island" if nvlink_cross_numa else "per GPU"
         tuning["numactl_hint"] = (
             f"Bind each {scope} to its NUMA node with numactl, "
-            "e.g. numactl --cpunodebind=<node-cpus> --membind=<node> per island "
+            f"e.g. numactl --cpunodebind=<node-cpus> --membind=<node> {unit} "
             "(NUMA Affinity: "
             + ", ".join(str(node) for node in numa_nodes if node is not None)
             + ")."

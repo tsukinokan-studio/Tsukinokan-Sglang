@@ -41,8 +41,8 @@
 **Tsukinokan-Sglang** は、**`< SM89` 世代の NVIDIA GPU（Ampere SM86 およびそれ以前のアーキテクチャ）** で発生する SGLang のハードウェア `fp8e4nv` エラーを解消し、**`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`** などのモデルをより高速に動作させる推論ディストリビューションです。
 
 - 実機検証済みの 3 つの `< SM89` パッチ（ソフトウェア IEEE 754 FP8 E4M3FN デコードと融合 QSA カーネルによる **`3.96×–4.87×`** 高速化）
-- 本番用起動スクリプト（`scripts/launch.sh`）、永続 `/root/.cache` JIT キャッシュ、HiCache L2/L3（ホスト RAM + NVMe）対応
-- PCIe 専用構成やペアワイズ NVLink 構成を自動判別するプリフライト &amp; トポロジー最適化（`scripts/preflight_check.py`）
+- `docker run` / `python3 -m sglang.launch_server` による直接起動（[公式サイトのコマンド生成ツール](https://tsukinokan-sglang.tsukinokan.com/)対応）、永続 `/root/.cache` JIT キャッシュ、HiCache L2/L3（ホスト RAM + NVMe）対応
+- 起動時組み込みトポロジー自動最適化（`python/sglang/srt/utils/tsukinokan_topology.py`）とプリフライトチェッカー（`scripts/preflight_check.py`）による PCIe / NVLink マルチ GPU 自動判別
 
 - **公式サイト:** <https://tsukinokan-sglang.tsukinokan.com/>
 - **Tsukinokan Studio:** <https://tsukinokan.com/>
@@ -62,7 +62,7 @@
 整数ビットキャストによる正確な IEEE 754 FP8 E4M3FN → fp32 デコード（`_decode_fp8_e4m3fn`）を実装し、SM86 で `--kv-cache-dtype fp8_e4m3` を解禁。単層マイクロベンチマークで **`0.047–0.056 ms`/層**（従来比 **`3.96×–4.87×`** 高速化）を達成しています。
 
 ### 4. バッチサイズ自動 MTP（`--speculative-adaptive-max-bs N`）
-`--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5`（または `ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh`）を指定すると、`batch_size < N` では自動的に MTP を有効化し（例：`c=1` で `~160 tok/s`）、`batch_size >= N` ではドラフトを `0` ステップに落として高スループット（例：`c=16` で `~1005 tok/s`）を維持します。*注：MTP 重み自体は VRAM に常駐します。*
+`sglang.launch_server` に `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5` を指定すると、`batch_size < N` では自動的に MTP を有効化し（例：`c=1` で `~160 tok/s`）、`batch_size >= N` ではドラフトを `0` ステップに落として高スループット（例：`c=16` で `~1005 tok/s`）を維持します。*注：MTP 重み自体は VRAM に常駐します。*
 
 ---
 
@@ -74,10 +74,10 @@
 
 ## マルチGPUトポロジー自動最適化
 
-`main` ブランチにはトポロジー自動最適化が直接マージされています：`scripts/preflight_check.py` と `scripts/launch.sh`（`AUTO_TOPOLOGY=1`）が `nvidia-smi topo -m` を自動解析します：
+起動時トポロジー自動最適化（`python/sglang/srt/utils/tsukinokan_topology.py`、`TSUKINOKAN_AUTO_TOPOLOGY=0` で無効化可）と `scripts/preflight_check.py` が `nvidia-smi topo -m` を自動解析します：
 
-- **`pairwise_nvlink`**（例：4 GPU で `0↔1` と `2↔3` が NVLink 接続）：`TP=2 + ATTN_DP_SIZE=2 + EP=4` を自動推奨し、NVLink ペアが隣接するよう `CUDA_VISIBLE_DEVICES` を並び替え、`NCCL_P2P_LEVEL=NVL` と NVLink 内 CustomAllReduce を維持します。
-- **`pcie_only`**（例：4× SM86 PCIe 構成）：NUMA 跨ぎ（`SYS`）を検出し、`NCCL_SHM_DISABLE=0`、`TP > 2` 時の CustomAllReduce 無効化、`ATTN_DP_SIZE > 1` 時のみの `NCCL_P2P_DISABLE=1` / `NCCL_CUMEM_ENABLE=0` を自動設定します。
+- **`pairwise_nvlink` / `island_nvlink`**（例：4 GPU `0↔2` / `1↔3` や 8 GPU `2×4` アイランド）：`CUDA_VISIBLE_DEVICES` を並び替え（`world < gpu_count` 時はアイランド単位で選択）、NVLink P2P を維持したまま `NCCL_P2P_LEVEL=NVL` を設定し、NUMA 跨ぎ（`SYS`）構成では `NCCL_MIN_NCHANNELS=4` を追加して CustomAllReduce を有効に保ちます。
+- **`pcie_only`**（例：4× SM86 PCIe 構成）：単一ノード複数 GPU で `NCCL_IB_DISABLE=1` と `NCCL_SHM_DISABLE=0` を有効化し、NUMA 跨ぎ時は `NCCL_MIN_NCHANNELS=4` を付与、`TP > 2` で CustomAllReduce を無効化し、`--attn-dp-size > 1` 時のみ `NCCL_P2P_DISABLE=1` / `NCCL_CUMEM_ENABLE=0` を設定します。
 
 ---
 
@@ -96,18 +96,20 @@ Tsukinokan-Sglang はデフォルトで **Prefill CUDA Graph を無効化し、D
 **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)** のコマンド生成ツールを使うか、以下を実行してください：
 
 ```bash
-git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git
-cd Tsukinokan-Sglang
-
-# ビルド済み SM86 イメージを取得
-docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
+# ビルド済み SM86 イメージを取得（Qwen4 は :dev を使用）
+docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev
 
 # 永続 /root/.cache + fp8_e4m3 KV で起動
-MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
-  scripts/launch.sh
-
-# 40GB RAM + NVMe HiCache を有効化
-ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh
+docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \
+  -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \
+  -v ./cache/sglang:/root/.cache \
+  ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \
+  python3 -m sglang.launch_server \
+    --model-path /models \
+    --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \
+    --attention-backend triton --ple-offload-embedding \
+    --trust-remote-code --mem-fraction-static 0.78 \
+    --host 0.0.0.0 --port 19080
 
 # 起動前チェックを実行
 python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3

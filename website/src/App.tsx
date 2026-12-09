@@ -752,7 +752,6 @@ export default function App() {
                         ["uv", `Python (uv) · ${activeRelease.tag}`],
                         ["pip", "Python (pip)"],
                         ["docker", "Docker"],
-                        ["script", "launch.sh"],
                         ["preflight", "Preflight"],
                       ] as const
                     ).map(([key, label]) => (

@@ -41,8 +41,8 @@
 **Tsukinokan-Sglang** is an SGLang distribution built to make **`< SM89` NVIDIA GPUs (Ampere SM86 and older architectures)** run faster and error-free on models like **`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`**.
 
 - Three verified SM86 Triton/QSA patches (fixing `< SM89` `fp8e4nv` errors via software IEEE 754 FP8 E4M3FN decoding + `3.96×–4.87×` faster fused QSA decode)
-- Production launcher (`scripts/launch.sh`) with persistent `/root/.cache` JIT caching and HiCache L2/L3 (Host RAM + NVMe)
-- Topology-aware preflight &amp; launch tuning (`scripts/preflight_check.py`) for PCIe-only and pairwise-NVLink multi-GPU servers
+- Direct `docker run` / `python3 -m sglang.launch_server` launch (use the [website command builder](https://tsukinokan-sglang.tsukinokan.com/) for custom configs) with persistent `/root/.cache` JIT caching and HiCache L2/L3 (Host RAM + NVMe)
+- Built-in runtime topology auto-tuning (`python/sglang/srt/utils/tsukinokan_topology.py`) and preflight checker (`scripts/preflight_check.py`) for PCIe-only and NVLink multi-GPU servers
 
 - **Project Website:** <https://tsukinokan-sglang.tsukinokan.com/>
 - **Tsukinokan Studio:** <https://tsukinokan.com/>
@@ -62,7 +62,7 @@
 [`python/sglang/srt/layers/attention/qsa/sparse_attn.py`](python/sglang/srt/layers/attention/qsa/sparse_attn.py) implements exact integer-bitcast IEEE 754 FP8 E4M3FN → fp32 decoding (`_decode_fp8_e4m3fn`), unlocking `--kv-cache-dtype fp8_e4m3` on SM86 (`< SM89`), and reaches **`0.047–0.056 ms`/layer** (`3.96×–4.87×` kernel speedup vs the 5-op compact path).
 
 ### 4. Batch-Size Auto-MTP (`--speculative-adaptive-max-bs N`)
-Pass `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5` (or `ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh`) to automatically enable speculative MTP when `batch_size < N` (e.g. `~160 tok/s` at `c=1`) and drop drafting to `0` steps when `batch_size >= N` (preserving `~1005 tok/s` at `c=16` on `< SM89` GPUs). *Note: MTP weights remain resident in GPU memory.*
+Pass `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5` to `sglang.launch_server` to automatically enable speculative MTP when `batch_size < N` (e.g. `~160 tok/s` at `c=1`) and drop drafting to `0` steps when `batch_size >= N` (preserving `~1005 tok/s` at `c=16` on `< SM89` GPUs). *Note: MTP weights remain resident in GPU memory.*
 
 ---
 
@@ -74,10 +74,10 @@ See the official [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE deployment guide](https:/
 
 ## Topology Auto-Tuning
 
-On `main`, topology auto-tuning is merged directly into the branch: `scripts/preflight_check.py` and `scripts/launch.sh` (`AUTO_TOPOLOGY=1`) automatically parse `nvidia-smi topo -m`:
+`main` and `dev` include built-in startup topology auto-tuning (`python/sglang/srt/utils/tsukinokan_topology.py`, disable with `TSUKINOKAN_AUTO_TOPOLOGY=0`) plus `scripts/preflight_check.py`, which automatically parse `nvidia-smi topo -m`:
 
-- **`pairwise_nvlink`** (e.g. 4-GPU systems with `0↔1` and `2↔3` NVLink bridges): recommends `TP=2 + ATTN_DP_SIZE=2 + EP=4`, reorders `CUDA_VISIBLE_DEVICES` to keep NVLink pairs contiguous, sets `NCCL_P2P_LEVEL=NVL`, and keeps intra-NVLink CustomAllReduce enabled.
-- **`pcie_only`** (e.g. 4-GPU PCIe-only Ampere systems): checks cross-NUMA `SYS` links, enables `NCCL_SHM_DISABLE=0`, disables CustomAllReduce when `TP > 2`, and applies `NCCL_P2P_DISABLE=1` + `NCCL_CUMEM_ENABLE=0` only when `ATTN_DP_SIZE > 1`.
+- **`pairwise_nvlink` / `island_nvlink`** (e.g. 4-GPU `0↔2` / `1↔3` or 8-GPU `2×4` islands): reorders `CUDA_VISIBLE_DEVICES` (and selects whole islands when `world < gpu_count`), sets `NCCL_P2P_LEVEL=NVL` while keeping NVLink P2P enabled, sets `NCCL_MIN_NCHANNELS=4` on cross-NUMA (`SYS`) hosts, and keeps intra-NVLink CustomAllReduce enabled.
+- **`pcie_only`** (e.g. 4-GPU PCIe-only Ampere systems): enables `NCCL_IB_DISABLE=1` and `NCCL_SHM_DISABLE=0` on single-node multi-GPU hosts, adds `NCCL_MIN_NCHANNELS=4` on cross-NUMA `SYS` links, disables CustomAllReduce when `TP > 2`, and applies `NCCL_P2P_DISABLE=1` + `NCCL_CUMEM_ENABLE=0` only when `--attn-dp-size > 1`.
 
 ---
 
@@ -96,18 +96,20 @@ By default, Tsukinokan-Sglang **disables Prefill CUDA Graph capture while keepin
 Use the interactive command generator at **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)** or run directly:
 
 ```bash
-git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git
-cd Tsukinokan-Sglang
+# Pull the prebuilt SM86 image (use :dev for Qwen4)
+docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev
 
-# Pull the prebuilt SM86 image
-docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
-
-# Launch with persistent /root/.cache &amp; fp8_e4m3 KV
-MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
-  scripts/launch.sh
-
-# Or with 40GB RAM + NVMe HiCache
-ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh
+# Launch with persistent /root/.cache & fp8_e4m3 KV
+docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \
+  -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \
+  -v ./cache/sglang:/root/.cache \
+  ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \
+  python3 -m sglang.launch_server \
+    --model-path /models \
+    --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \
+    --attention-backend triton --ple-offload-embedding \
+    --trust-remote-code --mem-fraction-static 0.78 \
+    --host 0.0.0.0 --port 19080
 
 # Run preflight checker
 python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3

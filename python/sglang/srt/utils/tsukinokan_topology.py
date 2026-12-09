@@ -50,6 +50,13 @@ _SINGLE_NODE_DEFAULTS = (
 # Cross-NUMA (SYS) hosts get extra channels to compensate for QPI/UPI hops.
 _CROSS_NUMA_DEFAULTS = (("NCCL_MIN_NCHANNELS", "4"),)
 
+# Consumer PCIe DP-Attention sub-groups (no NVLink, attn_dp_size > 1) can hit
+# CUDA error 205 (CUDA_ERROR_MAP_FAILED) without P2P/cuMem disabled.
+_PCIE_ATTN_DP_DEFAULTS = (
+    ("NCCL_P2P_DISABLE", "1"),
+    ("NCCL_CUMEM_ENABLE", "0"),
+)
+
 
 def _run_nvidia_smi_topo(timeout: float = TOPOLOGY_PROBE_TIMEOUT) -> Optional[str]:
     """Return stdout of ``nvidia-smi topo -m`` or ``None`` when unavailable."""
@@ -319,24 +326,34 @@ def select_gpus(ordered: List[int], topology: Dict[str, object], world: int) -> 
 
 
 def _apply_nccl_defaults(
-    *, has_nvlink: bool, cross_numa: bool, multi_gpu: bool = True
+    *,
+    has_nvlink: bool,
+    cross_numa: bool,
+    multi_gpu: bool = True,
+    single_node: bool = True,
+    pcie_attn_dp: bool = False,
 ) -> List[str]:
     """``setdefault`` the Tsukinokan NCCL knobs; return what was applied.
 
-    ``NCCL_P2P_DISABLE`` and ``NCCL_CUMEM_ENABLE`` are never written here:
-    NVLink machines need P2P alive, and CUMEM ownership belongs to the
-    engine's symm-mem decision (``entrypoints/engine.py``). ``NCCL_P2P_LEVEL``
-    is only set on NVLink hosts; pure-PCIe machines keep NCCL's auto-detect.
+    ``NCCL_P2P_DISABLE`` and ``NCCL_CUMEM_ENABLE`` are only set for PCIe-only
+    DP-Attention (``pcie_attn_dp=True`` and ``not has_nvlink``): NVLink machines
+    need P2P alive, and CUMEM ownership otherwise belongs to the engine's
+    symm-mem decision (``entrypoints/engine.py``). ``NCCL_P2P_LEVEL`` is only
+    set on NVLink hosts; pure-PCIe machines keep NCCL's auto-detect.
     """
     applied: List[str] = []
     if not multi_gpu:
-        # Single-GPU or unknown topology: skip IB/SHM defaults entirely.
+        # Single-GPU or unknown topology: skip NCCL tuning entirely.
         return applied
-    knobs = list(_SINGLE_NODE_DEFAULTS)
+    knobs: List = []
+    if single_node:
+        knobs += list(_SINGLE_NODE_DEFAULTS)
     if has_nvlink:
         knobs += list(_NVLINK_DEFAULTS)
     if cross_numa:
         knobs += list(_CROSS_NUMA_DEFAULTS)
+    if pcie_attn_dp and not has_nvlink:
+        knobs += list(_PCIE_ATTN_DP_DEFAULTS)
     for key, value in knobs:
         if key not in os.environ:
             os.environ[key] = value
@@ -429,10 +446,15 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
         cross_numa = bool(topology["nvlink_cross_numa"]) or bool(
             topology["cross_numa_pairs"]
         )
+        single_node = (getattr(server_args, "nnodes", 1) or 1) == 1
+        attn_dp_size = getattr(server_args, "attn_dp_size", 1) or 1
+        pcie_attn_dp = (not has_nvlink) and attn_dp_size > 1
         applied = _apply_nccl_defaults(
             has_nvlink=has_nvlink,
             cross_numa=cross_numa,
             multi_gpu=(n >= 2 and classification != "unknown"),
+            single_node=single_node,
+            pcie_attn_dp=pcie_attn_dp,
         )
         if applied:
             logger.info(
@@ -626,30 +648,111 @@ def run_self_test() -> int:
         os.environ.update(saved)
 
     # Non-uniform islands (3 NVLink + 1 PCIe) must be partial_nvlink.
-    mixed = chr(10).join(
+    mixed = "\n".join(
         [
-            chr(9) + "GPU0" + chr(9) + "GPU1" + chr(9) + "GPU2" + chr(9) + "GPU3",
-            "GPU0" + chr(9) + "X" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "PHB",
-            "GPU1" + chr(9) + "NV4" + chr(9) + "X" + chr(9) + "NV4" + chr(9) + "PHB",
-            "GPU2" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "X" + chr(9) + "PHB",
-            "GPU3" + chr(9) + "PHB" + chr(9) + "PHB" + chr(9) + "PHB" + chr(9) + "X",
+            "\tGPU0\tGPU1\tGPU2\tGPU3",
+            "GPU0\tX\tNV4\tNV4\tPHB",
+            "GPU1\tNV4\tX\tNV4\tPHB",
+            "GPU2\tNV4\tNV4\tX\tPHB",
+            "GPU3\tPHB\tPHB\tPHB\tX",
         ]
     )
     topo = parse_topology_matrix(mixed)
     assert topo["classification"] == "partial_nvlink", topo
 
     # NUMA column extraction must not leak matrix cells as node names.
-    no_numa_cols = chr(10).join(
+    no_numa_cols = "\n".join(
         [
-            chr(9) + "GPU0" + chr(9) + "GPU1" + chr(9) + "GPU2" + chr(9) + "GPU3",
-            "GPU0" + chr(9) + "X" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "NV4",
-            "GPU1" + chr(9) + "NV4" + chr(9) + "X" + chr(9) + "NV4" + chr(9) + "NV4",
-            "GPU2" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "X" + chr(9) + "NV4",
-            "GPU3" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "NV4" + chr(9) + "X",
+            "\tGPU0\tGPU1\tGPU2\tGPU3",
+            "GPU0\tX\tNV4\tNV4\tNV4",
+            "GPU1\tNV4\tX\tNV4\tNV4",
+            "GPU2\tNV4\tNV4\tX\tNV4",
+            "GPU3\tNV4\tNV4\tNV4\tX",
         ]
     )
     topo = parse_topology_matrix(no_numa_cols)
     assert topo["numa_nodes"] is None, topo
+
+    # Sparse GPU indices (GPU0, GPU2) must return unknown without KeyError.
+    sparse = "\n".join(
+        [
+            "\tGPU0\tGPU1\tGPU2",
+            "GPU0\tX\tPHB\tPHB",
+            "GPU2\tPHB\tPHB\tX",
+        ]
+    )
+    topo = parse_topology_matrix(sparse)
+    assert topo["classification"] == "unknown", topo
+
+    # Multi-node (single_node=False) skips NCCL_IB_DISABLE; PCIe DP-Attention
+    # sets P2P_DISABLE=1 & CUMEM_ENABLE=0 (respecting user overrides), while
+    # pairwise NVLink + attn_dp_size=2 leaves P2P alive.
+    class _DummyArgs:
+        def __init__(self, *, tp_size=2, pp_size=1, dp_size=1, attn_dp_size=1, nnodes=1):
+            self.tp_size = tp_size
+            self.pp_size = pp_size
+            self.dp_size = dp_size
+            self.attn_dp_size = attn_dp_size
+            self.nnodes = nnodes
+            self.disable_custom_all_reduce = False
+            self.dtype = "bfloat16"
+
+    saved = dict(os.environ)
+    orig_run = globals()["_run_nvidia_smi_topo"]
+    orig_init = globals()["_cuda_is_initialized"]
+    try:
+        for key in (
+            "NCCL_P2P_LEVEL",
+            "NCCL_IB_DISABLE",
+            "NCCL_SHM_DISABLE",
+            "NCCL_MIN_NCHANNELS",
+            "NCCL_P2P_DISABLE",
+            "NCCL_CUMEM_ENABLE",
+            "CUDA_VISIBLE_DEVICES",
+        ):
+            os.environ.pop(key, None)
+
+        _apply_nccl_defaults(has_nvlink=False, cross_numa=False, single_node=False)
+        assert "NCCL_IB_DISABLE" not in os.environ
+        assert "NCCL_SHM_DISABLE" not in os.environ
+
+        pcie_4 = "\n".join(
+            [
+                "\tGPU0\tGPU1\tGPU2\tGPU3",
+                "GPU0\tX\tPHB\tPHB\tPHB",
+                "GPU1\tPHB\tX\tPHB\tPHB",
+                "GPU2\tPHB\tPHB\tX\tPHB",
+                "GPU3\tPHB\tPHB\tPHB\tX",
+            ]
+        )
+        globals()["_run_nvidia_smi_topo"] = lambda timeout=3.0: pcie_4
+        globals()["_cuda_is_initialized"] = lambda: False
+
+        apply_tsukinokan_topology_tuning(_DummyArgs(tp_size=2, attn_dp_size=2, nnodes=2))
+        assert "NCCL_IB_DISABLE" not in os.environ
+        assert os.environ["NCCL_P2P_DISABLE"] == "1"
+        assert os.environ["NCCL_CUMEM_ENABLE"] == "0"
+
+        # User export wins over PCIe DP-Attention defaults.
+        os.environ["NCCL_P2P_DISABLE"] = "0"
+        os.environ.pop("NCCL_CUMEM_ENABLE", None)
+        apply_tsukinokan_topology_tuning(_DummyArgs(tp_size=2, attn_dp_size=2, nnodes=1))
+        assert os.environ["NCCL_P2P_DISABLE"] == "0"
+        assert os.environ["NCCL_CUMEM_ENABLE"] == "0"
+        assert os.environ["NCCL_IB_DISABLE"] == "1"
+
+        # Pairwise NVLink + attn_dp_size=2 must NOT disable P2P or cuMem.
+        for key in ("NCCL_P2P_DISABLE", "NCCL_CUMEM_ENABLE", "CUDA_VISIBLE_DEVICES"):
+            os.environ.pop(key, None)
+        globals()["_run_nvidia_smi_topo"] = lambda timeout=3.0: cross
+        apply_tsukinokan_topology_tuning(_DummyArgs(tp_size=2, attn_dp_size=2, nnodes=1))
+        assert "NCCL_P2P_DISABLE" not in os.environ
+        assert "NCCL_CUMEM_ENABLE" not in os.environ
+    finally:
+        globals()["_run_nvidia_smi_topo"] = orig_run
+        globals()["_cuda_is_initialized"] = orig_init
+        os.environ.clear()
+        os.environ.update(saved)
 
     print(
         "[Tsukinokan-Sglang] run_self_test: all topology parsing checks passed."

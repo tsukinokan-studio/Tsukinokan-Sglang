@@ -34,4 +34,5 @@ RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
       /sgl-workspace/sglang/python/sglang/srt/speculative/eagle_worker_v2.py \
       /sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_config.py \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py \
-      /usr/local/bin/tsukinokan-preflight
+      /usr/local/bin/tsukinokan-preflight && \
+    /usr/local/bin/tsukinokan-preflight --self-test

@@ -52,7 +52,6 @@ jobs:
             python/sglang/srt/model_executor/cuda_graph_config.py \
             python/sglang/srt/arg_groups/memory_hook.py \
             scripts/preflight_check.py
-          bash -n scripts/launch.sh
           python3 python/sglang/srt/utils/tsukinokan_topology.py
           python3 scripts/preflight_check.py --self-test
           python3 scripts/preflight_check.py --simulate-sm 70 --tp 4 --json >/dev/null

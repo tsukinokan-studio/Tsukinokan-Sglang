@@ -970,13 +970,13 @@ def _gather_ple_embedding_from_pinned_kernel(
         sign = (raw >> 7) & 1
         exp = (raw >> 3) & 0xF
         mant = raw & 0x7
-        subnormal_val = mant.to(tl.float32) * (1.0 / 512.0)
-        normal_val = (1.0 + mant.to(tl.float32) * 0.125) * tl.exp2(
-            exp.to(tl.float32) - 7.0
-        )
-        val = tl.where(exp == 0, subnormal_val, normal_val)
+        sub_abs = mant.to(tl.float32) * (1.0 / 512.0)
+        sub_val = tl.where(sign != 0, -sub_abs, sub_abs)
+        norm_bits = (sign << 31) | ((exp + 120) << 23) | (mant << 20)
+        norm_val = norm_bits.to(tl.float32, bitcast=True)
+        val = tl.where(exp == 0, sub_val, norm_val)
         val = tl.where((exp == 15) & (mant == 7), float("nan"), val)
-        values = tl.where(sign != 0, -val, val).to(tl.bfloat16)
+        values = val.to(tl.bfloat16)
     else:
         bf16_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
         values = tl.load(

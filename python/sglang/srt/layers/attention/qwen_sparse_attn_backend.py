@@ -42,7 +42,6 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     recommended_qsa_triton_num_splits,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
-    sparse_gqa_packed_decode_triton,
     sparse_gqa_paged_decode_triton,
     sparse_gqa_paged_prefill_triton,
 )
@@ -1804,8 +1803,8 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
-        sequence_lens_tensor = torch.tensor(
-            sequence_lens, dtype=torch.int32, device=q.device
+        sequence_lens_tensor = forward_batch.seq_lens[: len(sequence_lens)].to(
+            device=q.device, dtype=torch.int32
         )
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
         req_to_token = self.req_to_token_pool.req_to_token
@@ -1835,6 +1834,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             cu_seqlens_k,
             sequence_lens_tensor,
             layer.scaling,
+            max_q=max(extend_lens, default=0),
         )
         return self._pad_extend_output(output, num_output_rows)
 
@@ -2228,12 +2228,9 @@ class QwenSparseAttnBackend(AttentionBackend):
     def _get_triton_decode_workspace(
         self, partials: int, head_dim: int, num_q_heads: int, device
     ):
-        if (
-            self._triton_decode_workspace is None
-            or self._triton_decode_workspace[0].numel() < partials
-            or self._triton_decode_workspace[2].shape[1] != head_dim
-            or self._triton_decode_workspace[0].device != device
-        ):
+        # Sized once for captured batches: graphs keep raw pointers to it, so
+        # never reallocate. A larger eager batch falls back to a per-call workspace.
+        if self._triton_decode_workspace is None:
             capacity = max(
                 partials,
                 max(1, self._cuda_graph_max_tokens) * max(1, num_q_heads) * 32,
@@ -2243,6 +2240,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 torch.empty(capacity, dtype=torch.float32, device=device),
                 torch.empty((capacity, head_dim), dtype=torch.float32, device=device),
             )
+        if (
+            self._triton_decode_workspace[0].numel() < partials
+            or self._triton_decode_workspace[2].shape[1] != head_dim
+            or self._triton_decode_workspace[0].device != device
+        ):
+            return None
         return self._triton_decode_workspace
 
     def _forward_triton_fused_sparse(
@@ -2438,24 +2441,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if _should_use_triton_packed_decode(q.device.index):
-            relative_indices = torch.arange(
-                topk, dtype=torch.int32, device=q.device
-            ).expand(batch, -1)
-            relative_indices = relative_indices.masked_fill(
-                relative_indices >= valid_counts[:, None], -1
-            ).contiguous()
-            output = sparse_gqa_packed_decode_triton(
-                q.contiguous(),
-                packed_k,
-                packed_v,
-                relative_indices,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                valid_counts,
-                layer.scaling,
-            )
-            return output.reshape(q.shape[0], -1)
 
         flash_attn_varlen_func = _resolve_flash_attn_varlen_func()
         output = flash_attn_varlen_func(

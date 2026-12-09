@@ -41,8 +41,8 @@
 **Tsukinokan-Sglang** 专为 **`< SM89` 老架构 NVIDIA GPU（Ampere SM86 及更早架构）** 打造，彻底解决原版 SGLang 在缺少 `fp8e4nv` 硬件指令的老卡上的报错问题，并大幅提升 **`TSUKINOKAN-STUDIO/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`** 的推理速度：
 
 - 内置 3 项实机验证的 `< SM89` 补丁（软件 IEEE 754 FP8 E4M3FN 解码防报错 + 融合 QSA 算子 **`3.96×–4.87×`** 提速）
-- 开箱即用的生产启动脚本（`scripts/launch.sh`），支持持久化 `/root/.cache` JIT 缓存与 HiCache（内存 + NVMe）混合缓存
-- 拓扑自适应与环境自检工具（`scripts/preflight_check.py`），自动适配纯 PCIe 多卡与两两 NVLink 多卡设备
+- 支持直接使用 `docker run` / `python3 -m sglang.launch_server` 启动（可在[官网命令生成器](https://tsukinokan-sglang.tsukinokan.com/)一键生成参数），搭配持久化 `/root/.cache` JIT 缓存与 HiCache（内存 + NVMe）混合缓存
+- 内置启动期 GPU 拓扑自适应（`python/sglang/srt/utils/tsukinokan_topology.py`）与环境自检工具（`scripts/preflight_check.py`），自动适配纯 PCIe 多卡与 NVLink 多卡设备
 
 - **项目官网：** <https://tsukinokan-sglang.tsukinokan.com/>
 - **月之馆主站：** <https://tsukinokan.com/>
@@ -62,7 +62,7 @@
 通过整数 bitcast 实现精确的 IEEE 754 FP8 E4M3FN → fp32 解码（`_decode_fp8_e4m3fn`），在 SM86 上解锁 `--kv-cache-dtype fp8_e4m3`；单层微基准降至 **`0.047–0.056 ms`/层**（相比 5-op 路径提速 **`3.96×–4.87×`**）。
 
 ### 4. 按并发阈值自动开关 MTP（`--speculative-adaptive-max-bs N`）
-传入 `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5`（或 `ENABLE_MTP=1 MTP_MAX_BS=5 scripts/launch.sh`）后，并发 `< N` 自动开启 MTP（如 `c=1` 提速至 `~160 tok/s`），并发 `>= N` 自动退化为 `0` 步关闭 MTP（保住 `c=16` 的 `~1005 tok/s` 高吞吐，避免算力饱和掉速）。*注：MTP 权重仍常驻显存。*
+在 `sglang.launch_server` 中传入 `--speculative-algorithm NEXTN --speculative-adaptive-max-bs 5` 后，并发 `< N` 自动开启 MTP（如 `c=1` 提速至 `~160 tok/s`），并发 `>= N` 自动退化为 `0` 步关闭 MTP（保住 `c=16` 的 `~1005 tok/s` 高吞吐，避免算力饱和掉速）。*注：MTP 权重仍常驻显存。*
 
 ---
 
@@ -74,10 +74,10 @@
 
 ## 多卡拓扑自适应
 
-`main` 分支已直接合并拓扑自适应：`scripts/preflight_check.py` 与 `scripts/launch.sh`（默认 `AUTO_TOPOLOGY=1`）会自动解析 `nvidia-smi topo -m`：
+项目已内置启动期 GPU 拓扑自适应（`python/sglang/srt/utils/tsukinokan_topology.py`，可通过 `TSUKINOKAN_AUTO_TOPOLOGY=0` 关闭）与 `scripts/preflight_check.py`，自动解析 `nvidia-smi topo -m`：
 
-- **两两 NVLink（如 4 卡 `0↔1`、`2↔3` 桥接）**：自动推荐 `TP=2 + ATTN_DP_SIZE=2 + EP=4`，自动重排 `CUDA_VISIBLE_DEVICES` 让 NVLink 配对相邻，设置 `NCCL_P2P_LEVEL=NVL` 保留 NVLink 内核 P2P，并放行 `CustomAllReduce`。
-- **纯 PCIe 多卡（如 4× SM86 PCIe）**：检测跨 NUMA（`SYS`）连接，开启 `NCCL_SHM_DISABLE=0`，在 `TP > 2` 时禁用 `CustomAllReduce`，并仅在开启 `ATTN_DP_SIZE > 1` 时自动注入 `NCCL_P2P_DISABLE=1` 与 `NCCL_CUMEM_ENABLE=0`。
+- **两两 / 岛状 NVLink（如 4 卡 `0↔2`、`1↔3` 或 8 卡 `2×4` 岛）**：自动重排 `CUDA_VISIBLE_DEVICES`（且在 `world < gpu_count` 时整岛优先选卡），设置 `NCCL_P2P_LEVEL=NVL` 并保持 NVLink P2P 开启，跨 NUMA（`SYS`）主机补 `NCCL_MIN_NCHANNELS=4`，并放行 `CustomAllReduce`。
+- **纯 PCIe 多卡（如 4× SM86 PCIe）**：单机多卡开启 `NCCL_IB_DISABLE=1` 与 `NCCL_SHM_DISABLE=0`，跨 NUMA 补 `NCCL_MIN_NCHANNELS=4`，在 `TP > 2` 时禁用 `CustomAllReduce`，并仅在开启 `--attn-dp-size > 1` 时自动注入 `NCCL_P2P_DISABLE=1` 与 `NCCL_CUMEM_ENABLE=0`。
 
 ---
 
@@ -96,18 +96,20 @@ Tsukinokan-Sglang 默认**关闭 Prefill CUDA Graph 捕获，并完整保留 Dec
 推荐直接使用 **[https://tsukinokan-sglang.tsukinokan.com/](https://tsukinokan-sglang.tsukinokan.com/)** 网页端一键生成启动命令，或按以下方式运行：
 
 ```bash
-git clone https://github.com/tsukinokan-studio/Tsukinokan-Sglang.git
-cd Tsukinokan-Sglang
-
-# 拉取预构建 SM86 镜像
-docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest
+# 拉取预构建 SM86 镜像（运行 Qwen4 请使用 :dev）
+docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev
 
 # 默认持久化 /root/.cache 与 fp8_e4m3 KV 启动
-MODEL_DIR=/path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE \
-  scripts/launch.sh
-
-# 开启 40GB 主机内存 + NVMe HiCache
-ENABLE_HICACHE=1 HICACHE_SIZE=10 scripts/launch.sh
+docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \
+  -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \
+  -v ./cache/sglang:/root/.cache \
+  ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \
+  python3 -m sglang.launch_server \
+    --model-path /models \
+    --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \
+    --attention-backend triton --ple-offload-embedding \
+    --trust-remote-code --mem-fraction-static 0.78 \
+    --host 0.0.0.0 --port 19080
 
 # 运行启动前自检
 python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
