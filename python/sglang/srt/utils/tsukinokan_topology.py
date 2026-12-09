@@ -442,6 +442,13 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
 
         # 2) NCCL defaults (explicit user env wins). NVLink machines keep P2P
         #    alive; MIN_NCHANNELS only for cross-NUMA, matching preflight.
+        #    NCCL does not recognize "NODE" (nvidia-smi terminology); map it to "SYS".
+        if os.environ.get("NCCL_P2P_LEVEL", "").strip().upper() == "NODE":
+            os.environ["NCCL_P2P_LEVEL"] = "SYS"
+            logger.info(
+                "[Tsukinokan-Sglang] Auto-topology: normalized NCCL_P2P_LEVEL=NODE -> SYS "
+                "(NCCL only accepts LOC/NVL/PIX/PXB/PHB/SYS)."
+            )
         has_nvlink = bool(topology["nvlink_pairs"])
         cross_numa = bool(topology["nvlink_cross_numa"]) or bool(
             topology["cross_numa_pairs"]
@@ -740,6 +747,12 @@ def run_self_test() -> int:
         assert os.environ["NCCL_P2P_DISABLE"] == "0"
         assert os.environ["NCCL_CUMEM_ENABLE"] == "0"
         assert os.environ["NCCL_IB_DISABLE"] == "1"
+
+        # NCCL_P2P_LEVEL=NODE (nvidia-smi terminology) must be normalized to SYS.
+        os.environ["NCCL_P2P_LEVEL"] = "NODE"
+        globals()["_run_nvidia_smi_topo"] = lambda timeout=3.0: pcie_4
+        apply_tsukinokan_topology_tuning(_DummyArgs(tp_size=4, attn_dp_size=1, nnodes=1))
+        assert os.environ["NCCL_P2P_LEVEL"] == "SYS"
 
         # Pairwise NVLink + attn_dp_size=2 must NOT disable P2P or cuMem.
         for key in ("NCCL_P2P_DISABLE", "NCCL_CUMEM_ENABLE", "CUDA_VISIBLE_DEVICES"):
