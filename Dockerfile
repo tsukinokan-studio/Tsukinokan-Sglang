@@ -13,12 +13,16 @@ COPY python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py /sgl-workspa
 COPY python/sglang/srt/layers/attention/qsa/sparse_attn.py /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py
 COPY python/sglang/srt/arg_groups/fields/spec.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/fields/spec.py
 COPY python/sglang/srt/arg_groups/field_order.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py
+COPY python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py
 COPY python/sglang/srt/arg_groups/speculative_hook.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py
 COPY python/sglang/srt/speculative/adaptive_spec_params.py /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py
 COPY python/sglang/srt/speculative/eagle_worker_v2.py /sgl-workspace/sglang/python/sglang/srt/speculative/eagle_worker_v2.py
 COPY python/sglang/srt/model_executor/cuda_graph_config.py /sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_config.py
 COPY python/sglang/srt/arg_groups/memory_hook.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py
+COPY python/sglang/srt/multimodal/cache/prefix_identity.py /sgl-workspace/sglang/python/sglang/srt/multimodal/cache/prefix_identity.py
+COPY python/sglang/srt/multimodal/processors/qwen_vl.py /sgl-workspace/sglang/python/sglang/srt/multimodal/processors/qwen_vl.py
 COPY python/sglang/srt/entrypoints/openai/serving_chat.py /sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_chat.py
+COPY python/sglang/srt/utils/patch_tokenizer.py /sgl-workspace/sglang/python/sglang/srt/utils/patch_tokenizer.py
 COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
 
 RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
@@ -30,11 +34,15 @@ RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
       /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/fields/spec.py \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py \
+      /sgl-workspace/sglang/python/sglang/srt/arg_groups/model_overrides/qwen4_exp.py \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py \
       /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py \
       /sgl-workspace/sglang/python/sglang/srt/speculative/eagle_worker_v2.py \
       /sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_config.py \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py \
+      /sgl-workspace/sglang/python/sglang/srt/multimodal/cache/prefix_identity.py \
+      /sgl-workspace/sglang/python/sglang/srt/multimodal/processors/qwen_vl.py \
       /sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_chat.py \
+      /sgl-workspace/sglang/python/sglang/srt/utils/patch_tokenizer.py \
       /usr/local/bin/tsukinokan-preflight && \
     /usr/local/bin/tsukinokan-preflight --self-test

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import inspect
 import json
 import logging
+import sys
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -166,6 +170,7 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+_QWEN4_SEGMENT_TOKEN_CACHE_MAX_SIZE = 4096
 
 
 class _ClosingStreamingResponse(StreamingResponse):
@@ -607,6 +612,32 @@ class OpenAIServingChat(OpenAIServingBase):
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
+        self._qwen4_segment_token_cache: OrderedDict[
+            tuple[Any, int, bool], tuple[int, ...]
+        ] = OrderedDict()
+        self._qwen4_segment_token_cache_lock = threading.Lock()
+        self._qwen4_chat_encoder_cls = None
+        self._qwen4_encode_kwarg_names: frozenset[str] = frozenset()
+        if self.is_qwen4_tokenizer and hasattr(tokenizer, "tokenize_segment"):
+            tokenizer_mod = sys.modules.get(type(tokenizer).__module__)
+            encoder_cls = getattr(tokenizer_mod, "Qwen4ChatEncoder", None)
+            if callable(encoder_cls) and hasattr(encoder_cls, "encode"):
+                self._qwen4_chat_encoder_cls = encoder_cls
+                try:
+                    sig = inspect.signature(encoder_cls.encode)
+                    self._qwen4_encode_kwarg_names = frozenset(
+                        name
+                        for name, param in sig.parameters.items()
+                        if name
+                        not in ("self", "messages", "tools", "add_generation_prompt")
+                        and param.kind
+                        not in (
+                            inspect.Parameter.VAR_POSITIONAL,
+                            inspect.Parameter.VAR_KEYWORD,
+                        )
+                    )
+                except (TypeError, ValueError):
+                    self._qwen4_encode_kwarg_names = frozenset(_QWEN4_TEMPLATE_KWARGS)
         self._doc_splitter = ChatDocSplitter.for_model(
             self, handle_window=super().handle_request
         )
@@ -2427,6 +2458,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            needs_decoded_prompt = is_multimodal and not (
+                self.is_qwen4_tokenizer and self._prompt_text_round_trip_is_lossy
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
@@ -2435,6 +2469,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal and not uses_image_placeholders,
                     add_generation_prompt=add_generation_prompt is not False,
+                    decode_prompt=needs_decoded_prompt,
                 )
             except Exception:
                 # If the first attempt fails, try with flat function-only format.
@@ -2452,6 +2487,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal and not uses_image_placeholders,
                         add_generation_prompt=add_generation_prompt is not False,
+                        decode_prompt=needs_decoded_prompt,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
@@ -2467,7 +2503,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if needs_decoded_prompt:
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
@@ -2498,6 +2534,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
+        decode_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
         if use_cache:
@@ -2528,15 +2565,24 @@ class OpenAIServingChat(OpenAIServingBase):
                 return list(prompt_ids), decoded_prompt
 
         if self._prompt_text_round_trip_is_lossy:
-            # Re-encoding rendered text would drop the template's control tokens.
-            prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
-                messages,
-                tokenize=True,
-                add_generation_prompt=add_generation_prompt,
-                tools=tools,
-                return_dict=False,
-                **template_kwargs,
-            )
+            prompt_ids = None
+            if self.is_qwen4_tokenizer:
+                prompt_ids = self._encode_qwen4_chat_segments_cached(
+                    messages,
+                    tools=tools,
+                    add_generation_prompt=add_generation_prompt,
+                    template_kwargs=template_kwargs,
+                )
+            if prompt_ids is None:
+                # Re-encoding rendered text would drop the template's control tokens.
+                prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=add_generation_prompt,
+                    tools=tools,
+                    return_dict=False,
+                    **template_kwargs,
+                )
         else:
             segments = None
             if self.template_manager.python_chat_template is not None:
@@ -2566,7 +2612,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
+            if cache_key is not None and decode_prompt
             else None
         )
 
@@ -2576,6 +2622,76 @@ class OpenAIServingChat(OpenAIServingBase):
                 self._chat_template_cache.popitem(last=False)
 
         return prompt_ids, decoded_prompt
+
+    def _encode_qwen4_chat_segments_cached(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        tools: Optional[List[Dict]],
+        add_generation_prompt: bool,
+        template_kwargs: Dict[str, Any],
+    ) -> Optional[List[int]]:
+        if self._qwen4_chat_encoder_cls is None:
+            return None
+        tokenizer = self.tokenizer_manager.tokenizer
+        if not hasattr(tokenizer, "tokenize_segment"):
+            return None
+
+        encode_args = {
+            k: v
+            for k, v in template_kwargs.items()
+            if k in self._qwen4_encode_kwarg_names
+        }
+        if (
+            "preserve_thinking" in self._qwen4_encode_kwarg_names
+            and "preserve_thinking" not in encode_args
+        ):
+            encode_args["preserve_thinking"] = True
+
+        encoder = self._qwen4_chat_encoder_cls(tokenizer)
+        segments = encoder.encode(
+            list(messages),
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            **encode_args,
+        )
+        cache = self._qwen4_segment_token_cache
+        lock = self._qwen4_segment_token_cache_lock
+        prompt_ids: List[int] = []
+        for seg in segments:
+            text = seg.text
+            if not text:
+                continue
+            allow_special = bool(seg.allow_special)
+            text_len = len(text)
+            if text_len <= 256:
+                seg_key = (text, text_len, allow_special)
+            else:
+                digest = hashlib.blake2b(
+                    text.encode("utf-8", errors="surrogatepass"),
+                    digest_size=32,
+                ).digest()
+                seg_key = (digest, text_len, allow_special)
+
+            with lock:
+                toks = cache.get(seg_key)
+                if toks is not None:
+                    cache.move_to_end(seg_key)
+            if toks is None:
+                toks = tuple(
+                    tokenizer.tokenize_segment(text, allow_special=allow_special)
+                )
+                with lock:
+                    existing = cache.get(seg_key)
+                    if existing is not None:
+                        toks = existing
+                        cache.move_to_end(seg_key)
+                    else:
+                        cache[seg_key] = toks
+                        if len(cache) > _QWEN4_SEGMENT_TOKEN_CACHE_MAX_SIZE:
+                            cache.popitem(last=False)
+            prompt_ids.extend(toks)
+        return prompt_ids
 
     def _apply_conversation_template(
         self,

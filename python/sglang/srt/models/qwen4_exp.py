@@ -847,20 +847,28 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self, contexts: torch.Tensor, *, decode_sized: bool = False
     ) -> torch.Tensor:
         contexts = contexts.to(torch.long)
-        if self.enable_ple_fusion and decode_sized:
+        if self.enable_ple_fusion:
             from sglang.kernels.ops.embeddings.qwen4_ngram import (
                 can_fuse_qwen4_ngram_hash,
                 fused_qwen4_ngram_hash,
             )
 
+            # Prefill gathers via a non-contiguous view; the fused kernel needs
+            # a contiguous 2-D input.
+            contexts_for_fuse = (
+                contexts
+                if contexts.is_contiguous()
+                or not (contexts.is_cuda and contexts.ndim == 2 and contexts.shape[1] == 3)
+                else contexts.contiguous()
+            )
             if can_fuse_qwen4_ngram_hash(
-                contexts,
+                contexts_for_fuse,
                 self.layer_multipliers,
                 self.ngram_heads_vocab_sizes,
                 self.ngram_heads_offsets,
             ):
                 return fused_qwen4_ngram_hash(
-                    contexts,
+                    contexts_for_fuse,
                     self.layer_multipliers,
                     self.ngram_heads_vocab_sizes,
                     self.ngram_heads_offsets,

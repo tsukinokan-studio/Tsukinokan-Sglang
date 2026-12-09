@@ -39,6 +39,17 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         raise ValueError("Qwen4-Exp does not support --enable-unified-memory yet")
     overrides: Dict[str, Any] = {}
 
+    from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
+
+    if (
+        cfg.mamba_radix_cache_strategy == "auto"
+        and supports_mamba_cache_extra_buffer(cfg, hf_config)
+        and cfg.disaggregation_mode == "null"
+        and not cfg.disable_overlap_schedule
+        and cfg.pp_size == 1
+    ):
+        overrides["mamba_radix_cache_strategy"] = "extra_buffer_lazy"
+
     if cfg.ple_offload_embedding is None:
         import torch
 

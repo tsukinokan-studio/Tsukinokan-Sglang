@@ -215,7 +215,7 @@ async def preprocess_video(
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
-    causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
+    causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration, Qwen4ExpForConditionalGeneration)
     # Qwen2.5-VL computes positions in input order. A later video can fence
     # its own suffix without invalidating earlier image and text positions.
     causal_media_prefix_modalities = (Modality.IMAGE, Modality.VIDEO)
@@ -242,6 +242,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         self.uses_media_artifacts_without_cache = self.model_type in (
             "qwen3_vl",
             "qwen3_vl_moe",
+            "qwen4_exp",
         )
         if self.model_type in (
             "qwen2_vl",
@@ -299,6 +300,46 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             video_token_id=self.VIDEO_TOKEN_ID,
             audio_token_id=self.audio_token_id,
         ).build(_processor)
+
+    def resolve_image_token_counts(self, images: List) -> List[int]:
+        if hasattr(self._processor, "_get_num_multimodal_tokens"):
+            return super().resolve_image_token_counts(images)
+        # Remote Qwen4VLProcessor lacks _get_num_multimodal_tokens;
+        # replicate the Qwen2VL smart_resize token count math directly.
+        factor, min_pixels, max_pixels = self._preprocess_cost_params(
+            self._processor, {}
+        )
+        ip = getattr(self._processor, "image_processor", None)
+        do_resize = getattr(ip, "do_resize", True)
+        patch_size = int(getattr(ip, "patch_size", 14))
+        merge_size = int(getattr(ip, "merge_size", self._spatial_merge_size))
+        counts: List[int] = []
+        for image in images:
+            if isinstance(image, torch.Tensor):
+                height, width = int(image.shape[-2]), int(image.shape[-1])
+            elif hasattr(image, "height") and hasattr(image, "width"):
+                height, width = int(image.height), int(image.width)
+            else:
+                hw = _media_size(image)
+                if hw is None:
+                    raise ValueError(
+                        f"Cannot determine image size for token count: {type(image)!r}"
+                    )
+                height, width = hw
+            if do_resize:
+                h_bar, w_bar = smart_resize(
+                    height,
+                    width,
+                    factor=factor,
+                    min_pixels=min_pixels,
+                    max_pixels=max_pixels,
+                )
+                counts.append((h_bar // factor) * (w_bar // factor))
+            else:
+                grid_h = height // patch_size
+                grid_w = width // patch_size
+                counts.append((grid_h // merge_size) * (grid_w // merge_size))
+        return counts
 
     @property
     def spatial_merge_size(self):
@@ -976,7 +1017,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             audio_token_id=self.mm_tokens.audio_token_id,
             mrope_positions=mrope_positions.clone(),
             mrope_position_delta=mrope_position_delta.clone(),
-            causal_media_prefix=self.model_type == "qwen2_5_vl",
+            causal_media_prefix=self.model_type in ("qwen2_5_vl", "qwen4_exp"),
         )
 
     def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
@@ -1176,7 +1217,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
         mrope_result = self._get_precomputed_mrope_from_output(ret)
         has_causal_media_positions = (
-            self.model_type == "qwen2_5_vl"
+            self.model_type in ("qwen2_5_vl", "qwen4_exp")
             and mrope_result is None
             and not request_obj.audio_data
             and not any(
