@@ -18,6 +18,7 @@ COPY python/sglang/srt/speculative/adaptive_spec_params.py /sgl-workspace/sglang
 COPY python/sglang/srt/speculative/eagle_worker_v2.py /sgl-workspace/sglang/python/sglang/srt/speculative/eagle_worker_v2.py
 COPY python/sglang/srt/model_executor/cuda_graph_config.py /sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_config.py
 COPY python/sglang/srt/arg_groups/memory_hook.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py
+COPY python/sglang/srt/entrypoints/openai/serving_chat.py /sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_chat.py
 COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
 
 RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
@@ -34,5 +35,6 @@ RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
       /sgl-workspace/sglang/python/sglang/srt/speculative/eagle_worker_v2.py \
       /sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_config.py \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py \
+      /sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_chat.py \
       /usr/local/bin/tsukinokan-preflight && \
     /usr/local/bin/tsukinokan-preflight --self-test
