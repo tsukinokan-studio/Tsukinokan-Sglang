@@ -39,9 +39,11 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_kv_extraction_compact_triton,
     qwen_sparse_valid_counts_triton,
+    recommended_qsa_triton_num_splits,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_packed_decode_triton,
+    sparse_gqa_paged_decode_triton,
     sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout, qsa_all_to_all
@@ -214,6 +216,22 @@ def _resolve_flash_attn_varlen_func():
             "QSA decode requires flash_attn (FA2), the vendored FA4 CuTe kernels, "
             "or aiter (ROCm) for its packed varlen fallback."
         ) from exc
+
+
+@lru_cache(maxsize=8)
+def _should_use_triton_packed_decode(device_index: Optional[int]) -> bool:
+    if is_hip():
+        return True
+    if not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability(device_index)
+    if major < 9:
+        try:
+            from flash_attn import flash_attn_varlen_func as _  # noqa: F401
+        except ImportError:
+            # SM8x (e.g. RTX 3080/3090 SM86) without FA2 crashes inside FA4 CuTe crd2idx; use Triton decode.
+            return True
+    return False
 
 
 def _gather_cp_kv(
@@ -399,6 +417,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._trtllm_workspace = None
         self._trtllm_counters = {}
         self._flydsl_decode_workspace = None
+        self._triton_decode_workspace = None
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
         self._verify_mask = None
@@ -2206,6 +2225,62 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return output.reshape(q.shape[0], -1)
 
+    def _get_triton_decode_workspace(
+        self, partials: int, head_dim: int, num_q_heads: int, device
+    ):
+        if (
+            self._triton_decode_workspace is None
+            or self._triton_decode_workspace[0].numel() < partials
+            or self._triton_decode_workspace[2].shape[1] != head_dim
+            or self._triton_decode_workspace[0].device != device
+        ):
+            capacity = max(
+                partials,
+                max(1, self._cuda_graph_max_tokens) * max(1, num_q_heads) * 32,
+            )
+            self._triton_decode_workspace = (
+                torch.empty(capacity, dtype=torch.float32, device=device),
+                torch.empty(capacity, dtype=torch.float32, device=device),
+                torch.empty((capacity, head_dim), dtype=torch.float32, device=device),
+            )
+        return self._triton_decode_workspace
+
+    def _forward_triton_fused_sparse(
+        self,
+        q: torch.Tensor,
+        k_buffer: torch.Tensor,
+        v_buffer: torch.Tensor,
+        layer,
+        forward_batch,
+        metadata,
+        topk_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, topk = topk_indices.shape
+        num_kv_heads = k_buffer.shape[1]
+        num_splits = recommended_qsa_triton_num_splits(batch, num_kv_heads, topk)
+        partials = batch * q.shape[1] * num_splits
+        workspace = self._get_triton_decode_workspace(
+            partials, k_buffer.shape[2], q.shape[1], q.device
+        )
+        req_indices = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
+        )
+        output = sparse_gqa_paged_decode_triton(
+            q.contiguous(),
+            k_buffer,
+            v_buffer,
+            self.req_to_token_pool.req_to_token,
+            req_indices,
+            topk_indices,
+            metadata.sequence_lengths,
+            layer.scaling,
+            num_splits=num_splits,
+            workspace=workspace,
+        )
+        return output.reshape(q.shape[0], -1)
+
     def _get_flydsl_decode_workspace(
         self, flydsl_decode, partials, num_q_heads, num_kv_heads, head_dim, topk, device
     ):
@@ -2302,6 +2377,17 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
+        if _should_use_triton_packed_decode(q.device.index):
+            return self._forward_triton_fused_sparse(
+                q,
+                k_buffer,
+                v_buffer,
+                layer,
+                forward_batch,
+                metadata,
+                topk_indices,
+            )
+
         batch, topk = topk_indices.shape
         sequence_lens = metadata.sequence_lengths
         if metadata.is_cuda_graph:
@@ -2352,7 +2438,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if is_hip():
+        if _should_use_triton_packed_decode(q.device.index):
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)

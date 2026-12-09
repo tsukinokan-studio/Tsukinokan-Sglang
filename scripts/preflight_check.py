@@ -810,8 +810,9 @@ def _cross_numa_launch_tuning(
         "nccl_shm_disable": 0,
     }
     if numa_nodes and any(node is not None for node in numa_nodes):
+        scope = "NVLink island's ranks" if nvlink_cross_numa else "GPU rank"
         tuning["numactl_hint"] = (
-            "Bind each NVLink island's ranks to its NUMA node with numactl, "
+            f"Bind each {scope} to its NUMA node with numactl, "
             "e.g. numactl --cpunodebind=<node-cpus> --membind=<node> per island "
             "(NUMA Affinity: "
             + ", ".join(str(node) for node in numa_nodes if node is not None)

@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=lmsysorg/sglang:latest
+ARG BASE_IMAGE=lmsysorg/sglang:dev
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsukinokan-Sglang" \
@@ -6,6 +6,8 @@ LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsuk
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.url="https://tsukinokan.com/"
 
+COPY python/sglang/launch_server.py /sgl-workspace/sglang/python/sglang/launch_server.py
+COPY python/sglang/srt/utils/tsukinokan_topology.py /sgl-workspace/sglang/python/sglang/srt/utils/tsukinokan_topology.py
 COPY python/sglang/srt/models/qwen4_exp.py /sgl-workspace/sglang/python/sglang/srt/models/qwen4_exp.py
 COPY python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py /sgl-workspace/sglang/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
 COPY python/sglang/srt/layers/attention/qsa/sparse_attn.py /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py
@@ -20,6 +22,8 @@ COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
 
 RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
     python3 -m py_compile \
+      /sgl-workspace/sglang/python/sglang/launch_server.py \
+      /sgl-workspace/sglang/python/sglang/srt/utils/tsukinokan_topology.py \
       /sgl-workspace/sglang/python/sglang/srt/models/qwen4_exp.py \
       /sgl-workspace/sglang/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py \
       /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py \

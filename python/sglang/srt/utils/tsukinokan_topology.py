@@ -318,7 +318,9 @@ def select_gpus(ordered: List[int], topology: Dict[str, object], world: int) -> 
     return chosen
 
 
-def _apply_nccl_defaults(*, has_nvlink: bool, cross_numa: bool) -> List[str]:
+def _apply_nccl_defaults(
+    *, has_nvlink: bool, cross_numa: bool, multi_gpu: bool = True
+) -> List[str]:
     """``setdefault`` the Tsukinokan NCCL knobs; return what was applied.
 
     ``NCCL_P2P_DISABLE`` and ``NCCL_CUMEM_ENABLE`` are never written here:
@@ -327,10 +329,10 @@ def _apply_nccl_defaults(*, has_nvlink: bool, cross_numa: bool) -> List[str]:
     is only set on NVLink hosts; pure-PCIe machines keep NCCL's auto-detect.
     """
     applied: List[str] = []
-    knobs = list(_SINGLE_NODE_DEFAULTS)
-    if not has_nvlink and not cross_numa:
+    if not multi_gpu:
         # Single-GPU or unknown topology: skip IB/SHM defaults entirely.
         return applied
+    knobs = list(_SINGLE_NODE_DEFAULTS)
     if has_nvlink:
         knobs += list(_NVLINK_DEFAULTS)
     if cross_numa:
@@ -428,7 +430,9 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
             topology["cross_numa_pairs"]
         )
         applied = _apply_nccl_defaults(
-            has_nvlink=has_nvlink, cross_numa=cross_numa
+            has_nvlink=has_nvlink,
+            cross_numa=cross_numa,
+            multi_gpu=(n >= 2 and classification != "unknown"),
         )
         if applied:
             logger.info(
@@ -606,6 +610,17 @@ def run_self_test() -> int:
         _apply_nccl_defaults(has_nvlink=False, cross_numa=True)
         assert "NCCL_P2P_LEVEL" not in os.environ, "pure-PCIe must not get NVL"
         assert os.environ["NCCL_MIN_NCHANNELS"] == "4"
+        for key in ("NCCL_P2P_LEVEL", "NCCL_IB_DISABLE", "NCCL_SHM_DISABLE",
+                    "NCCL_MIN_NCHANNELS"):
+            os.environ.pop(key, None)
+        # Multi-GPU same-NUMA pure-PCIe gets single-node IB/SHM defaults; single-GPU skips.
+        _apply_nccl_defaults(has_nvlink=False, cross_numa=False, multi_gpu=True)
+        assert os.environ["NCCL_IB_DISABLE"] == "1"
+        assert os.environ["NCCL_SHM_DISABLE"] == "0"
+        assert "NCCL_P2P_LEVEL" not in os.environ
+        for key in ("NCCL_IB_DISABLE", "NCCL_SHM_DISABLE"):
+            os.environ.pop(key, None)
+        assert _apply_nccl_defaults(has_nvlink=False, cross_numa=False, multi_gpu=False) == []
     finally:
         os.environ.clear()
         os.environ.update(saved)
