@@ -22,11 +22,33 @@ inside the function body to preserve that invariant.
 
 import argparse
 import dataclasses
+import functools
 import json
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional
 
 from sglang.srt.runtime_context import get_exec
+
+
+@functools.lru_cache(maxsize=1)
+def _detect_cuda_vram_gib() -> Optional[float]:
+    """Device 0's total VRAM in GiB, or None off CUDA / when unavailable.
+
+    Captured once per process: the tier a CudaGraphConfig defaults to must
+    not shift if a later call sees different device state.
+    """
+    import torch
+
+    from sglang.srt.utils import is_cuda
+
+    if not is_cuda():
+        return None
+    try:
+        if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+            return None
+        return torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    except Exception:
+        return None
 
 
 class Phase:
@@ -116,17 +138,48 @@ class PhaseConfig:
     max_seq_len: Optional[int] = None
 
 
-def default_prefill_backend() -> str:
-    """Keep prefill CUDA graphs opt-in on CUDA to avoid cuGraphInstantiateWithFlags OOM."""
+_LIGHT_PREFILL_BS = (32, 128, 256, 512)
+_MEDIUM_PREFILL_BS = (32, 64, 128, 256, 512, 1024)
+
+
+def default_prefill_phase_config() -> PhaseConfig:
+    """VRAM-aware default prefill phase config.
+
+    Small cards (<= 16.5 GiB) must not capture prefill graphs: each bucket
+    reserves more device memory than they can spare next to the KV pool.
+    When VRAM detection is unavailable (None), fall back to the light
+    4-bucket tier rather than disabling so CUDA defaults stay enabled.
+    """
     import os
 
     from sglang.srt.utils import is_cuda
 
-    if is_cuda() and os.environ.get(
-        "SGLANG_ENABLE_PREFILL_CUDA_GRAPH", ""
-    ).lower() in ("1", "true", "yes"):
-        return Backend.BREAKABLE
-    return Backend.DISABLED
+    if not is_cuda():
+        return PhaseConfig(backend=Backend.DISABLED)
+
+    env_val = os.environ.get("SGLANG_ENABLE_PREFILL_CUDA_GRAPH", "").strip().lower()
+    if env_val in ("0", "false", "no"):
+        return PhaseConfig(backend=Backend.DISABLED)
+    if env_val in ("1", "true", "yes"):
+        return PhaseConfig(backend=Backend.BREAKABLE)
+
+    vram_gib = _detect_cuda_vram_gib()
+    if vram_gib is not None and vram_gib <= 16.5:
+        return PhaseConfig(backend=Backend.DISABLED)
+    if vram_gib is None or vram_gib <= 26.5:
+        return PhaseConfig(
+            backend=Backend.BREAKABLE, max_bs=512, bs=list(_LIGHT_PREFILL_BS)
+        )
+    if vram_gib <= 49.0:
+        return PhaseConfig(
+            backend=Backend.BREAKABLE, max_bs=1024, bs=list(_MEDIUM_PREFILL_BS)
+        )
+    return PhaseConfig(backend=Backend.BREAKABLE)
+
+
+def default_prefill_backend() -> str:
+    """The resolved default backend string for the prefill phase."""
+    return default_prefill_phase_config().backend
 
 
 def with_phase(config: "CudaGraphConfig", phase: str, **changes) -> "CudaGraphConfig":
@@ -155,9 +208,7 @@ class CudaGraphConfig:
     decode: PhaseConfig = field(
         default_factory=lambda: PhaseConfig(backend=Backend.FULL)
     )
-    prefill: PhaseConfig = field(
-        default_factory=lambda: PhaseConfig(backend=default_prefill_backend())
-    )
+    prefill: PhaseConfig = field(default_factory=default_prefill_phase_config)
 
     def __getitem__(self, phase: str) -> PhaseConfig:
         """Phase-string lookup; kept for migration ergonomics."""

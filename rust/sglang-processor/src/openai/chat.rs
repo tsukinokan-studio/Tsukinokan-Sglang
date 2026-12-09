@@ -19,8 +19,8 @@ use super::request::{
     lora_path, one, usage_flags, yes,
 };
 use super::wire::{
-    Reply, StreamState, abort_event, finish_fields, logprob_slice, logprobs_length, now,
-    unary_reply,
+    Reply, StreamState, abort_event, client_abort_reply, finish_fields, logprob_slice,
+    logprobs_length, now, unary_reply,
 };
 use super::{OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
@@ -76,6 +76,8 @@ mod deepseek {
 /// Facts about the served model that Python's chat layer reads.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ChatModel {
+    /// The checkpoint's HF `model_type`, independent of the chosen template.
+    pub model_type: Option<String>,
     /// `get_model().context_length`.
     pub context_length: Option<u64>,
     /// `model_config.get_default_sampling_params()` under `--sampling-defaults model`.
@@ -195,10 +197,13 @@ impl ChatModel {
         self.chat_encoding_spec.as_deref() == Some("kimi_k3")
     }
 
-    /// `_patch_reasoning_skip_special_tokens`: K3's markers are special
-    /// tokens, so its output keeps them.
+    /// Match Python chat's detokenization for models whose parsers need special tokens.
     pub fn keeps_special_tokens(&self, reasoning_parser: Option<&str>) -> bool {
-        self.is_kimi_k3() || reasoning_parser == Some("kimi_k3")
+        matches!(
+            self.model_type.as_deref(),
+            Some("gemma4" | "gemma4_unified")
+        ) || self.is_kimi_k3()
+            || reasoning_parser == Some("kimi_k3")
     }
 
     /// `_reported_prompt_tokens`: the prompt tokens left out of `usage`.
@@ -430,7 +435,10 @@ pub fn lower_chat(
         || raw
             .get("messages")
             .and_then(Value::as_array)
-            .is_some_and(|m| m.iter().any(has_tools_or_media))
+            .is_some_and(|m| {
+                m.iter()
+                    .any(|m| has_tools_or_media(m) || has_reasoning_alias(m))
+            })
     {
         return Err(Unsupported("unsupported_chat_feature"));
     }
@@ -611,6 +619,7 @@ pub fn lower_chat(
         },
         include_usage,
         continuous_usage_stats,
+        kimi_messages_stream: false,
         settings: settings.clone(),
         tokenizer,
         created: now(),
@@ -743,6 +752,17 @@ fn has_tools_or_media(message: &Value) -> bool {
         || message["content"]
             .as_array()
             .is_some_and(|parts| parts.iter().any(media))
+}
+
+/// An assistant `reasoning` string, which `ChatCompletionMessageGenericParam`
+/// reads as `reasoning_content` when that is unset. The renderers read only
+/// `reasoning_content`.
+pub fn has_reasoning_alias(message: &Value) -> bool {
+    message["role"]
+        .as_str()
+        .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        && message["reasoning"].is_string()
+        && message["reasoning_content"].is_null()
 }
 
 fn valid_effort(effort: &Value) -> bool {
@@ -1064,6 +1084,7 @@ pub struct ChatResponder {
     parsing: OutputParsing,
     include_usage: bool,
     continuous_usage_stats: bool,
+    kimi_messages_stream: bool,
     settings: OpenAiSettings,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
     /// The stream's `created`, which every chunk repeats.
@@ -1077,6 +1098,12 @@ pub struct ChatResponder {
 }
 
 impl ChatResponder {
+    pub fn use_kimi_messages_stream(&mut self) {
+        self.kimi_messages_stream = true;
+        self.continuous_usage_stats = false;
+        self.settings.enable_cache_report = true;
+    }
+
     /// `_handle_non_streaming_request` over a `/generate` response.
     pub fn unary(self, mut ret: Vec<GenerateResponse>) -> Option<Reply> {
         for item in &mut ret {
@@ -1165,6 +1192,17 @@ impl ChatResponder {
         }
         let mut events = match data {
             Ok(content) => {
+                if self.kimi_messages_stream
+                    && !self.stream.started
+                    && let Some(reply) = client_abort_reply(
+                        content
+                            .meta_info
+                            .as_ref()
+                            .and_then(|m| m.finish_reason.as_ref()),
+                    )
+                {
+                    return Err(reply);
+                }
                 self.stream.started = true;
                 self.stream_frame(&content)
             }
@@ -1219,9 +1257,16 @@ impl ChatResponder {
         if self.roles_sent.insert(index) {
             events.push(self.chunk(
                 index,
-                json!({"reasoning_content": null, "role": "assistant", "content": ""}),
+                self.delta_without_reasoning(json!({"role": "assistant", "content": ""})),
                 None,
-                None,
+                self.kimi_messages_stream.then(|| {
+                    super::wire::usage(
+                        meta.prompt_tokens.into(),
+                        0,
+                        0,
+                        Some(meta.cached_tokens.into()),
+                    )
+                }),
             ));
         }
 
@@ -1280,17 +1325,9 @@ impl ChatResponder {
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);
-            // `ChatCompletionResponseStreamChoice._serialize` omits absent tool calls.
-            let delta = |content: Value, tool_calls: Option<Value>| {
-                let mut delta =
-                    json!({"role": null, "content": content, "reasoning_content": null});
-                if let Some(tool_calls) = tool_calls {
-                    delta["tool_calls"] = tool_calls;
-                }
-                delta
-            };
             if !normal.is_empty() {
-                let mut chunk = self.chunk_json(index, delta(normal.into(), None), None, None);
+                let mut chunk =
+                    self.chunk_json(index, self.tool_delta(normal.into(), None), None, None);
                 chunk["usage"] = usage.clone();
                 events.push(format!("data: {chunk}\n\n"));
             }
@@ -1303,7 +1340,8 @@ impl ChatResponder {
                     tool_call["function"]["name"] = Value::Null;
                 }
                 let calls = json!([tool_call]);
-                let mut chunk = self.chunk_json(index, delta(Value::Null, Some(calls)), None, None);
+                let mut chunk =
+                    self.chunk_json(index, self.tool_delta(Value::Null, Some(calls)), None, None);
                 chunk["usage"] = usage.clone();
                 events.push(format!("data: {chunk}\n\n"));
             }
@@ -1311,7 +1349,7 @@ impl ChatResponder {
             let usage = self.chunk_usage(index);
             events.push(self.chunk(
                 index,
-                json!({"reasoning_content": null, "content": delta}),
+                self.delta_without_reasoning(json!({"content": delta})),
                 remaining_logprobs.take(),
                 usage,
             ));
@@ -1322,7 +1360,7 @@ impl ChatResponder {
             let usage = self.chunk_usage(index);
             events.push(self.chunk(
                 index,
-                json!({"reasoning_content": null}),
+                self.delta_without_reasoning(json!({})),
                 remaining_logprobs,
                 usage,
             ));
@@ -1346,7 +1384,7 @@ impl ChatResponder {
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         if !content.is_empty() {
-            let delta = json!({"reasoning_content": null, "content": content});
+            let delta = self.delta_without_reasoning(json!({"content": content}));
             events.push(self.chunk(index, delta, logprobs.take(), usage.clone()));
         }
         for piece in pieces {
@@ -1361,18 +1399,18 @@ impl ChatResponder {
                     "arguments": piece.parameters,
                 },
             });
-            let delta = json!({
-                "role": null,
-                "content": null,
-                "reasoning_content": null,
-                "tool_calls": [tool_call],
-            });
+            let delta = self.tool_delta(Value::Null, Some(json!([tool_call])));
             let mut chunk = self.chunk_json(index, delta, None, None);
             chunk["usage"] = usage.clone().unwrap_or(Value::Null);
             events.push(format!("data: {chunk}\n\n"));
         }
         if logprobs.is_some() {
-            events.push(self.chunk(index, json!({"reasoning_content": null}), logprobs, usage));
+            events.push(self.chunk(
+                index,
+                self.delta_without_reasoning(json!({})),
+                logprobs,
+                usage,
+            ));
         }
         events
     }
@@ -1386,7 +1424,7 @@ impl ChatResponder {
         if !self.stream.failed && self.stream.started {
             for (index, finish_type, matched_stop) in std::mem::take(&mut self.finish_reasons) {
                 let mut chunk =
-                    self.chunk_json(index, json!({"reasoning_content": null}), None, None);
+                    self.chunk_json(index, self.delta_without_reasoning(json!({})), None, None);
                 let tool_calls = self.has_tool_calls.contains(&index);
                 chunk["choices"][0]["finish_reason"] = if finish_type == "stop" && tool_calls {
                     "tool_calls".into()
@@ -1457,6 +1495,21 @@ impl ChatResponder {
             "data: {}\n\n",
             self.chunk_json(index, delta, logprobs, usage)
         )
+    }
+
+    fn tool_delta(&self, content: Value, calls: Option<Value>) -> Value {
+        let mut delta = self.delta_without_reasoning(json!({"role": null, "content": content}));
+        if let Some(calls) = calls {
+            delta["tool_calls"] = calls;
+        }
+        delta
+    }
+
+    fn delta_without_reasoning(&self, mut delta: Value) -> Value {
+        if !self.kimi_messages_stream {
+            delta["reasoning_content"] = Value::Null;
+        }
+        delta
     }
 
     fn chunk_json(
@@ -1603,6 +1656,36 @@ mod tests {
                 Some("invalid_request"),
                 "{messages}"
             );
+        }
+    }
+
+    #[test]
+    fn reasoning_alias_goes_to_the_engine() {
+        let message = |fields: Value| {
+            let mut message = json!({"role": "Assistant", "content": "a"});
+            message
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            json!([{"role": "user", "content": "hi"}, message, {"role": "user", "content": "next"}])
+        };
+        for alias in [
+            json!({"reasoning": "r"}),
+            json!({"reasoning": "", "reasoning_content": null}),
+        ] {
+            assert_eq!(
+                unsupported(message(alias.clone())),
+                Some("unsupported_chat_feature"),
+                "{alias}"
+            );
+        }
+        for kept in [
+            json!({"reasoning_content": "r"}),
+            json!({"reasoning": "ignored", "reasoning_content": "r"}),
+            json!({"reasoning": null}),
+            json!({"reasoning": {"effort": "high"}}),
+        ] {
+            assert_eq!(unsupported(message(kept.clone())), None, "{kept}");
         }
     }
 

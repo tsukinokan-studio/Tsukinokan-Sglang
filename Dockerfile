@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=lmsysorg/sglang:v1.0.0@sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97
+ARG BASE_IMAGE=lmsysorg/sglang:dev
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsukinokan-Sglang" \
@@ -6,6 +6,8 @@ LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsuk
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.url="https://tsukinokan.com/"
 
+COPY python/sglang/launch_server.py /sgl-workspace/sglang/python/sglang/launch_server.py
+COPY python/sglang/srt/utils/tsukinokan_topology.py /sgl-workspace/sglang/python/sglang/srt/utils/tsukinokan_topology.py
 COPY python/sglang/srt/models/qwen4_exp.py /sgl-workspace/sglang/python/sglang/srt/models/qwen4_exp.py
 COPY python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py /sgl-workspace/sglang/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
 COPY python/sglang/srt/layers/attention/qsa/sparse_attn.py /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py
@@ -13,12 +15,16 @@ COPY python/sglang/srt/arg_groups/fields/spec.py /sgl-workspace/sglang/python/sg
 COPY python/sglang/srt/arg_groups/field_order.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py
 COPY python/sglang/srt/arg_groups/speculative_hook.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py
 COPY python/sglang/srt/speculative/adaptive_spec_params.py /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py
+COPY python/sglang/srt/speculative/eagle_worker_v2.py /sgl-workspace/sglang/python/sglang/srt/speculative/eagle_worker_v2.py
 COPY python/sglang/srt/model_executor/cuda_graph_config.py /sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_config.py
 COPY python/sglang/srt/arg_groups/memory_hook.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py
+COPY python/sglang/srt/entrypoints/openai/serving_chat.py /sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_chat.py
 COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
 
 RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
     python3 -m py_compile \
+      /sgl-workspace/sglang/python/sglang/launch_server.py \
+      /sgl-workspace/sglang/python/sglang/srt/utils/tsukinokan_topology.py \
       /sgl-workspace/sglang/python/sglang/srt/models/qwen4_exp.py \
       /sgl-workspace/sglang/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py \
       /sgl-workspace/sglang/python/sglang/srt/layers/attention/qsa/sparse_attn.py \
@@ -26,6 +32,9 @@ RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/field_order.py \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/speculative_hook.py \
       /sgl-workspace/sglang/python/sglang/srt/speculative/adaptive_spec_params.py \
+      /sgl-workspace/sglang/python/sglang/srt/speculative/eagle_worker_v2.py \
       /sgl-workspace/sglang/python/sglang/srt/model_executor/cuda_graph_config.py \
       /sgl-workspace/sglang/python/sglang/srt/arg_groups/memory_hook.py \
-      /usr/local/bin/tsukinokan-preflight
+      /sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_chat.py \
+      /usr/local/bin/tsukinokan-preflight && \
+    /usr/local/bin/tsukinokan-preflight --self-test

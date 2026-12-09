@@ -23,6 +23,7 @@ import {
   TSUKINOKAN_DEFAULTS_SLUG,
   DeployMode,
   DOC_SECTIONS,
+  PrefillCudaGraphPreset,
   buildInstallCommand,
   getLocalizedCode,
 } from "./data/siteData";
@@ -467,6 +468,7 @@ export default function App() {
   const [build, setBuild] = useState<BuildBranch>("main");
   const [deploy, setDeploy] = useState<DeployMode>("uv");
   const [cuda, setCuda] = useState<CudaVersion>("cu130");
+  const [prefillGraph, setPrefillGraph] = useState<PrefillCudaGraphPreset>("auto");
   const [branchReleases, setBranchReleases] = useState<
     Record<BuildBranch, BranchReleaseInfo>
   >(DEFAULT_BRANCH_RELEASES);
@@ -524,9 +526,10 @@ export default function App() {
         deploy,
         cuda,
         build,
+        prefillGraph,
         whlUrl: activeRelease.whlUrl,
       }),
-    [deploy, cuda, build, activeRelease.whlUrl]
+    [deploy, cuda, build, prefillGraph, activeRelease.whlUrl]
   );
 
   const isPythonPkg = deploy === "uv" || deploy === "pip";
@@ -752,7 +755,6 @@ export default function App() {
                         ["uv", `Python (uv) · ${activeRelease.tag}`],
                         ["pip", "Python (pip)"],
                         ["docker", "Docker"],
-                        ["script", "launch.sh"],
                         ["preflight", "Preflight"],
                       ] as const
                     ).map(([key, label]) => (
@@ -783,6 +785,31 @@ export default function App() {
                           type="button"
                           className={`pill-btn ${cuda === key ? "active" : ""}`}
                           onClick={() => setCuda(key)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {deploy === "docker" && (
+                  <div className="selector-row">
+                    <span className="selector-label">{t.prefillGraphLabel}</span>
+                    <div className="pill-group">
+                      {(
+                        [
+                          ["auto", t.prefillGraphAuto],
+                          ["off", t.prefillGraphOff],
+                          ["light", t.prefillGraphLight],
+                          ["medium", t.prefillGraphMedium],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          className={`pill-btn ${prefillGraph === key ? "active" : ""}`}
+                          onClick={() => setPrefillGraph(key)}
                         >
                           {label}
                         </button>

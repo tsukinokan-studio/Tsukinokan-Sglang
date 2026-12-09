@@ -10,13 +10,71 @@ on hosts where those packages are absent.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import shutil
+import site
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+def _load_topology_module():
+    """Load tsukinokan_topology by file path without importing sglang/torch."""
+    rel_subpath = Path("sglang") / "srt" / "utils" / "tsukinokan_topology.py"
+    candidates: List[Path] = [
+        Path(__file__).resolve().parent.parent / "python" / rel_subpath,
+        Path("/sgl-workspace/sglang/python") / rel_subpath,
+    ]
+    search_roots = list(sys.path)
+    try:
+        search_roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if user_site:
+            search_roots.append(user_site)
+    except Exception:
+        pass
+    for root in search_roots:
+        if not root:
+            continue
+        try:
+            candidates.append(Path(root) / rel_subpath)
+        except (OSError, ValueError):
+            continue
+
+    seen = set()
+    searched: List[str] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        searched.append(key)
+        if not candidate.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location("tsukinokan_topology", candidate)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    raise RuntimeError(
+        "Unable to locate tsukinokan_topology.py; searched: " + ", ".join(searched)
+    )
+
+
+_topology_mod = _load_topology_module()
+_parse_topology_matrix_core = _topology_mod.parse_topology_matrix
 
 SM_CHOICES = (70, 75, 80, 86, 89, 90)
 
@@ -753,199 +811,27 @@ def _probe_p2p(torch_module: Any, device_count: int) -> List[List[Optional[bool]
 
 
 def _parse_nvidia_smi_topology(output: str) -> Dict[str, Any]:
-    """Parse the GPU-to-GPU matrix from nvidia-smi topo -m output."""
-    lines = output.splitlines()
-    header: Optional[List[str]] = None
-    for line in lines:
-        tokens = line.split()
-        gpu_tokens = [
-            token
-            for token in tokens
-            if token.startswith("GPU") and token[3:].isdigit()
-        ]
-        if len(gpu_tokens) >= 2:
-            header = gpu_tokens
-            break
+    """Parse the GPU-to-GPU matrix from nvidia-smi topo -m output.
 
-    if not header:
-        return {
-            "parsed": False,
-            "labels": [],
-            "matrix": [],
-            "mode": "unknown",
-            "nvlink_pair_count": 0,
-            "nvlink_groups": [],
-            "contiguous_device_order": None,
-            "island_size": None,
-            "crosses_numa": False,
-            "nvlink_cross_numa": False,
-            "numa_nodes": None,
-            "numa_cross_pair_count": 0,
-            "numa_cross_pairs": [],
-        }
-
-    matrix: List[List[str]] = []
-    numa_affinity: List[Optional[str]] = []
-    for line in lines:
-        tokens = line.split()
-        if not tokens or not tokens[0].startswith("GPU"):
-            continue
-        if not tokens[0][3:].isdigit():
-            continue
-        if len(tokens) > 1 and tokens[1].startswith("GPU"):
-            continue
-        row = tokens[1 : 1 + len(header)]
-        if len(row) != len(header):
-            continue
-        matrix.append([cell.upper() for cell in row])
-        # Trailing columns after the matrix are CPU Affinity, NUMA Affinity,
-        # and GPU NUMA ID; NUMA Affinity is the second-to-last column.
-        remainder = tokens[1 + len(header) :]
-        numa_affinity.append(remainder[-2] if len(remainder) >= 3 else None)
-
-    gpu_indices = [int(label[3:]) for label in header]
-    size = min(len(header), len(matrix))
-    nvlink_pairs = set()
-    numa_cross_pairs = set()
-    for source in range(size):
-        for target in range(size):
-            if source == target:
-                continue
-            pair = (min(source, target), max(source, target))
-            cell = matrix[source][target]
-            if cell.startswith("NV"):
-                nvlink_pairs.add(pair)
-            if cell == "SYS":
-                numa_cross_pairs.add(pair)
-
-    # Connected components over the NVLink graph define the islands.
-    parent = list(range(size))
-
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    def union(left: int, right: int) -> None:
-        root_left = find(left)
-        root_right = find(right)
-        if root_left != root_right:
-            parent[root_left] = root_right
-
-    for source, target in nvlink_pairs:
-        union(source, target)
-
-    components: Dict[int, List[int]] = {}
-    for index in range(size):
-        components.setdefault(find(index), []).append(index)
-    island_groups = sorted(
-        (sorted(members) for members in components.values()),
-        key=lambda group: group[0],
-    )
-
-    nvlink_neighbors = {index: set() for index in range(size)}
-    for source, target in nvlink_pairs:
-        nvlink_neighbors[source].add(target)
-        nvlink_neighbors[target].add(source)
-    pairwise_nvlink = bool(
-        size >= 2
-        and size % 2 == 0
-        and all(len(nvlink_neighbors[index]) == 1 for index in range(size))
-    )
-    island_sizes = {len(group) for group in island_groups}
-    islands_cover_all = (
-        bool(island_groups)
-        and sum(len(group) for group in island_groups) == size
-    )
-    island_nvlink = (
-        len(island_groups) >= 2
-        and len(island_sizes) == 1
-        and min(island_sizes) >= 3
-        and islands_cover_all
-    )
-
-    if size < 2:
-        mode = "unknown"
-    elif len(nvlink_pairs) == size * (size - 1) // 2:
-        mode = "full_nvlink"
-    elif pairwise_nvlink:
-        mode = "pairwise_nvlink"
-    elif island_nvlink:
-        mode = "island_nvlink"
-    elif nvlink_pairs:
-        mode = "partial_nvlink"
-    else:
-        mode = "pcie_only"
-
-    island_size: Optional[int] = None
-    if mode == "pairwise_nvlink":
-        island_size = 2
-    elif mode == "island_nvlink" and island_groups:
-        island_size = len(island_groups[0])
-
-    nvlink_groups_out: List[List[int]] = []
-    contiguous_device_order: Optional[str] = None
-    if mode in ("pairwise_nvlink", "island_nvlink"):
-        nvlink_groups_out = [
-            sorted(gpu_indices[index] for index in group)
-            for group in island_groups
-        ]
-        contiguous_device_order = ",".join(
-            str(device_id)
-            for group in nvlink_groups_out
-            for device_id in group
-        )
-
-    numa_crossing_pairs = sorted(
-        [gpu_indices[source], gpu_indices[target]]
-        for source, target in numa_cross_pairs
-    )
-
-    # Cross-NUMA detection covers inter-island/inter-pair SYS links and
-    # intra-island NUMA mismatches (an NVLink island spanning two sockets).
-    parsed_numa_nodes = [
-        node
-        for node in numa_affinity[:size]
-        if node is not None and node != "N/A"
-    ]
-    numa_nodes: Optional[List[Optional[str]]] = None
-    if parsed_numa_nodes:
-        numa_nodes = [
-            (node if node and node != "N/A" else None)
-            for node in numa_affinity[:size]
-        ]
-    intra_island_cross_numa = False
-    if numa_nodes is not None:
-        for group in island_groups:
-            nodes = {
-                numa_nodes[index]
-                for index in group
-                if numa_nodes[index] is not None
-            }
-            if len(nodes) > 1:
-                intra_island_cross_numa = True
-    inter_island_sys = any(
-        find(source) != find(target) for source, target in numa_cross_pairs
-    )
-    nvlink_cross_numa = bool(nvlink_pairs) and (
-        intra_island_cross_numa or inter_island_sys
-    )
-
+    Delegates to the shared sglang topology module (pure stdlib) so the
+    parsing/classification rules exist in exactly one place; this wrapper
+    only reshapes the result into the preflight report schema.
+    """
+    core = _parse_topology_matrix_core(output)
     return {
-        "parsed": bool(matrix),
-        "labels": header,
-        "matrix": matrix,
-        "mode": mode,
-        "nvlink_pair_count": len(nvlink_pairs),
-        "nvlink_groups": nvlink_groups_out,
-        "contiguous_device_order": contiguous_device_order,
-        "island_size": island_size,
-        "crosses_numa": bool(numa_crossing_pairs),
-        "nvlink_cross_numa": nvlink_cross_numa,
-        "numa_nodes": numa_nodes,
-        "numa_cross_pair_count": len(numa_crossing_pairs),
-        "numa_cross_pairs": numa_crossing_pairs,
+        "parsed": core["gpu_count"] > 0,
+        "labels": [f"GPU{i}" for i in range(core["gpu_count"])],
+        "matrix": core["matrix"],
+        "mode": core["classification"],
+        "nvlink_pair_count": len(core["nvlink_pairs"]),
+        "nvlink_groups": core["nvlink_groups"],
+        "contiguous_device_order": core["contiguous_device_order"],
+        "island_size": core["island_size"],
+        "crosses_numa": bool(core["sys_pairs"]),
+        "nvlink_cross_numa": core["nvlink_cross_numa"],
+        "numa_nodes": core["numa_nodes"],
+        "numa_cross_pair_count": core["numa_cross_pair_count"],
+        "numa_cross_pairs": core["sys_pairs"],
     }
 
 
@@ -963,9 +849,11 @@ def _cross_numa_launch_tuning(
         "nccl_shm_disable": 0,
     }
     if numa_nodes and any(node is not None for node in numa_nodes):
+        scope = "NVLink island's ranks" if nvlink_cross_numa else "GPU rank"
+        unit = "per island" if nvlink_cross_numa else "per GPU"
         tuning["numactl_hint"] = (
-            "Bind each NVLink island's ranks to its NUMA node with numactl, "
-            "e.g. numactl --cpunodebind=<node-cpus> --membind=<node> per island "
+            f"Bind each {scope} to its NUMA node with numactl, "
+            f"e.g. numactl --cpunodebind=<node-cpus> --membind=<node> {unit} "
             "(NUMA Affinity: "
             + ", ".join(str(node) for node in numa_nodes if node is not None)
             + ")."
