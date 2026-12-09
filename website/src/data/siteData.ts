@@ -13,24 +13,24 @@ export interface BranchReleaseInfo {
   whlUrl: string;
 }
 
-export const RELEASE_VERSION = "v0.0.6";
+export const RELEASE_VERSION = "v0.0.7";
 export const RELEASE_WHL_URL = `https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/${RELEASE_VERSION}/sglang-${RELEASE_VERSION.slice(1)}-py3-none-any.whl`;
 
 export const DEFAULT_BRANCH_RELEASES: Record<BuildBranch, BranchReleaseInfo> = {
   main: {
-    tag: "v0.0.6",
+    tag: "v0.0.7",
     whlUrl:
-      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.6/sglang-0.0.6-py3-none-any.whl",
+      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.7/sglang-0.0.7-py3-none-any.whl",
   },
   dev: {
-    tag: "v0.0.6-dev",
+    tag: "v0.0.7-dev",
     whlUrl:
-      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.6-dev/sglang-0.0.6.dev0-py3-none-any.whl",
+      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.7-dev/sglang-0.0.7.dev0-py3-none-any.whl",
   },
   v100: {
-    tag: "v0.0.6-v100",
+    tag: "v0.0.7-v100",
     whlUrl:
-      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.6-v100/sglang-0.0.6.post70-py3-none-any.whl",
+      "https://github.com/tsukinokan-studio/Tsukinokan-Sglang/releases/download/v0.0.7-v100/sglang-0.0.7.post70-py3-none-any.whl",
   },
 };
 
