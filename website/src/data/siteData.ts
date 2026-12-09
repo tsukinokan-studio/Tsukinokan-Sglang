@@ -6,6 +6,7 @@ export type DeployMode = "uv" | "pip" | "docker" | "preflight";
 export type CudaVersion = "cu129" | "cu130";
 export type BuildBranch = "main" | "dev" | "v100";
 export type PlatformType = "cuda";
+export type PrefillCudaGraphPreset = "auto" | "off" | "light" | "medium";
 
 export interface BranchReleaseInfo {
   tag: string;
@@ -193,9 +194,10 @@ export const DEPLOY_GUIDE: DeployGuide = {
 export function buildInstallCommand(opts: {  deploy: DeployMode;
   cuda: CudaVersion;
   build?: BuildBranch;
+  prefillGraph?: PrefillCudaGraphPreset;
   whlUrl?: string;
 }): string {
-  const { deploy, cuda, build = "main", whlUrl } = opts;
+  const { deploy, cuda, build = "main", prefillGraph = "auto", whlUrl } = opts;
   const resolvedWhlUrl = whlUrl || DEFAULT_BRANCH_RELEASES[build].whlUrl;
   const dockerTag = build === "main" ? "latest" : build;
   const cloneBranchFlag = build === "main" ? "" : ` -b ${build}`;
@@ -261,6 +263,14 @@ export function buildInstallCommand(opts: {  deploy: DeployMode;
       : build === "v100"
         ? "    --model-path /models/Qwen2.5-7B-Instruct-GPTQ-Int4 --dtype float16 --kv-cache-dtype float16 --attention-backend triton \\"
         : "    --model-path /models/Qwen2.5-7B-Instruct-GPTQ-Int4 \\";
+  const prefillGraphFlag =
+    prefillGraph === "off"
+      ? "    --disable-prefill-cuda-graph \\"
+      : prefillGraph === "light"
+        ? "    --cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 32 128 256 512 \\"
+        : prefillGraph === "medium"
+          ? "    --cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 32 64 128 256 512 1024 \\"
+          : "";
   return [
     dockerComment,
     `docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:${dockerTag}`,
@@ -271,6 +281,7 @@ export function buildInstallCommand(opts: {  deploy: DeployMode;
     `  ghcr.io/tsukinokan-studio/tsukinokan-sglang:${dockerTag} \\`,
     "  python3 -m sglang.launch_server \\",
     modelArg,
+    ...(prefillGraphFlag ? [prefillGraphFlag] : []),
     "    --host 0.0.0.0 --port 19080",
   ].join("\n");
 }
@@ -383,7 +394,7 @@ export const DOC_SECTIONS: DocSection[] = [
     titleEn: "0. Tsukinokan Custom Flags & Modified Defaults",
     bodyZh: [
       "本页汇总 Tsukinokan-Sglang 相比上游 SGLang 额外新增的启动参数、默认行为改动与运行时自动优化（独立链接：#doc/tsukinokan-defaults）：",
-      "1. Prefill CUDA Graph 默认关闭（v0.0.6+，cuda_graph_config.py / memory_hook.py）：default_prefill_backend() 默认返回 disabled，完整保留 Decode CUDA Graph 加速，避免上游默认捕获 ~50 档分段图（bs=4..4096）在 cuGraphInstantiateWithFlags 阶段撑爆 < SM89 显卡驱动内存。大显存如需手动开启并限档，可使用 --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512（或 --cuda-graph-bs-prefill 16 64 256 1024），或设置 SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1；显式开启时非 MLA Prefill 图显存预留也由 8 MB/档提升至 32 MB/档。",
+      "1. Prefill CUDA Graph VRAM 自适应分层（v0.0.6+，cuda_graph_config.py / memory_hook.py）：default_prefill_backend() 依据每卡显存自动选档，同时完整保留 Decode CUDA Graph 加速——<= 16GB 直接 disabled（0MB，避免 OOM）；18–26GB（如 RTX 3080 20G / 3090 / 4090）自动启用 breakable 并捕获 4 档轻量图 [32, 128, 256, 512]（约 128MB/卡）；28–48GB（如 V100 32G / A100 40G / L40S）自动启用 breakable 并捕获 6 档中档图 [32, 64, 128, 256, 512, 1024]（约 192MB/卡）；> 48GB（如 A100 80G / H100 / H200）自动捕获完整上游档位。可通过环境变量 SGLANG_ENABLE_PREFILL_CUDA_GRAPH=0/1 或 CLI 参数 --disable-prefill-cuda-graph / --cuda-graph-bs-prefill ... 覆盖自动选择；显式开启时非 MLA Prefill 图显存预留也由 8 MB/档提升至 32 MB/档。",
       "2. 动态 MTP 并发阈值 --speculative-adaptive-max-bs N（spec.py / adaptive_spec_params.py / eagle_worker_v2.py）：Tsukinokan 额外新增 CLI 参数（SM86 甜蜜点推荐设为 5）。batch_size < N 时自动走 NEXTN MTP 加速单路生成，batch_size >= N 时自动退化为 0 步跳过 draft 保住高并发吞吐（注意 MTP 权重仍常驻显存）。",
       "3. < SM89 软件 FP8 位级解码与默认 PLE 卸载（qwen4_exp.py / qwen_sparse_attn_backend.py / sparse_attn.py）：CUDA + bfloat16 下默认自动开启 --ple-offload-embedding（将 ~20GB FP8 PLE 权重卸载至锁页主机内存）；通过软件 IEEE 754 E4M3FN 位级解码与 Fused Split-KV QSA Paged Decode，在 < SM89 显卡上解锁 --kv-cache-dtype fp8_e4m3。",
       "4. GPU 拓扑与 NCCL 自动调优（tsukinokan_topology.py / launch_server.py）：启动时自动解析 nvidia-smi topo -m（设置 TSUKINOKAN_AUTO_TOPOLOGY=0 可关闭）：纯 PCIe 且 TP > 2 时自动禁用 CustomAllReduce；两两/岛状 NVLink 时自动重排 CUDA_VISIBLE_DEVICES 并注入 NCCL_P2P_LEVEL=NVL（保持 P2P 开启）；纯 PCIe 且 --attn-dp-size > 1 时自动注入 NCCL_P2P_DISABLE=1 与 NCCL_CUMEM_ENABLE=0。",
@@ -391,15 +402,20 @@ export const DOC_SECTIONS: DocSection[] = [
     ],
     bodyEn: [
       "This page summarizes all custom CLI flags, modified defaults, and runtime auto-tuning added in Tsukinokan-Sglang compared to upstream SGLang (permalink: #doc/tsukinokan-defaults):",
-      "1. Prefill CUDA Graph Disabled by Default (v0.0.6+, cuda_graph_config.py / memory_hook.py): default_prefill_backend() returns disabled while keeping Decode CUDA Graph active, preventing upstream's ~50-bucket piecewise prefill capture (bs=4..4096) from exhausting driver memory in cuGraphInstantiateWithFlags on < SM89 GPUs. Opt in with --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512 (or --cuda-graph-bs-prefill 16 64 256 1024, or SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1); non-MLA prefill graph memory reserve is raised from 8 MB to 32 MB per bucket.",
+      "1. Prefill CUDA Graph VRAM-Aware Auto-Tiering (v0.0.6+, cuda_graph_config.py / memory_hook.py): default_prefill_backend() now selects a tier based on per-GPU VRAM while keeping Decode CUDA Graph active — <= 16GB is disabled (0 MB, avoids OOM); 18–26GB (e.g. RTX 3080 20G / 3090 / 4090) auto-enables breakable with 4 light buckets [32, 128, 256, 512] (~128 MB/GPU); 28–48GB (e.g. V100 32G / A100 40G / L40S) auto-enables breakable with 6 medium buckets [32, 64, 128, 256, 512, 1024] (~192 MB/GPU); > 48GB (e.g. A100 80G / H100 / H200) captures the full upstream bucket set. Override the auto-selection with SGLANG_ENABLE_PREFILL_CUDA_GRAPH=0/1 or the CLI flags --disable-prefill-cuda-graph / --cuda-graph-bs-prefill ...; non-MLA prefill graph memory reserve is raised from 8 MB to 32 MB per bucket when enabled.",
       "2. Adaptive MTP Concurrency Threshold --speculative-adaptive-max-bs N (spec.py / adaptive_spec_params.py / eagle_worker_v2.py): Custom CLI flag (recommended N=5 on SM86). Runs NEXTN MTP when batch_size < N for fast single-stream decode and drops drafting to 0 steps when batch_size >= N to preserve high-concurrency throughput (MTP weights remain resident in VRAM).",
       "3. < SM89 Software FP8 Bitwise Decode & Auto PLE Offload (qwen4_exp.py / qwen_sparse_attn_backend.py / sparse_attn.py): Automatically enables --ple-offload-embedding on CUDA + bfloat16 (~20GB FP8 PLE in pinned host RAM) and unlocks --kv-cache-dtype fp8_e4m3 on < SM89 via IEEE 754 E4M3FN bitwise decode and Fused Split-KV QSA Paged Decode.",
       "4. GPU Topology & NCCL Auto-Tuning (tsukinokan_topology.py / launch_server.py): Parses nvidia-smi topo -m on startup (disable via TSUKINOKAN_AUTO_TOPOLOGY=0): disables CustomAllReduce on PCIe-only TP > 2, reorders CUDA_VISIBLE_DEVICES and sets NCCL_P2P_LEVEL=NVL (keeping P2P enabled) on NVLink topologies, and injects NCCL_P2P_DISABLE=1 + NCCL_CUMEM_ENABLE=0 on PCIe-only --attn-dp-size > 1.",
       "5. Tesla V100 (SM70) v100 Branch Extras: cu126 PyTorch runtime, float16 routing, and Triton Split-K W4A16 / RoPE / RMSNorm / SiLU / GPTQ fallbacks.",
     ],
     codeZh: [
-      "# 手动开启并限制 Prefill CUDA Graph 档位（v0.0.6+ 默认关闭）",
-      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "# Prefill CUDA Graph 按显存自动分层（默认）：<=16G 关闭，18-26G 用 4 档，28-48G 用 6 档，>48G 用完整上游档位",
+      "",
+      "# 手动关闭 Prefill CUDA Graph",
+      "--disable-prefill-cuda-graph",
+      "",
+      "# 手动指定固定档位（覆盖自动分层）",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 32 128 256 512",
       "",
       "# 动态 MTP 甜蜜点阈值（< 5 路开启 MTP，>= 5 路自动跳过）",
       "--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --speculative-adaptive-max-bs 5",
@@ -408,8 +424,13 @@ export const DOC_SECTIONS: DocSection[] = [
       "TSUKINOKAN_AUTO_TOPOLOGY=0 sglang serve ...",
     ].join("\n"),
     codeEn: [
-      "# Opt in to Prefill CUDA Graph with capped buckets (disabled by default in v0.0.6+)",
-      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "# Prefill CUDA Graph auto-selects a tier by VRAM (default): off for <=16G, 4 buckets for 18-26G, 6 buckets for 28-48G, full upstream set for >48G",
+      "",
+      "# Manually disable Prefill CUDA Graph",
+      "--disable-prefill-cuda-graph",
+      "",
+      "# Manually pin a fixed bucket list (overrides auto-tiering)",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 32 128 256 512",
       "",
       "# Adaptive MTP threshold (MTP on for batch_size < 5, skipped for >= 5)",
       "--speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --speculative-adaptive-max-bs 5",
@@ -602,26 +623,32 @@ export const DOC_SECTIONS: DocSection[] = [
     titleZh: "7. Prefill CUDA Graph 显存策略（v0.0.6+）",
     titleEn: "7. Prefill CUDA Graph Memory Policy (v0.0.6+)",
     bodyZh: [
-      "Tsukinokan-Sglang v0.0.6+ 默认关闭 Prefill CUDA Graph，同时完整保留 Decode CUDA Graph 加速。上游默认开启的 breakable 分段 Prefill 图会捕获约 50 档（bs=4..4096），在 < SM89 卡配合 --mem-fraction-static 或长上下文时易在 cuGraphInstantiateWithFlags 阶段耗尽 CUDA 驱动内核节点显存。",
-      "若大显存场景需要手动开启 Prefill 图，建议通过 --cuda-graph-max-bs-prefill 或 --cuda-graph-bs-prefill 限制档位（或设置 SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1）；若在未更新镜像遇到同类报错，请使用 --disable-prefill-cuda-graph，切勿使用 --disable-cuda-graph。",
+      "Tsukinokan-Sglang v0.0.6+ 会依据每卡显存（VRAM）自动为 Prefill CUDA Graph 选择分层档位（cuda_graph_config.py / memory_hook.py），同时完整保留 Decode CUDA Graph 加速。",
+      "自动分档规则：<= 16 GB 直接 disabled（0 MB，避免 OOM）；18–26 GB（如 RTX 3080 20G / 3090 / 4090）自动启用 breakable 并捕获 4 档轻量图 [32, 128, 256, 512]（约 128 MB/卡）；28–48 GB（如 V100 32G / A100 40G / L40S）自动启用 breakable 并捕获 6 档中档图 [32, 64, 128, 256, 512, 1024]（约 192 MB/卡）；> 48 GB（如 A100 80G / H100 / H200）自动捕获完整上游档位。",
+      "如需覆盖自动选择，可设置环境变量 SGLANG_ENABLE_PREFILL_CUDA_GRAPH=0/1，或使用 CLI 参数 --disable-prefill-cuda-graph 关闭，或用 --cuda-graph-bs-prefill ... 手动指定固定档位。切勿使用 --disable-cuda-graph（会同时关闭 Decode 图）。",
     ],
     bodyEn: [
-      "Tsukinokan-Sglang v0.0.6+ disables Prefill CUDA Graph by default while keeping Decode CUDA Graph active. Upstream's default breakable prefill backend captures ~50 buckets (bs=4..4096), which can exhaust CUDA driver kernel-node memory in cuGraphInstantiateWithFlags on < SM89 GPUs.",
-      "For large-VRAM opt-in, cap buckets with --cuda-graph-max-bs-prefill or --cuda-graph-bs-prefill (or set SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1). On older/upstream images, use --disable-prefill-cuda-graph—never --disable-cuda-graph.",
+      "Tsukinokan-Sglang v0.0.6+ automatically selects a Prefill CUDA Graph tier based on per-GPU VRAM (cuda_graph_config.py / memory_hook.py) while keeping Decode CUDA Graph active.",
+      "Auto-tiering rules: <= 16 GB is disabled (0 MB, avoids OOM); 18–26 GB (e.g. RTX 3080 20G / 3090 / 4090) auto-enables breakable with 4 light buckets [32, 128, 256, 512] (~128 MB/GPU); 28–48 GB (e.g. V100 32G / A100 40G / L40S) auto-enables breakable with 6 medium buckets [32, 64, 128, 256, 512, 1024] (~192 MB/GPU); > 48 GB (e.g. A100 80G / H100 / H200) captures the full upstream bucket set.",
+      "To override the auto-selection, set SGLANG_ENABLE_PREFILL_CUDA_GRAPH=0/1, disable it with --disable-prefill-cuda-graph, or pin a fixed bucket list with --cuda-graph-bs-prefill .... Never use --disable-cuda-graph, which also disables Decode graphs.",
     ],
     codeZh: [
-      "# 高级用户手动开启并限制 Prefill CUDA Graph 档位",
-      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "# 按显存自动分层（默认行为，无需额外参数）",
       "",
-      "# 或仅捕获指定档位",
-      "--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 16 64 256 1024",
+      "# 完全关闭 Prefill CUDA Graph",
+      "--disable-prefill-cuda-graph",
+      "",
+      "# 或手动指定固定档位（覆盖自动分层）",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 32 128 256 512",
     ].join("\n"),
     codeEn: [
-      "# Opt-in to Prefill CUDA Graph with a capped bucket ceiling",
-      "--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512",
+      "# Auto-tier by VRAM (default behavior, no extra flags needed)",
       "",
-      "# Or capture only specific token buckets",
-      "--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 16 64 256 1024",
+      "# Fully disable Prefill CUDA Graph",
+      "--disable-prefill-cuda-graph",
+      "",
+      "# Or pin a fixed bucket list (overrides auto-tiering)",
+      "--cuda-graph-backend-prefill breakable --cuda-graph-bs-prefill 32 128 256 512",
     ].join("\n"),
   },
 ];

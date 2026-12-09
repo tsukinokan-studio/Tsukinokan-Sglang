@@ -83,11 +83,13 @@
 
 ## Prefill CUDA Graph ポリシー（`v0.0.6+`）
 
-Tsukinokan-Sglang はデフォルトで **Prefill CUDA Graph を無効化し、Decode CUDA Graph のみを維持** します（詳細は [Prefill CUDA Graph メモリポリシー](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph) を参照）。上流のデフォルト `breakable` プリフィルグラフは約 50 バケット（`bs=4..4096`）をキャプチャするため、`< SM89` GPU では `cuGraphInstantiateWithFlags` 時にドライバメモリが枯渇しやすくなります。
+Tsukinokan-Sglang は**各 GPU の VRAM に応じて Prefill CUDA Graph の段階を自動選択**し、Decode CUDA Graph はそのまま維持します（詳細は [Prefill CUDA Graph メモリポリシー](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph) を参照）。これにより `< SM89` GPU で上流の固定 `breakable` 事前キャプチャによるドライバメモリ枯渇を回避します。
 
-- **デフォルト動作**：Decode CUDA Graph **有効**、Prefill CUDA Graph **無効**。
-- **手動有効化とバケット制限**：`--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（または `--cuda-graph-bs-prefill 16 64 256 1024`、あるいは `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1`）。
-- **旧イメージ・上流イメージ**：`--disable-prefill-cuda-graph` を使用し、**`--disable-cuda-graph` は使用しないでください**。
+- **`<= 16 GB`**：**無効**（0 MB、OOM を回避）。
+- **`18–26 GB`**（例：RTX 3080 20G / 3090 / 4090）：**breakable**、4 段階の軽量バケット `[32, 128, 256, 512]`（約 128 MB/GPU）。
+- **`28–48 GB`**（例：V100 32G / A100 40G / L40S）：**breakable**、6 段階の中バケット `[32, 64, 128, 256, 512, 1024]`（約 192 MB/GPU）。
+- **`> 48 GB`**（例：A100 80G / H100 / H200）：**breakable**、上流の完全なバケットセット。
+- **上書き**：`SGLANG_ENABLE_PREFILL_CUDA_GRAPH=0/1` を設定する、`--disable-prefill-cuda-graph` で完全に無効化する（**`--disable-cuda-graph` は使用しない**）、または `--cuda-graph-bs-prefill ...` で固定バケットを指定する。
 
 ---
 

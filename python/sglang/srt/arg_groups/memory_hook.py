@@ -316,6 +316,23 @@ def handle_gpu_memory_settings(server_args: Any):
                 prefill_cuda_graph_config.max_bs, 4096
             )
 
+    locked = server_args._cuda_graph_config_locked
+    if (Phase.PREFILL, "max_bs") in locked and (Phase.PREFILL, "bs") not in locked:
+        # Clear auto-tier buckets so explicit --cuda-graph-max-bs-prefill regenerates bs.
+        prefill_cuda_graph_config.bs = None
+    elif (Phase.PREFILL, "bs") not in locked and prefill_cuda_graph_config.bs is not None:
+        caps = [
+            v for v in (cfg.chunked_prefill_size, cfg.max_total_tokens) if v is not None
+        ]
+        if caps:
+            cap = min(caps)
+            if prefill_cuda_graph_config.max_bs is not None:
+                prefill_cuda_graph_config.max_bs = min(
+                    prefill_cuda_graph_config.max_bs, cap
+                )
+            filtered = [b for b in prefill_cuda_graph_config.bs if b <= cap]
+            prefill_cuda_graph_config.bs = filtered or None
+
     if prefill_cuda_graph_config.bs is None:
         prefill_cuda_graph_config.bs = generate_prefill_cuda_graph_batch_sizes(
             prefill_cuda_graph_config.max_bs

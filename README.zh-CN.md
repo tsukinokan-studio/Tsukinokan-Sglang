@@ -83,11 +83,13 @@
 
 ## Prefill CUDA Graph 策略（`v0.0.6+`）
 
-Tsukinokan-Sglang 默认**关闭 Prefill CUDA Graph 捕获，并完整保留 Decode CUDA Graph 加速**（详见 [Prefill CUDA Graph 显存策略文档](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph)）。上游默认的 `breakable` 分段 Prefill 图会捕获约 50 档（`bs=4..4096`），在 `< SM89` 显卡上易在 `cuGraphInstantiateWithFlags` 阶段耗尽驱动显存。
+Tsukinokan-Sglang 现在会**依据每卡显存（VRAM）自动为 Prefill CUDA Graph 选择分层档位**，并完整保留 Decode CUDA Graph 加速（详见 [Prefill CUDA Graph 显存策略文档](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph)），避免了 `< SM89` 显卡上上游固定 `breakable` 分段捕获导致的驱动显存耗尽。
 
-- **默认行为**：Decode CUDA Graph **开启**，Prefill CUDA Graph **关闭**。
-- **手动开启并限档**：`--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512`（或 `--cuda-graph-bs-prefill 16 64 256 1024`，或设置 `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1`）。
-- **旧镜像/上游镜像**：请使用 `--disable-prefill-cuda-graph`，**切勿使用 `--disable-cuda-graph`**。
+- **`<= 16 GB`**：**关闭**（0 MB，避免 OOM）。
+- **`18–26 GB`**（如 RTX 3080 20G / 3090 / 4090）：**breakable**，4 档轻量图 `[32, 128, 256, 512]`（约 128 MB/卡）。
+- **`28–48 GB`**（如 V100 32G / A100 40G / L40S）：**breakable**，6 档中档图 `[32, 64, 128, 256, 512, 1024]`（约 192 MB/卡）。
+- **`> 48 GB`**（如 A100 80G / H100 / H200）：**breakable**，捕获完整上游档位。
+- **覆盖方式**：设置 `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=0/1`，或用 `--disable-prefill-cuda-graph` 完全关闭（**切勿使用 `--disable-cuda-graph`**），或用 `--cuda-graph-bs-prefill ...` 手动指定固定档位。
 
 ---
 

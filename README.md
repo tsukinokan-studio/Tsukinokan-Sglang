@@ -83,11 +83,13 @@ See the official [Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE deployment guide](https:/
 
 ## Prefill CUDA Graph Policy (`v0.0.6+`)
 
-By default, Tsukinokan-Sglang **disables Prefill CUDA Graph capture while keeping Decode CUDA Graph enabled** (see the [Prefill CUDA Graph Memory Policy doc](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph)). Upstream's default `breakable` prefill backend captures ~50 buckets (`bs=4..4096`), which can exhaust `cuGraphInstantiateWithFlags` driver memory on `< SM89` GPUs.
+Tsukinokan-Sglang now **auto-selects the Prefill CUDA Graph tier from per-GPU VRAM** while keeping Decode CUDA Graph enabled (see the [Prefill CUDA Graph Memory Policy doc](https://tsukinokan-sglang.tsukinokan.com/#doc/prefill-cuda-graph)). This avoids the `< SM89` driver-memory exhaustion seen with upstream's fixed `breakable` prefill capture.
 
-- **Default**: Decode CUDA Graph **on**, Prefill CUDA Graph **off**.
-- **Opt-in with bucket limits**: `--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 512` (or `--cuda-graph-bs-prefill 16 64 256 1024`, or `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=1`).
-- **Older/upstream images**: use `--disable-prefill-cuda-graph` (**never** `--disable-cuda-graph`).
+- **`<= 16 GB`**: **disabled** (0 MB, avoids OOM).
+- **`18–26 GB`** (e.g. RTX 3080 20G / 3090 / 4090): **breakable**, 4 light buckets `[32, 128, 256, 512]` (~128 MB/GPU).
+- **`28–48 GB`** (e.g. V100 32G / A100 40G / L40S): **breakable**, 6 medium buckets `[32, 64, 128, 256, 512, 1024]` (~192 MB/GPU).
+- **`> 48 GB`** (e.g. A100 80G / H100 / H200): **breakable**, full upstream bucket set.
+- **Override**: set `SGLANG_ENABLE_PREFILL_CUDA_GRAPH=0/1`, disable entirely with `--disable-prefill-cuda-graph` (**never** `--disable-cuda-graph`), or pin a fixed bucket list with `--cuda-graph-bs-prefill ...`.
 
 ---
 
