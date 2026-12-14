@@ -17,7 +17,7 @@ from sglang.srt.entrypoints.openai.serving_chat import (
 )
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 
-register_cpu_ci(est_time=2.0, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _tokenizer_manager(model_type, chat_template=None, source_model_type=None):
