@@ -12,11 +12,16 @@
 # limitations under the License.
 # ==============================================================================
 
+import ctypes
+import ctypes.util
 import logging
+import os
 import re
-from typing import Iterable, List, Optional, Set, Tuple, Union
+from typing import ClassVar, Iterable, List, Optional, Set, Tuple, Union
 
 import torch
+import triton
+import triton.language as tl
 from torch import nn
 from transformers import (
     Gemma4TextConfig,
@@ -34,6 +39,7 @@ from sglang.kernels.ops.moe.gemma4_routing import (
     gemma_routing_post_topk,
 )
 from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.communication import gemma4_ar_fusion
 from sglang.srt.layers.layer_boundary import (
@@ -912,6 +918,506 @@ def _declare_k_eq_v_qkv_shards(
     )
 
 
+# cudaDeviceAttr cudaDevAttrCanUseHostPointerForRegisteredMem (91): "Device can
+# access host registered memory at the same virtual address as the CPU", which
+# is precisely the condition this gather relies on. The unified-addressing
+# attribute is not consulted: it is weaker, and the numeric enum value has
+# moved between headers, so only 91 (verified against the CUDA Runtime API
+# reference) is hardcoded here.
+_CUDA_DEV_ATTR_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM = 91
+
+_cudart_library_cache = None
+_cudart_lookup_failed = False
+_INT_VIEW_OF = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+def _load_cudart_library():
+    """The ``libcudart`` this process already loaded, for the two runtime
+    queries the PLE offload makes at init. None when it cannot be found, which
+    only costs the UVA gather: the staging fallback needs no runtime calls."""
+    global _cudart_library_cache, _cudart_lookup_failed
+    if _cudart_lookup_failed:
+        return None
+    if _cudart_library_cache is not None:
+        return _cudart_library_cache
+    candidates = []
+    try:
+        from sglang.srt.distributed.device_communicators.cuda_wrapper import (
+            find_loaded_library,
+        )
+
+        candidates.append(find_loaded_library("libcudart"))
+    except Exception:  # noqa: BLE001 - Linux-only, and optional anyway
+        pass
+    candidates.append(ctypes.util.find_library("cudart"))
+    torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+    if os.path.isdir(torch_lib):
+        candidates.extend(
+            os.path.join(torch_lib, name)
+            for name in sorted(os.listdir(torch_lib))
+            if name.startswith("libcudart.so")
+        )
+    for path in candidates:
+        if not path:
+            continue
+        try:
+            _cudart_library_cache = ctypes.CDLL(path)
+            return _cudart_library_cache
+        except OSError:
+            continue
+    _cudart_lookup_failed = True
+    return None
+
+
+def _cuda_device_attribute(lib, attribute: int, device_index: int) -> Optional[int]:
+    """``cudaDeviceGetAttribute``; None when it cannot be queried. Never fatal:
+    an unknown attribute only means the UVA gather stays disabled."""
+    value = ctypes.c_int()
+    try:
+        query = getattr(lib, "cudaDeviceGetAttribute")
+        query.restype = ctypes.c_int
+        query.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        if int(query(ctypes.byref(value), attribute, device_index)) != 0:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    return value.value
+
+
+@triton.jit
+def _gather_gemma4_ple_from_pinned_kernel(
+    weight_ptr,
+    ids_ptr,
+    output_ptr,
+    num_rows,
+    row_dim,
+    BLOCK_D: tl.constexpr,
+):
+    """Copy one packed PLE row per token out of the pinned host table.
+
+    ``weight_ptr`` is the table's *host* address: under unified virtual
+    addressing the device reads page-locked host memory through that same
+    pointer, so the gather needs no D2H copy of ``ids`` and no host-side
+    ``index_select``. A token outside the table looks up row 0 (the pad row),
+    which is what the non-offloaded lookup does with its mask. Row offsets are
+    int64: E2B's table is 2.35e9 elements and overflows int32.
+    """
+    token = tl.program_id(0).to(tl.int64)
+    token_id = tl.load(ids_ptr + token).to(tl.int64)
+    bound = num_rows.to(tl.int64)
+    row = tl.where((token_id >= 0) & (token_id < bound), token_id, 0)
+    offsets = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = offsets < row_dim
+    table = weight_ptr.to(tl.int64).to(tl.pointer_type(output_ptr.dtype.element_ty))
+    values = tl.load(table + row * row_dim + offsets, mask=mask, other=0.0)
+    tl.store(output_ptr + token * row_dim + offsets, values, mask=mask)
+
+
+class Gemma4PinnedHostPleTable(nn.Module):
+    """CPU-pinned PLE table that the device reads directly where UVA allows it.
+
+    ``--ple-offload-embedding`` keeps the per-layer embedding table
+    (E2B: 262144 x 8960 fp16 ~ 4.7 GiB) out of device memory. Two routes turn
+    that table into a step's PLE rows:
+
+    ``uva_lookup_enabled`` (preferred)
+        Under unified virtual addressing the device reads page-locked host
+        memory at the address the CPU uses, so ``gather_rows()`` launches one
+        Triton kernel that copies the rows out of the pinned table using the
+        ``input_ids`` that are already on the GPU. Nothing returns to the host:
+        no ``input_ids.to("cpu")`` (that D2H sync is what stalled the overlap
+        scheduler and cost 5-7% TPOT), no CPU ``index_select``, and
+        ``prepare()`` does no work at all. The kernel reads the same
+        ``input_ids`` the word embedding already reads inside a CUDA graph, so
+        capture and replay are exactly as safe as they are there.
+
+    staging fallback
+        Where the init probe refuses the UVA route, ``prepare()`` gathers the
+        requested rows on CPU and streams them into a static GPU staging buffer
+        on a dedicated CUDA stream (``non_blocking=True``); the forward then
+        reads the staging buffer, so CUDA graphs capture the lookup without any
+        host-side work inside the graph. Its two pinned host slots form a small
+        ring so an in-flight host->device copy is never overwritten by the next
+        step's CPU gather; a slot is only reused after its copy-completion event
+        has fired (``query()`` is free in the common case where the copy
+        already finished).
+
+    The embedding scale (``sqrt(hidden_size_per_layer_input)``) is baked into
+    the host table at load time, so both routes emit pre-scaled rows and the
+    forward needs no extra multiply; both copy table rows verbatim, so a token's
+    PLE row is the same bits either way. Downstream RMSNorm / projection keep
+    their FP32-accumulation paths on FP16 devices (e.g. the SM70 Triton
+    kernels).
+    """
+
+    # None picks the route with the init probe below; False always stages on
+    # the host; True demands the UVA gather and fails the boot when this
+    # host/device pair cannot do it. For tests and A/B measurements.
+    FORCE_UVA_LOOKUP: ClassVar[Optional[bool]] = None
+
+    # Column tile per program: 1024 fp16 = 2 KiB per read, which is enough
+    # concurrent PCIe traffic to keep the link busy on a one-token decode step.
+    _GATHER_BLOCK_D = 1024
+    _GATHER_NUM_WARPS = 4
+
+    def __init__(
+        self,
+        num_rows: int,
+        row_dim: int,
+        dtype: torch.dtype,
+        embed_scale: float,
+    ) -> None:
+        super().__init__()
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "Gemma 4 PLE offload requires a CUDA device for the async "
+                "host->device staging stream."
+            )
+        from sglang.srt.layers.ple_host_table import allocate_ple_host_table
+
+        self.num_rows = int(num_rows)
+        self.row_dim = int(row_dim)
+        self.embed_scale = float(embed_scale)
+        # Page-locked host table: the whole point of the offload is that this
+        # never touches device memory.
+        host_table = allocate_ple_host_table(
+            shape=(self.num_rows, self.row_dim), dtype=dtype, backend="pinned"
+        )
+        self.weight = nn.Parameter(host_table, requires_grad=False)
+        self._device = torch.device("cuda", torch.cuda.current_device())
+        self._staging_capacity = envs.SGLANG_GEMMA4_PLE_STAGING_TOKENS.get()
+        # Static GPU staging buffer: fixed address, so CUDA graphs can read it
+        # directly; never reallocated (a captured graph holds the address). Both
+        # routes write the step's gathered rows here.
+        self._staging_buffer = torch.empty(
+            (self._staging_capacity, self.row_dim), dtype=dtype, device=self._device
+        )
+        # The staging fallback's pinned gather ring, allocated on first use so
+        # the UVA route never pins the extra host memory.
+        self._host_slots: Optional[List[torch.Tensor]] = None
+        self._copy_stream = torch.cuda.Stream(device=self._device)
+        self._slot_events = [torch.cuda.Event() for _ in range(2)]
+        self._slot_index = 0
+        self._active_rows: Optional[torch.Tensor] = None
+        self._overflow_logged = False
+        self._gather_block_d = min(
+            self._GATHER_BLOCK_D, triton.next_power_of_2(self.row_dim)
+        )
+        self._gather_col_blocks = triton.cdiv(self.row_dim, self._gather_block_d)
+        self._uva_lookup = self._init_uva_lookup()
+
+    def load_checkpoint_weight(self, loaded_weight: torch.Tensor) -> None:
+        """Fill the pinned host table from a checkpoint tensor, host-to-host.
+
+        The table never routes through device memory: the copy (with any dtype
+        conversion, e.g. bf16 checkpoint -> fp16 V100 runtime) happens on CPU,
+        and ``embed_scale`` is baked in at the same time so the gathered rows
+        come out pre-scaled (sqrt(hidden_size_per_layer_input)).
+        """
+        target = self.weight.data
+        source = loaded_weight
+        if source.device.type != "cpu":
+            source = source.detach().cpu()
+        if source.dtype != target.dtype:
+            source = source.to(dtype=target.dtype)
+        target.copy_(source)
+        if self.embed_scale != 1.0:
+            target.mul_(self.embed_scale)
+
+    @property
+    def uva_lookup_enabled(self) -> bool:
+        """True when the device reads the pinned table itself (no host staging)."""
+        return bool(self._uva_lookup)
+
+    def prepare(self, input_ids: Optional[torch.Tensor]) -> None:
+        """Stage this step's PLE rows: CPU gather + async host->device copy.
+
+        Called by the ModelRunner's ``prepare_for_forward`` hook before every
+        forward / CUDA-graph replay, outside the graph. The compute stream
+        waits on the copy-completion event, so the model may read the staging
+        buffer immediately.
+
+        On the UVA route this is a no-op: ``gather_rows`` reads the rows on the
+        device, so there is no ``input_ids.to("cpu")`` sync to stall the
+        overlap scheduler and nothing to copy.
+        """
+        if input_ids is None:
+            return
+        if self._uva_lookup and input_ids.is_cuda:
+            return
+        num_tokens = input_ids.shape[0]
+        if num_tokens == 0:
+            return
+        ids = input_ids if input_ids.device.type == "cpu" else input_ids.to("cpu")
+        if ids.dtype != torch.long:
+            ids = ids.long()
+        # Out-of-vocab tokens look up row 0 (the pad row), matching the mask in
+        # the non-offloaded lookup path (and the clamp in the UVA kernel).
+        if int(ids.min()) < 0 or int(ids.max()) >= self.num_rows:
+            ids = torch.where(
+                (ids >= 0) & (ids < self.num_rows), ids, torch.zeros_like(ids)
+            )
+        slots = self._ensure_host_slots()
+        slot = self._slot_index
+        self._slot_index = (slot + 1) % len(slots)
+        event = self._slot_events[slot]
+        # Reuse a slot only after its previous H2D copy completed; query() is
+        # free in the common case (the copy already finished).
+        if event.query() is False:
+            event.synchronize()
+        if num_tokens <= self._staging_capacity:
+            host_rows = slots[slot][:num_tokens]
+        else:
+            # Eager-only overflow (no CUDA graph can exceed the staging
+            # capacity): a one-shot pageable host buffer.
+            if not self._overflow_logged:
+                self._overflow_logged = True
+                logger.warning(
+                    "Gemma 4 PLE offload: %d tokens exceed the %d-row staging "
+                    "capacity; using a temporary host buffer for this step.",
+                    num_tokens,
+                    self._staging_capacity,
+                )
+            host_rows = torch.empty(
+                (num_tokens, self.row_dim), dtype=self.weight.dtype, device="cpu"
+            )
+        torch.index_select(self.weight, 0, ids, out=host_rows)
+        if num_tokens <= self._staging_capacity:
+            gpu_rows = self._staging_buffer[:num_tokens]
+        else:
+            gpu_rows = torch.empty(
+                (num_tokens, self.row_dim),
+                dtype=self.weight.dtype,
+                device=self._device,
+            )
+        stream = self._copy_stream
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            gpu_rows.copy_(host_rows, non_blocking=True)
+            event.record(stream)
+        self._active_rows = gpu_rows
+        torch.cuda.current_stream().wait_event(event)
+
+    def gather_rows(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """This step's packed PLE rows, ``[tokens, row_dim]`` and pre-scaled.
+
+        On the UVA route the rows are copied out of the pinned host table by a
+        kernel that reads ``input_ids`` on the device and does the out-of-range
+        clamping itself, so this is safe inside CUDA-graph capture and replay
+        and never touches the host. Otherwise they are the rows ``prepare()``
+        staged for this step.
+        """
+        ids = input_ids.reshape(-1)
+        num_tokens = int(ids.numel())
+        if num_tokens == 0:
+            return self._staging_buffer[:0]
+        if not self._uva_lookup:
+            return self.rows(num_tokens)
+        if not ids.is_cuda:
+            # A caller that hands us host ids (warmup, tests): gather where the
+            # ids are and copy the rows over. Correct, just not the fast route.
+            rows = torch.index_select(self.weight, 0, self._clamp_to_rows(ids))
+            return rows.to(self._device)
+        if num_tokens <= self._staging_capacity:
+            rows = self._staging_buffer[:num_tokens]
+        else:
+            # Past the staging capacity: a fresh buffer. Eagerly that is a
+            # one-shot allocation; inside a capture it comes from the graph's
+            # own pool, so replay keeps the address.
+            rows = torch.empty(
+                (num_tokens, self.row_dim),
+                dtype=self.weight.dtype,
+                device=self._device,
+            )
+        self._launch_gather(ids, rows)
+        return rows
+
+    def rows(self, num_tokens: int) -> torch.Tensor:
+        """The staged PLE rows for ``num_tokens`` tokens (pre-scaled)."""
+        rows = self._active_rows
+        if rows is None or rows.shape[0] < num_tokens:
+            if num_tokens <= self._staging_capacity:
+                rows = self._staging_buffer[:num_tokens]
+            else:
+                rows = torch.empty(
+                    (num_tokens, self.row_dim),
+                    dtype=self.weight.dtype,
+                    device=self._device,
+                )
+        return rows[:num_tokens]
+
+    # -- route selection ----------------------------------------------------
+
+    def _ensure_host_slots(self) -> List[torch.Tensor]:
+        """The pinned ring the staging fallback gathers into. The UVA route
+        never calls this, so it never pins the extra host memory."""
+        if self._host_slots is None:
+            self._host_slots = [
+                torch.empty(
+                    (self._staging_capacity, self.row_dim),
+                    dtype=self.weight.dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
+                for _ in range(2)
+            ]
+        return self._host_slots
+
+    def _clamp_to_rows(self, ids: torch.Tensor) -> torch.Tensor:
+        ids = ids.to(torch.long)
+        return torch.where(
+            (ids >= 0) & (ids < self.num_rows), ids, torch.zeros_like(ids)
+        )
+
+    def _launch_gather(self, ids: torch.Tensor, rows: torch.Tensor) -> None:
+        if ids.dtype not in (torch.int32, torch.int64):
+            ids = ids.to(torch.int64)
+        _gather_gemma4_ple_from_pinned_kernel[(rows.shape[0], self._gather_col_blocks)](
+            # The table's raw host address, exactly as the Qwen4-Exp PLE gather
+            # passes its host table: under UVA that is also the device's
+            # address for these pages, so no cudaHostGetDevicePointer
+            # translation is needed (and it returns the same value anyway).
+            self.weight.data_ptr(),
+            ids,
+            rows,
+            self.num_rows,
+            self.row_dim,
+            BLOCK_D=self._gather_block_d,
+            num_warps=self._GATHER_NUM_WARPS,
+        )
+
+    def _init_uva_lookup(self) -> bool:
+        mode = self.FORCE_UVA_LOOKUP
+        if mode is False:
+            logger.info(
+                "Gemma 4 PLE offload: staging rows on the host per step (forced)"
+            )
+            return False
+        supported, reason = self._probe_uva_host_lookup()
+        if supported:
+            logger.info(
+                "Gemma 4 PLE offload: the device reads the pinned table "
+                "directly (%s); no per-step host staging or D2H sync",
+                reason,
+            )
+            return True
+        if mode is True:
+            raise RuntimeError(
+                "Gemma 4 PLE offload: UVA host lookup was required but is "
+                f"unavailable ({reason}). Unset FORCE_UVA_LOOKUP to stage rows "
+                "on the host instead."
+            )
+        logger.info(
+            "Gemma 4 PLE offload: staging rows on the host per step (%s)", reason
+        )
+        return False
+
+    def _probe_uva_host_lookup(self) -> Tuple[bool, str]:
+        """May the device read this table's pages at ``weight.data_ptr()``?
+
+        Every check fails *cleanly*: the probe kernel only runs once the runtime
+        says the pointer is device-accessible at that address, because
+        dereferencing memory the device cannot reach faults the CUDA context
+        instead of raising.
+        """
+        if torch.version.cuda is None:
+            return False, "not a CUDA build"
+        device_index = self._device.index
+        try:
+            major = torch.cuda.get_device_capability(device_index)[0]
+        except Exception as exc:  # noqa: BLE001
+            return False, f"capability query failed ({exc})"
+        if major < 2:
+            return False, f"sm_{major}0 has no unified virtual addressing"
+        lib = _load_cudart_library()
+        if lib is None:
+            return False, "libcudart not found"
+        if (
+            _cuda_device_attribute(
+                lib,
+                _CUDA_DEV_ATTR_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
+                device_index,
+            )
+            == 0
+        ):
+            # Windows/WDDM and pre-UVA setups land here: the device cannot read
+            # page-locked host memory at the CPU address. Refuse before any
+            # kernel touches it, which would fault the whole context.
+            return False, "device cannot read page-locked host memory"
+        # The check that settles it, and it cannot crash: the runtime answers
+        # with an error code when the table is not device-accessible, and UVA is
+        # exactly the case where the device pointer it hands back equals the
+        # host pointer.
+        try:
+            device_ptr = ctypes.c_void_p()
+            get_device_pointer = getattr(lib, "cudaHostGetDevicePointer")
+            get_device_pointer.restype = ctypes.c_int
+            get_device_pointer.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+                ctypes.c_uint,
+            ]
+            rc = int(
+                get_device_pointer(
+                    ctypes.byref(device_ptr),
+                    ctypes.c_void_p(self.weight.data_ptr()),
+                    0,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            return False, f"cudaHostGetDevicePointer unavailable ({exc})"
+        if rc != 0:
+            self._clear_cudart_error(lib)
+            return False, f"cudaHostGetDevicePointer returned {rc}"
+        if not device_ptr.value:
+            return False, "cudaHostGetDevicePointer returned a null pointer"
+        if device_ptr.value != self.weight.data_ptr():
+            return False, "host and device addresses differ (no UVA)"
+        ok, detail = self._probe_gather_kernel()
+        if not ok:
+            return False, detail
+        return True, "page-locked table readable from the device"
+
+    @staticmethod
+    def _clear_cudart_error(lib) -> None:
+        """A failed runtime call leaves the last error set, which torch's next
+        launch check would raise; read it here to clear it."""
+        try:
+            lib.cudaGetLastError()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _probe_gather_kernel(self) -> Tuple[bool, str]:
+        """Read a few rows through the very kernel the forward will use and
+        compare them with the host table, bit for bit. A few KiB, once per boot;
+        it also compiles the kernel now, so nothing compiles during a capture.
+        """
+        last_row = min(1, self.num_rows - 1)
+        bits = _INT_VIEW_OF[self.weight.dtype.itemsize]
+        try:
+            ids = torch.tensor(
+                [last_row, -1, self.num_rows], dtype=torch.int64, device=self._device
+            )
+            rows = torch.empty(
+                (3, self.row_dim), dtype=self.weight.dtype, device=self._device
+            )
+            self._launch_gather(ids, rows)
+            torch.cuda.synchronize()
+            # Compare bits, not values: a row may hold NaN payloads.
+            table = self.weight.data
+            for got, want in (
+                (rows[0], table[last_row]),
+                (rows[1], table[0]),  # id -1 clamps to the pad row
+                (rows[2], table[0]),  # id == num_rows clamps too
+            ):
+                want_bits = want.detach().reshape(-1).view(bits)
+                if not torch.equal(got.cpu().view(bits), want_bits):
+                    return False, "the rows the device read differ from the table"
+        except Exception as exc:  # noqa: BLE001
+            return False, f"probe gather failed ({exc})"
+        return True, "probe gather matched the table"
+
+
 class Gemma4TextModel(PreTrainedModel):
     def __init__(
         self,
@@ -973,18 +1479,44 @@ class Gemma4TextModel(PreTrainedModel):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        self.ple_offload_enabled = False
         if (
             self.pp_group.is_first_rank
             and self.hidden_size_per_layer_input
             and self.hidden_size_per_layer_input > 0
         ):
-            self.embed_tokens_per_layer = make_gemma4_embedding(
-                self.vocab_size_per_layer_input,
-                config.num_hidden_layers * self.hidden_size_per_layer_input,
-                self.padding_idx,
-                embed_scale=self.hidden_size_per_layer_input**0.5,
-                quant_config=quant_config,
-            )
+            if bool(getattr(config, "ple_offload_embedding", False)):
+                if quant_config is not None:
+                    raise ValueError(
+                        "PLE offload (--ple-offload-embedding) requires an "
+                        "unquantized PLE table; drop the quantization config "
+                        "or the offload flag."
+                    )
+                # Pre-Ampere (e.g. V100) runs the fp16 code path; keep the
+                # table in the runtime dtype even if a bf16 default sneaks in.
+                ple_dtype = torch.get_default_dtype()
+                if (
+                    torch.cuda.is_available()
+                    and torch.cuda.get_device_capability()[0] < 8
+                    and ple_dtype == torch.bfloat16
+                ):
+                    ple_dtype = torch.float16
+                self.ple_offload_enabled = True
+                self.embed_tokens_per_layer = Gemma4PinnedHostPleTable(
+                    num_rows=self.vocab_size_per_layer_input,
+                    row_dim=config.num_hidden_layers
+                    * self.hidden_size_per_layer_input,
+                    dtype=ple_dtype,
+                    embed_scale=self.hidden_size_per_layer_input**0.5,
+                )
+            else:
+                self.embed_tokens_per_layer = make_gemma4_embedding(
+                    self.vocab_size_per_layer_input,
+                    config.num_hidden_layers * self.hidden_size_per_layer_input,
+                    self.padding_idx,
+                    embed_scale=self.hidden_size_per_layer_input**0.5,
+                    quant_config=quant_config,
+                )
 
             self.per_layer_model_projection = ReplicatedLinear(
                 self.hidden_size,
@@ -1177,9 +1709,44 @@ class Gemma4TextModel(PreTrainedModel):
     def dtype(self) -> torch.dtype:
         return next(self.parameters()).dtype
 
+    def prepare_ple_inputs(self, input_ids: Optional[torch.Tensor]) -> None:
+        """Stage this step's PLE rows for the offload path (no-op otherwise).
+
+        On the UVA route there is nothing to prepare: the rows are gathered on
+        the device by ``get_per_layer_inputs``, so this hook no longer has to
+        sync ``input_ids`` to the host in front of the overlap scheduler.
+        """
+        if self.ple_offload_enabled:
+            self.embed_tokens_per_layer.prepare(input_ids)
+
+    @property
+    def ple_uva_lookup_enabled(self) -> bool:
+        """True when the offloaded PLE table is gathered by the device itself.
+
+        Multimodal wrappers use this to skip host-side staging -- and its
+        ``input_ids.to("cpu")`` sync -- in their own ``prepare_for_forward``.
+        """
+        return bool(
+            self.ple_offload_enabled
+            and getattr(self.embed_tokens_per_layer, "uva_lookup_enabled", False)
+        )
+
     def get_per_layer_inputs(self, input_ids: torch.LongTensor) -> torch.Tensor:
         if self.embed_tokens_per_layer is None:
             return None
+
+        if self.ple_offload_enabled:
+            # Offload path: on the UVA route the kernel copies the rows out of
+            # the pinned host table itself (no per-step D2H sync of input_ids);
+            # otherwise prepare_ple_inputs() staged this step's rows on the
+            # host. embed_scale is baked into the host table, so no extra
+            # multiply is needed here.
+            rows = self.embed_tokens_per_layer.gather_rows(input_ids)
+            return rows.reshape(
+                *input_ids.shape,
+                self.config.num_hidden_layers,
+                self.hidden_size_per_layer_input,
+            )
 
         # Handle out-of-vocab tokens for PLE (vocab_size_per_layer_input may
         # be smaller than the main vocab_size). Following Gemma3n pattern.
@@ -1421,6 +1988,13 @@ class Gemma4ForCausalLM(PreTrainedModel):
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
 
+    def prepare_for_forward(self, forward_batch: ForwardBatch) -> None:
+        # Stage the PLE rows (CPU gather + async host->device copy on a
+        # dedicated stream) before the forward / CUDA-graph replay reads them.
+        # No-op without --ple-offload-embedding.
+        if self.model.ple_offload_enabled:
+            self.model.prepare_ple_inputs(forward_batch.input_ids)
+
     def get_attention_sliding_window_size(self):
         return get_attention_sliding_window_size(self.config)
 
@@ -1561,6 +2135,19 @@ class Gemma4ForCausalLM(PreTrainedModel):
                 ),
                 last_rank_only_prefixes=("model.norm.", "lm_head."),
             ):
+                continue
+
+            # --ple-offload-embedding: stream the PLE table straight into the
+            # CPU pinned host tensor (host-to-host copy, never via VRAM), and
+            # bake in embed_scale at the same time.
+            if (
+                name == "model.embed_tokens_per_layer.weight"
+                and self.model.ple_offload_enabled
+            ):
+                self.model.embed_tokens_per_layer.load_checkpoint_weight(
+                    loaded_weight
+                )
+                loaded_params.add(name)
                 continue
 
             # attention_k_eq_v: full-attention layers have no v_proj in the

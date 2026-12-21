@@ -397,6 +397,11 @@ class Envs:
     SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB = EnvFloat(8.0)
     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
+    # Gemma 4 PLE offload: token capacity of the static GPU staging buffer and
+    # of the two pinned host slots the CPU gather writes into. Sized for the
+    # largest single forward (chunked prefill chunk / decode batch); larger
+    # eager steps fall back to a temporary buffer.
+    SGLANG_GEMMA4_PLE_STAGING_TOKENS = EnvInt(8192)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
     # Copy rank-local MoE slices into independent CPU storage before H2D when

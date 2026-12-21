@@ -23,6 +23,11 @@ COPY python/sglang/srt/multimodal/cache/prefix_identity.py /sgl-workspace/sglang
 COPY python/sglang/srt/multimodal/processors/qwen_vl.py /sgl-workspace/sglang/python/sglang/srt/multimodal/processors/qwen_vl.py
 COPY python/sglang/srt/entrypoints/openai/serving_chat.py /sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_chat.py
 COPY python/sglang/srt/utils/patch_tokenizer.py /sgl-workspace/sglang/python/sglang/srt/utils/patch_tokenizer.py
+COPY python/sglang/srt/environ.py /sgl-workspace/sglang/python/sglang/srt/environ.py
+COPY python/sglang/srt/arg_groups/model_overrides/gemma4.py /sgl-workspace/sglang/python/sglang/srt/arg_groups/model_overrides/gemma4.py
+COPY python/sglang/srt/model_executor/model_runner_components/load_model_utils.py /sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+COPY python/sglang/srt/models/gemma4_causal.py /sgl-workspace/sglang/python/sglang/srt/models/gemma4_causal.py
+COPY python/sglang/srt/models/gemma4_mm.py /sgl-workspace/sglang/python/sglang/srt/models/gemma4_mm.py
 COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
 
 RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
@@ -44,5 +49,10 @@ RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
       /sgl-workspace/sglang/python/sglang/srt/multimodal/processors/qwen_vl.py \
       /sgl-workspace/sglang/python/sglang/srt/entrypoints/openai/serving_chat.py \
       /sgl-workspace/sglang/python/sglang/srt/utils/patch_tokenizer.py \
+      /sgl-workspace/sglang/python/sglang/srt/environ.py \
+      /sgl-workspace/sglang/python/sglang/srt/arg_groups/model_overrides/gemma4.py \
+      /sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py \
+      /sgl-workspace/sglang/python/sglang/srt/models/gemma4_causal.py \
+      /sgl-workspace/sglang/python/sglang/srt/models/gemma4_mm.py \
       /usr/local/bin/tsukinokan-preflight && \
     /usr/local/bin/tsukinokan-preflight --self-test

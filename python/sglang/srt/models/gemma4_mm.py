@@ -695,6 +695,35 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 dtype=self.language_model.dtype(),
             )
 
+    def prepare_for_forward(self, forward_batch: ForwardBatch) -> None:
+        # Stage the PLE rows (CPU gather + async host->device copy on a
+        # dedicated stream) before the forward / CUDA-graph replay. With
+        # multimodal inputs the placeholder tokens are clamped to the pad id
+        # before the lookup (see forward); mirror that on the CPU copy so the
+        # staged rows match. No-op without --ple-offload-embedding, and a
+        # no-op on the UVA route: there the rows are gathered on the device by
+        # get_per_layer_inputs(), from the placeholder-clamped ids that forward
+        # already builds on the GPU, so staging here would only add the
+        # input_ids.to("cpu") sync.
+        if not self.language_model.ple_offload_enabled:
+            return
+        if self.language_model.ple_uva_lookup_enabled:
+            return
+        input_ids = forward_batch.input_ids
+        if input_ids is None:
+            return
+        if forward_batch.contains_mm_inputs():
+            input_ids = input_ids.to("cpu")
+            pad_id = self.config.text_config.pad_token_id
+            for token_id in (
+                getattr(self.config, "image_token_id", None),
+                getattr(self.config, "video_token_id", None),
+                getattr(self.config, "audio_token_id", None),
+            ):
+                if token_id is not None:
+                    input_ids = torch.where(input_ids == token_id, pad_id, input_ids)
+        self.language_model.prepare_ple_inputs(input_ids)
+
     def get_per_layer_inputs(
         self, input_ids: torch.LongTensor
     ) -> Optional[torch.Tensor]:
@@ -1008,6 +1037,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 embed_weight_name="language_model.embed_tokens.weight",
                 first_rank_only_patterns=(
                     "language_model.embed_tokens",
+                    "language_model.embed_tokens_per_layer",
                     "language_model.per_layer_model_projection",
                     "language_model.per_layer_projection_norm",
                     "vision_tower.",
@@ -1017,6 +1047,25 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 ),
                 last_rank_only_prefixes=("language_model.norm.", "lm_head."),
             ):
+                continue
+
+            # --ple-offload-embedding: stream the PLE table straight into the
+            # CPU pinned host tensor (host-to-host copy, never via VRAM), and
+            # bake in embed_scale at the same time. Note `re.sub(r"^model\.", "", name)`
+            # strips the outer `model.` prefix, leaving `language_model.embed_tokens_per_layer.weight`
+            # on HF Gemma4ForConditionalGeneration checkpoints.
+            if (
+                name
+                in (
+                    "embed_tokens_per_layer.weight",
+                    "language_model.embed_tokens_per_layer.weight",
+                )
+                and self.language_model.ple_offload_enabled
+            ):
+                self.language_model.embed_tokens_per_layer.load_checkpoint_weight(
+                    loaded_weight
+                )
+                loaded_params.add(name)
                 continue
 
             # HF has router.per_expert_scale and experts.* on the decoder layer;

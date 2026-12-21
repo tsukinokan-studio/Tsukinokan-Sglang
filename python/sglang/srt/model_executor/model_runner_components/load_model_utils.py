@@ -423,12 +423,16 @@ def load_model_with_memory_saver(
     if not is_draft_worker:
         architectures = model_config.hf_config.architectures or []
         is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
+        is_gemma4 = any(
+            arch in ("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration")
+            for arch in architectures
+        )
         ple_offload_embedding = get_exec().offload.ple_offload_embedding
-        if ple_offload_embedding and not is_qwen4_exp:
+        if ple_offload_embedding and not (is_qwen4_exp or is_gemma4):
             raise ValueError(
-                "--ple-offload-embedding only supports Qwen4ExpForConditionalGeneration"
+                "--ple-offload-embedding only supports Qwen4Exp and Gemma 4 models"
             )
-        if is_qwen4_exp:
+        if is_qwen4_exp or is_gemma4:
             model_config.hf_text_config.ple_offload_embedding = ple_offload_embedding
             model_config.hf_text_config.ple_offload_backend = (
                 get_exec().offload.ple_offload_backend
@@ -436,6 +440,12 @@ def load_model_with_memory_saver(
             if get_exec().offload.ple_offload_backend != "file":
                 model_config.hf_text_config.ple_offload_dir = (
                     get_exec().offload.ple_offload_dir
+                )
+            elif is_gemma4:
+                raise ValueError(
+                    "--ple-offload-backend file is not supported for Gemma 4 "
+                    "PLE offload (the staging gather reads a pinned host "
+                    "table); use the default 'pinned' backend."
                 )
             else:
                 from sglang.srt.layers.ple_host_table import (

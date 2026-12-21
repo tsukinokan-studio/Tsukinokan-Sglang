@@ -85,4 +85,9 @@ def _gemma4_overrides(server_args: Any, hf_config: Any) -> dict:
                 "Use flashinfer_trtllm as MoE runner backend on "
                 "SM100 for Gemma-4 (modelopt_fp4)"
             )
+    if cfg.ple_offload_embedding is None:
+        # Gemma 4 PLE offload is opt-in: keep it default off unlike Qwen4-Exp.
+        # Pass --ple-offload-embedding explicitly to move the PLE table to
+        # pinned host memory (e.g. for higher KV-cache concurrency).
+        overrides["ple_offload_embedding"] = False
     return overrides
