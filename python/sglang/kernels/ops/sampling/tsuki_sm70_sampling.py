@@ -399,7 +399,7 @@ __global__ void tsuki_luna_tree_spec_kernel(
     meta[3] = last_accepted;
   }
   if (threadIdx.x == 1) {
-    s_first_hit = -1;
+    s_first_hit = vocab;
     s_last_valid = -1;
   }
   __syncthreads();
@@ -467,7 +467,7 @@ __global__ void tsuki_luna_tree_spec_kernel(
   __syncthreads();
   if (threadIdx.x == 0) {
     int sampled_id = -1;
-    if (s_first_hit >= 0) {
+    if (s_first_hit < vocab) {
       sampled_id = s_first_hit;
     } else if (s_last_valid >= 0) {
       sampled_id = s_last_valid;
