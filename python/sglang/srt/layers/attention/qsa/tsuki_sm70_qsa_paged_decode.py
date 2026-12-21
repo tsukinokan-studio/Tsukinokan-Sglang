@@ -69,7 +69,7 @@ __all__ = [
     "warmup_tsuki_sm70_qsa_paged_decode",
 ]
 
-_EXT_NAME = "tsukinokan_sm70_qsa_paged_decode"
+_EXT_NAME = "tsukinokan_sm70_qsa_paged_decode_fp8"
 _EXT_FN = "tsuki_luna_qsa_paged_decode_out"
 _CUDA_ARCH = "sm_70"
 # Escape hatch: SGLANG_DISABLE_TSUKI_SM70_QSA_DECODE forces the Triton fallback.
@@ -129,6 +129,101 @@ __device__ __forceinline__ void tsuki_luna_store8(half* p, const uint4& v) {
   }
 }
 
+// ---- Exact inline IEEE 754 FP8 E4M3FN -> IEEE FP16 decode ----------------
+// QSA FP8 KV caches store UNSCALED raw float8_e4m3fn bytes (no k/v scale).
+// Every finite E4M3FN value is exactly representable in IEEE FP16:
+//   * subnormals  mag 1..7   ->  1/512 .. 7/512
+//   * mag 8              ->  2^-6
+//   * maximum     mag 126    ->  448.0
+// The decode places the sign at bit 15/31 and the 7-bit magnitude
+// (b & 0x7F) at bits [13:7] / [29:23], then scales by 256.0 (0x5C00) with a
+// mul.rn.f16x2. Without -use_fast_math, SM70 f16 arithmetic never flushes
+// FP16 subnormals, so the multiply is exact per IEEE 754. E4M3FN NaN
+// (0x7F / 0xFF) is overwritten with an FP16 quiet NaN (0x7E00 | sign<<15),
+// matching the Triton _decode_fp8_e4m3fn reference.
+
+// Carry-free bytewise NaN detection: adding 0x01010101 carries into bit 7 of
+// a byte exactly when (b & 0x7F) == 0x7F; no carry escapes a byte because
+// (b & 0x7F) + 1 <= 0x80.
+__device__ __forceinline__ uint32_t tsuki_luna_fp8_nan_mask(uint32_t p) {
+  return ((p & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u;
+}
+
+// Reinterpret 16 raw bits as an IEEE FP16 (device-only bit-cast helper).
+__device__ __forceinline__ __half tsuki_luna_bits2half(unsigned short bits) {
+  __half h;
+  *reinterpret_cast<unsigned short*>(&h) = bits;
+  return h;
+}
+
+// Decode two consecutive FP8 E4M3FN bytes to two IEEE FP16 halves packed in a
+// half2 (low lane = low byte). Exact for every finite value (subnormals and
+// -0.0 included); NaN lanes are patched by the caller from the bytewise mask.
+__device__ __forceinline__ __half2 tsuki_luna_fp8x2_to_half2(uint32_t w) {
+  const unsigned lo = w & 0xFFu;
+  const unsigned hi = (w >> 8) & 0xFFu;
+  // Each byte: sign at bit 15, magnitude (b & 0x7F) << 7 at bits [13:7];
+  // __halves2half2 places the two 16-bit halves in the low/high lanes.
+  const unsigned raw_lo = ((lo & 0x80u) << 8) | ((lo & 0x7Fu) << 7);
+  const unsigned raw_hi = ((hi & 0x80u) << 8) | ((hi & 0x7Fu) << 7);
+  const __half2 h = __halves2half2(
+      tsuki_luna_bits2half((unsigned short)raw_lo),
+      tsuki_luna_bits2half((unsigned short)raw_hi));
+  // Exact scale by 256.0 (0x5C00): the raw exponent is biased 8 low, and
+  // mul.rn.f16x2 never flushes FP16 subnormals (no -use_fast_math).
+  const __half k256 = tsuki_luna_bits2half((unsigned short)0x5C00u);
+  return __hmul2(h, __halves2half2(k256, k256));
+}
+
+// Decode four consecutive FP8 E4M3FN bytes (p: byte0 in bits [7:0] ... byte3
+// in bits [31:24]) to four IEEE FP16 halves packed in a uint2. Any lane whose
+// (b & 0x7F) == 0x7F is overwritten with an FP16 quiet NaN (0x7E00 | sign).
+__device__ __forceinline__ uint2 tsuki_luna_fp8x4_to_fp16x4(uint32_t p) {
+  const __half2 h01 = tsuki_luna_fp8x2_to_half2(p & 0xFFFFu);
+  const __half2 h23 = tsuki_luna_fp8x2_to_half2(p >> 16);
+  const uint32_t nan = tsuki_luna_fp8_nan_mask(p);
+  unsigned short hb[4];
+  {
+    const unsigned short* s01 = reinterpret_cast<const unsigned short*>(&h01);
+    const unsigned short* s23 = reinterpret_cast<const unsigned short*>(&h23);
+    hb[0] = s01[0];
+    hb[1] = s01[1];
+    hb[2] = s23[0];
+    hb[3] = s23[1];
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const unsigned b = (p >> (8 * j)) & 0xFFu;
+    const unsigned is_nan = (nan >> (8 * j + 7)) & 1u;
+    if (is_nan) {
+      hb[j] = (unsigned short)(0x7E00u | ((b & 0x80u) << 8));
+    }
+  }
+  uint2 out;
+  out.x = (unsigned)hb[0] | ((unsigned)hb[1] << 16);
+  out.y = (unsigned)hb[2] | ((unsigned)hb[3] << 16);
+  return out;
+}
+
+// Load 8 consecutive FP8 E4M3FN bytes from *p and decode them to 8 IEEE FP16
+// halves returned as a uint4. Uses a vectorized 8-byte __ldg when *p is
+// 8-byte aligned, else byte-by-byte __ldg into a uint2 buffer.
+__device__ __forceinline__ uint4 tsuki_luna_load8_fp8(const uint8_t* p) {
+  uint2 raw;
+  if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0) {
+    raw = __ldg(reinterpret_cast<const uint2*>(p));
+  } else {
+    raw.x = 0u;
+    raw.y = 0u;
+    unsigned char* rb = reinterpret_cast<unsigned char*>(&raw);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) rb[j] = __ldg(p + j);
+  }
+  const uint2 lo = tsuki_luna_fp8x4_to_fp16x4(raw.x);
+  const uint2 hi = tsuki_luna_fp8x4_to_fp16x4(raw.y);
+  return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
 // Load 8 consecutive fp32 (the split-K accumulator row) vectorized.
 __device__ __forceinline__ void tsuki_luna_load8f(const float* p, float (&dst)[8]) {
   if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0) {
@@ -186,7 +281,7 @@ struct TsukiLunaDecodeArgs {
 // sparse_attn.py exactly: -1 row/position sentinels and the kv_lens bound
 // gate every key, the scaled Q and the probabilities round to fp16, and
 // P @ V accumulates in fp32.
-template <int PAGE_SIZE, typename IdxT, typename SlotT, typename ReqT, typename LenT>
+template <int PAGE_SIZE, bool IS_FP8, typename IdxT, typename SlotT, typename ReqT, typename LenT>
 __global__ void __launch_bounds__(256, 2)
     tsuki_luna_qsa_paged_decode_split_sm70_kernel(
         const TsukiLunaDecodeArgs<IdxT, SlotT, ReqT, LenT> a) {
@@ -246,12 +341,24 @@ __global__ void __launch_bounds__(256, 2)
       moon_page = (long long)slot;
       moon_off = 0;
     }
-    const half* kp =
-        k_head + moon_page * a.sk_page + moon_off * a.sk_tok + tsuki_c8;
-    const half* vp =
-        v_head + moon_page * a.sv_page + moon_off * a.sv_tok + tsuki_c8;
-    const uint4 rk = tsuki_luna_load8(kp);
-    const uint4 rv = tsuki_luna_load8(vp);
+    uint4 rk, rv;
+    if (IS_FP8) {
+      const uint8_t* kp = reinterpret_cast<const uint8_t*>(a.kc) +
+          (long long)tsuki_g * a.sk_head + moon_page * a.sk_page +
+          moon_off * a.sk_tok + tsuki_c8;
+      const uint8_t* vp = reinterpret_cast<const uint8_t*>(a.vc) +
+          (long long)tsuki_g * a.sv_head + moon_page * a.sv_page +
+          moon_off * a.sv_tok + tsuki_c8;
+      rk = tsuki_luna_load8_fp8(kp);
+      rv = tsuki_luna_load8_fp8(vp);
+    } else {
+      const half* kp =
+          k_head + moon_page * a.sk_page + moon_off * a.sk_tok + tsuki_c8;
+      const half* vp =
+          v_head + moon_page * a.sv_page + moon_off * a.sv_tok + tsuki_c8;
+      rk = tsuki_luna_load8(kp);
+      rv = tsuki_luna_load8(vp);
+    }
     const half* kh = reinterpret_cast<const half*>(&rk);
     const half* vh = reinterpret_cast<const half*>(&rv);
 
@@ -384,11 +491,17 @@ torch::Tensor tsuki_luna_qsa_paged_decode_out(
     torch::Tensor mid_m, torch::Tensor mid_l, torch::Tensor mid_o,
     double scale, int64_t num_splits) {
   const c10::cuda::CUDAGuard guard(q.device());
+  const bool moon_is_fp8_kv =
+      kc.scalar_type() == at::kByte && vc.scalar_type() == at::kByte;
   TORCH_CHECK(
       q.is_cuda() && q.scalar_type() == at::kHalf &&
-          kc.scalar_type() == at::kHalf && vc.scalar_type() == at::kHalf &&
           out.scalar_type() == at::kHalf,
-      "tsuki_luna_qsa_paged_decode_out requires FP16 tensors");
+      "tsuki_luna_qsa_paged_decode_out requires FP16 q/out");
+  TORCH_CHECK(
+      (kc.scalar_type() == at::kHalf && vc.scalar_type() == at::kHalf) ||
+          moon_is_fp8_kv,
+      "tsuki_luna_qsa_paged_decode_out requires FP16 or uint8 (FP8 E4M3FN) "
+      "k_cache/v_cache");
   TORCH_CHECK(
       q.dim() == 3 && q.size(2) == kDim && out.dim() == 3 && out.size(2) == kDim,
       "tsuki_luna_qsa_paged_decode_out requires [batch, heads, 256] q/out");
@@ -499,40 +612,40 @@ torch::Tensor tsuki_luna_qsa_paged_decode_out(
       (topk + (int)num_splits - 1) / (int)num_splits, \
       (float)(scale * 1.4426950408889634) }
 
-#define TSUKI_LUNA_LAUNCH_SPLIT(PS, IdxT, SlotT, ReqT, LenT) { \
+#define TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, IdxT, SlotT, ReqT, LenT) { \
     TSUKI_LUNA_MAKE_ARGS(IdxT, SlotT, ReqT, LenT); \
     tsuki_luna_qsa_paged_decode_split_sm70_kernel< \
-        PS, IdxT, SlotT, ReqT, LenT><<<grid, 256, 0, st>>>(a); \
+        PS, IS_FP8, IdxT, SlotT, ReqT, LenT><<<grid, 256, 0, st>>>(a); \
   }
 
-#define TSUKI_LUNA_DISPATCH_ALL(PS) \
+#define TSUKI_LUNA_DISPATCH_ALL(PS, IS_FP8) \
   if (moon_idx_i32) { \
     if (moon_slot_i32) { \
       if (moon_req_i32) { \
         if (moon_len_i32) { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int32_t, int32_t, int32_t, int32_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int32_t, int32_t, int32_t, int32_t) \
         } else { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int32_t, int32_t, int32_t, int64_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int32_t, int32_t, int32_t, int64_t) \
         } \
       } else { \
         if (moon_len_i32) { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int32_t, int32_t, int64_t, int32_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int32_t, int32_t, int64_t, int32_t) \
         } else { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int32_t, int32_t, int64_t, int64_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int32_t, int32_t, int64_t, int64_t) \
         } \
       } \
     } else { \
       if (moon_req_i32) { \
         if (moon_len_i32) { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int32_t, int64_t, int32_t, int32_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int32_t, int64_t, int32_t, int32_t) \
         } else { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int32_t, int64_t, int32_t, int64_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int32_t, int64_t, int32_t, int64_t) \
         } \
       } else { \
         if (moon_len_i32) { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int32_t, int64_t, int64_t, int32_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int32_t, int64_t, int64_t, int32_t) \
         } else { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int32_t, int64_t, int64_t, int64_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int32_t, int64_t, int64_t, int64_t) \
         } \
       } \
     } \
@@ -540,38 +653,46 @@ torch::Tensor tsuki_luna_qsa_paged_decode_out(
     if (moon_slot_i32) { \
       if (moon_req_i32) { \
         if (moon_len_i32) { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int64_t, int32_t, int32_t, int32_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int64_t, int32_t, int32_t, int32_t) \
         } else { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int64_t, int32_t, int32_t, int64_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int64_t, int32_t, int32_t, int64_t) \
         } \
       } else { \
         if (moon_len_i32) { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int64_t, int32_t, int64_t, int32_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int64_t, int32_t, int64_t, int32_t) \
         } else { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int64_t, int32_t, int64_t, int64_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int64_t, int32_t, int64_t, int64_t) \
         } \
       } \
     } else { \
       if (moon_req_i32) { \
         if (moon_len_i32) { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int64_t, int64_t, int32_t, int32_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int64_t, int64_t, int32_t, int32_t) \
         } else { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int64_t, int64_t, int32_t, int64_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int64_t, int64_t, int32_t, int64_t) \
         } \
       } else { \
         if (moon_len_i32) { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int64_t, int64_t, int64_t, int32_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int64_t, int64_t, int64_t, int32_t) \
         } else { \
-          TSUKI_LUNA_LAUNCH_SPLIT(PS, int64_t, int64_t, int64_t, int64_t) \
+          TSUKI_LUNA_LAUNCH_SPLIT(PS, IS_FP8, int64_t, int64_t, int64_t, int64_t) \
         } \
       } \
     } \
   }
 
-  if (page_size == 4) {
-    TSUKI_LUNA_DISPATCH_ALL(4);
+  if (moon_is_fp8_kv) {
+    if (page_size == 4) {
+      TSUKI_LUNA_DISPATCH_ALL(4, true);
+    } else {
+      TSUKI_LUNA_DISPATCH_ALL(1, true);
+    }
   } else {
-    TSUKI_LUNA_DISPATCH_ALL(1);
+    if (page_size == 4) {
+      TSUKI_LUNA_DISPATCH_ALL(4, false);
+    } else {
+      TSUKI_LUNA_DISPATCH_ALL(1, false);
+    }
   }
   if (num_splits > 1) {
     TsukiLunaReduceArgs ra{
@@ -770,7 +891,8 @@ def tsuki_sm70_qsa_paged_decode(
     and below ``kv_lens[r]``, reading K/V in place through ``req_to_token``.
     ``k_cache`` / ``v_cache`` may be a 3D ``[slots, HK, D]`` pool (page size 1)
     or a 4D ``[pages, page_size, HK, D]`` pool (page size 1 or 4); ``D == 256``
-    and fp16 throughout. The extension must already be built and usable (see
+    and the KV caches are fp16 or unscaled float8_e4m3fn (q/out stay fp16).
+    The extension must already be built and usable (see
     ``tsuki_sm70_qsa_paged_decode_supported``); callers that want the Triton
     fallback keep their own gate.
     """
@@ -781,12 +903,15 @@ def tsuki_sm70_qsa_paged_decode(
             "extension; check tsuki_sm70_qsa_paged_decode_supported() and "
             "the " + _ENV_DISABLE + " escape hatch"
         )
-    if (
-        q.dtype != torch.float16
-        or k_cache.dtype != torch.float16
-        or v_cache.dtype != torch.float16
+    if q.dtype != torch.float16:
+        raise ValueError("q must be fp16")
+    if k_cache.dtype != v_cache.dtype or k_cache.dtype not in (
+        torch.float16,
+        torch.float8_e4m3fn,
     ):
-        raise ValueError("q/k_cache/v_cache must be fp16")
+        raise ValueError(
+            "k_cache/v_cache must be fp16 or float8_e4m3fn (matching dtypes)"
+        )
     if q.ndim != 3 or q.shape[2] != 256:
         raise ValueError("q must be [batch, num_q_heads, 256]")
     if k_cache.shape[-1] != 256 or v_cache.shape[-1] != 256:
@@ -825,11 +950,17 @@ def tsuki_sm70_qsa_paged_decode(
             mid_m, mid_l, mid_o = workspace
     else:
         mid_m = mid_l = mid_o = q
+    if k_cache.dtype == torch.float8_e4m3fn:
+        k_arg = k_cache.view(torch.uint8)
+        v_arg = v_cache.view(torch.uint8)
+    else:
+        k_arg = k_cache
+        v_arg = v_cache
     return ext.tsuki_luna_qsa_paged_decode_out(
         out,
         q,
-        k_cache,
-        v_cache,
+        k_arg,
+        v_arg,
         req_to_token,
         req_indices,
         indices,
@@ -978,6 +1109,91 @@ def warmup_tsuki_sm70_qsa_paged_decode() -> bool:
             tsuki_warm_out3,
             0.0625,
             1,
+        )
+        # Case 4: FP8 E4M3FN KV pool (page size 1), one row, one KV head, 8
+        # query heads (group size 8), single split. Exercises the IS_FP8
+        # template instantiation and the inline FP8->FP16 decode so the FP8
+        # kernels are module-loaded at init time (no serving-time stall).
+        tsuki_warm_k8 = torch.zeros(
+            (tsuki_warm_slots, tsuki_warm_hk, 256),
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        )
+        tsuki_warm_v8 = torch.zeros(
+            (tsuki_warm_slots, tsuki_warm_hk, 256),
+            dtype=torch.float8_e4m3fn,
+            device=device,
+        )
+        tsuki_warm_q8 = torch.zeros(
+            (1, tsuki_warm_hq, 256), dtype=torch.float16, device=device
+        )
+        tsuki_warm_r2t8 = torch.zeros(
+            (1, tsuki_warm_slots), dtype=torch.int32, device=device
+        )
+        tsuki_warm_req8 = torch.tensor([0], dtype=torch.int64, device=device)
+        tsuki_warm_idx8 = torch.tensor(
+            [[0, 1, 2, 3, 4, 5, 6, 7]], dtype=torch.int32, device=device
+        )
+        tsuki_warm_lens8 = torch.tensor([8], dtype=torch.int32, device=device)
+        tsuki_warm_out8 = torch.empty_like(tsuki_warm_q8)
+        ext.tsuki_luna_qsa_paged_decode_out(
+            tsuki_warm_out8,
+            tsuki_warm_q8,
+            tsuki_warm_k8.view(torch.uint8),
+            tsuki_warm_v8.view(torch.uint8),
+            tsuki_warm_r2t8,
+            tsuki_warm_req8,
+            tsuki_warm_idx8,
+            tsuki_warm_lens8,
+            tsuki_warm_out8,
+            tsuki_warm_out8,
+            tsuki_warm_out8,
+            0.0625,
+            1,
+        )
+        # Case 4b: FP8 E4M3FN 4D pool (page size 4), one row, two KV heads,
+        # group size 4, 2 splits -- exercises the PAGE_SIZE=4 FP8 instantiation
+        # and the FP8 multi-split + reduce path.
+        tsuki_warm_k8_4d = torch.zeros(
+            (1, 4, 2, 256), dtype=torch.float8_e4m3fn, device=device
+        )
+        tsuki_warm_v8_4d = torch.zeros(
+            (1, 4, 2, 256), dtype=torch.float8_e4m3fn, device=device
+        )
+        tsuki_warm_q8_4d = torch.zeros(
+            (1, 8, 256), dtype=torch.float16, device=device
+        )
+        tsuki_warm_r2t8_4d = torch.zeros((1, 8), dtype=torch.int64, device=device)
+        tsuki_warm_req8_4d = torch.tensor([0], dtype=torch.int64, device=device)
+        tsuki_warm_idx8_4d = torch.tensor(
+            [[0, 1, 2, 3, -1, -1, 1, 2]], dtype=torch.int64, device=device
+        )
+        tsuki_warm_lens8_4d = torch.tensor([16], dtype=torch.int32, device=device)
+        tsuki_warm_out8_4d = torch.empty_like(tsuki_warm_q8_4d)
+        tsuki_warm_needed8_4d = 1 * 8 * 2
+        tsuki_warm_mid_m8_4d = torch.empty(
+            tsuki_warm_needed8_4d, dtype=torch.float32, device=device
+        )
+        tsuki_warm_mid_l8_4d = torch.empty(
+            tsuki_warm_needed8_4d, dtype=torch.float32, device=device
+        )
+        tsuki_warm_mid_o8_4d = torch.empty(
+            (tsuki_warm_needed8_4d, 256), dtype=torch.float32, device=device
+        )
+        ext.tsuki_luna_qsa_paged_decode_out(
+            tsuki_warm_out8_4d,
+            tsuki_warm_q8_4d,
+            tsuki_warm_k8_4d.view(torch.uint8),
+            tsuki_warm_v8_4d.view(torch.uint8),
+            tsuki_warm_r2t8_4d,
+            tsuki_warm_req8_4d,
+            tsuki_warm_idx8_4d,
+            tsuki_warm_lens8_4d,
+            tsuki_warm_mid_m8_4d,
+            tsuki_warm_mid_l8_4d,
+            tsuki_warm_mid_o8_4d,
+            0.0625,
+            2,
         )
         torch.cuda.synchronize()
         return True

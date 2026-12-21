@@ -1902,8 +1902,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         """SM70 HMMA fast path for QSA sparse prefill; None when it does not apply.
 
         Geometry gate (any miss falls back to the Triton paged path): fp16
-        q/k/v, head_dim == 256, page_size == 4 pool (a 4D pool or a contiguous
-        3D pool reshaped to pages), group size 1..8, SM70 device with nvcc
+        q with fp16 or unscaled float8_e4m3fn KV caches, head_dim == 256,
+        page_size == 4 pool (a 4D pool or a contiguous 3D pool reshaped to
+        pages), group size 1..8, SM70 device with nvcc
         available, and no CUDA graph capture in flight (the extension must not
         JIT-build inside a capture).
 
@@ -1927,7 +1928,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             return None
         tsuki_luna_k = kv_layer.key()
         tsuki_luna_v = kv_layer.value()
-        if tsuki_luna_k.dtype != torch.float16 or tsuki_luna_v.dtype != torch.float16:
+        tsuki_luna_fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+        if tsuki_luna_k.dtype != tsuki_luna_v.dtype or (
+            tsuki_luna_k.dtype != torch.float16
+            and tsuki_luna_k.dtype != tsuki_luna_fp8_dtype
+        ):
             return None
         if tsuki_luna_k.dim() == 4:
             # HMMA reads [num_pages, page_size, head_num, head_dim] (NHD

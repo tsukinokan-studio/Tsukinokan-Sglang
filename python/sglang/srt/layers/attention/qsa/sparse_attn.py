@@ -728,16 +728,18 @@ def _try_tsuki_sm70_qsa_paged_decode(
 ):
     """SM70 CUDA QSA paged decode fast path; ``None`` means Triton fallback.
 
-    Gate: a CUDA device, fp16 q/k/v, head dim 256, and the standalone SM70
-    JIT extension built and usable. Everything else -- fp8 KV, ``D != 256``,
-    non-SM70 devices, a missing toolchain, or a CUDA graph capture in flight
-    with no cached extension -- keeps the Triton path below unchanged.
+    Gate: a CUDA device, fp16 q, KV caches that are both fp16 or both
+    float8_e4m3fn (unscaled raw E4M3FN bytes), head dim 256, and the
+    standalone SM70 JIT extension built and usable. Everything else --
+    mismatched KV dtypes, ``D != 256``, non-SM70 devices, a missing
+    toolchain, or a CUDA graph capture in flight with no cached extension --
+    keeps the Triton path below unchanged.
     """
     if (
         not q.is_cuda
         or q.dtype != torch.float16
-        or k_cache.dtype != torch.float16
-        or v_cache.dtype != torch.float16
+        or k_cache.dtype != v_cache.dtype
+        or k_cache.dtype not in (torch.float16, torch.float8_e4m3fn)
         or q.shape[-1] != 256
     ):
         return None

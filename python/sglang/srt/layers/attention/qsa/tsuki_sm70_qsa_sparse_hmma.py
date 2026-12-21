@@ -69,7 +69,7 @@ __all__ = [
     "warmup_tsuki_sm70_qsa_sparse",
 ]
 
-_EXT_NAME = "tsukinokan_sm70_qsa_sparse_wave2"
+_EXT_NAME = "tsukinokan_sm70_qsa_sparse_wave2_fp8v2"
 _PREP_EXT_FN = "tsuki_luna_qsa_fused_prep_out"
 _PREFILL_EXT_FN = "tsuki_luna_qsa_sparse_prefill_hmma_out"
 
@@ -108,12 +108,76 @@ _CUDA_KERNEL_SOURCE = r"""
 #include <c10/cuda/CUDAException.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
+#include <cstdint>
 
 namespace tsuki_qsa {
 constexpr int D = 256;
 
 __device__ __forceinline__ float tsuki_tof(float v) { return v; }
 __device__ __forceinline__ float tsuki_tof(half v) { return __half2float(v); }
+
+// Exact inline IEEE 754 FP8 E4M3FN -> IEEE FP16 decode using half2 SIMD
+// (verified zero-diff across all 254 finite bytes + NaN on SM70).  Without
+// -use_fast_math, mul.rn.f16x2 preserves FP16 subnormals per IEEE 754.
+// 0x7F/0xFF are overwritten with quiet NaN (0x7E00 | sign<<15).
+__device__ __forceinline__ uint32_t tsuki_fp8_nan_mask(uint32_t p) {
+  return ((p & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u;
+}
+
+__device__ __forceinline__ __half tsuki_bits2half(unsigned short bits) {
+  __half h;
+  *reinterpret_cast<unsigned short*>(&h) = bits;
+  return h;
+}
+
+__device__ __forceinline__ __half2 tsuki_fp8x2_to_half2(uint32_t w) {
+  const unsigned lo = w & 0xFFu;
+  const unsigned hi = (w >> 8) & 0xFFu;
+  const unsigned raw_lo = ((lo & 0x80u) << 8) | ((lo & 0x7Fu) << 7);
+  const unsigned raw_hi = ((hi & 0x80u) << 8) | ((hi & 0x7Fu) << 7);
+  const __half2 h = __halves2half2(
+      tsuki_bits2half((unsigned short)raw_lo),
+      tsuki_bits2half((unsigned short)raw_hi));
+  const __half k256 = tsuki_bits2half((unsigned short)0x5C00u);
+  return __hmul2(h, __halves2half2(k256, k256));
+}
+
+__device__ __forceinline__ uint2 tsuki_fp8x4_to_fp16x4(uint32_t p) {
+  const __half2 h01 = tsuki_fp8x2_to_half2(p & 0xFFFFu);
+  const __half2 h23 = tsuki_fp8x2_to_half2(p >> 16);
+  const uint32_t nan = tsuki_fp8_nan_mask(p);
+  uint2 out;
+  out.x = *reinterpret_cast<const uint32_t*>(&h01);
+  out.y = *reinterpret_cast<const uint32_t*>(&h23);
+  if (nan) {
+    unsigned short* hb = reinterpret_cast<unsigned short*>(&out);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if ((nan >> (8 * j + 7)) & 1u) {
+        const unsigned b = (p >> (8 * j)) & 0xFFu;
+        hb[j] = (unsigned short)(0x7E00u | ((b & 0x80u) << 8));
+      }
+    }
+  }
+  return out;
+}
+
+__device__ __forceinline__ uint4 tsuki_fp8x8_to_fp16x8(uint2 p) {
+  const uint2 lo = tsuki_fp8x4_to_fp16x4(p.x);
+  const uint2 hi = tsuki_fp8x4_to_fp16x4(p.y);
+  return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
+__device__ __forceinline__ uint4 tsuki_luna_load_fp8x8(const uint8_t* p) {
+  if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0) {
+    return tsuki_fp8x8_to_fp16x8(__ldg(reinterpret_cast<const uint2*>(p)));
+  }
+  uint2 packed;
+  uint8_t* bytes = reinterpret_cast<uint8_t*>(&packed);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) bytes[j] = __ldg(p + j);
+  return tsuki_fp8x8_to_fp16x8(packed);
+}
 
 // ---------------------------------------------------------------------------
 // Wave 2 fused prep: one launch per token replaces the compiled q/k
@@ -288,6 +352,7 @@ struct __align__(16) TsukiLunaPrefillSmem {
 // query heads (zero-padded when the group is smaller than 8); the eight warps
 // tile the 256-dim reduction 32 dims each. Keys are gathered straight from
 // the paged pool via the row's slot list -- no packing pass, no block table.
+template <bool IS_FP8>
 __global__ void __launch_bounds__(256, 2)
     tsuki_luna_sparse_prefill_sm70_kernel(TsukiLunaPrefillArgs a) {
   __shared__ TsukiLunaPrefillSmem sm;
@@ -394,10 +459,19 @@ __global__ void __launch_bounds__(256, 2)
               moon_pow2_bs ? (sl >> moon_bs_shift) : (sl / a.page_size);
           const int off =
               moon_pow2_bs ? (int)(sl & moon_bs_mask) : (int)(sl % a.page_size);
-          rk[g] = __ldg(reinterpret_cast<const uint4*>(
-              a.kc + blk * a.sk_block + off * a.sk_tok + k_head_off + c8));
-          rv[g] = __ldg(reinterpret_cast<const uint4*>(
-              a.vc + blk * a.sv_block + off * a.sv_tok + v_head_off + c8));
+          if (IS_FP8) {
+            const uint8_t* kp = reinterpret_cast<const uint8_t*>(a.kc) +
+                blk * a.sk_block + off * a.sk_tok + k_head_off + c8;
+            const uint8_t* vp = reinterpret_cast<const uint8_t*>(a.vc) +
+                blk * a.sv_block + off * a.sv_tok + v_head_off + c8;
+            rk[g] = tsuki_luna_load_fp8x8(kp);
+            rv[g] = tsuki_luna_load_fp8x8(vp);
+          } else {
+            rk[g] = __ldg(reinterpret_cast<const uint4*>(
+                a.kc + blk * a.sk_block + off * a.sk_tok + k_head_off + c8));
+            rv[g] = __ldg(reinterpret_cast<const uint4*>(
+                a.vc + blk * a.sv_block + off * a.sv_tok + v_head_off + c8));
+          }
         } else {
           rk[g] = make_uint4(0, 0, 0, 0);
           rv[g] = make_uint4(0, 0, 0, 0);
@@ -638,11 +712,15 @@ torch::Tensor tsuki_luna_qsa_sparse_prefill_hmma_out(
     torch::Tensor slots, torch::Tensor cu_q, torch::Tensor kv_lens,
     double scale, int64_t total_q, int64_t entries) {
   const c10::cuda::CUDAGuard guard(q.device());
+  const bool tsuki_luna_is_fp8 = kc.scalar_type() == at::kByte;
   TORCH_CHECK(
       q.is_cuda() && q.scalar_type() == at::kHalf &&
-          kc.scalar_type() == at::kHalf && vc.scalar_type() == at::kHalf &&
+          kc.scalar_type() == vc.scalar_type() &&
+          (kc.scalar_type() == at::kHalf ||
+           (tsuki_luna_is_fp8 && vc.scalar_type() == at::kByte)) &&
           out.scalar_type() == at::kHalf,
-      "tsuki_luna_qsa_sparse_prefill_hmma_out requires FP16 tensors");
+      "tsuki_luna_qsa_sparse_prefill_hmma_out requires FP16 q/out and "
+      "matching FP16 or byte-viewed FP8 K/V");
   TORCH_CHECK(
       q.size(2) == D && kc.size(3) == D && vc.size(3) == D && out.size(2) == D,
       "tsuki_luna_qsa_sparse_prefill_hmma_out requires head dim 256");
@@ -674,7 +752,8 @@ torch::Tensor tsuki_luna_qsa_sparse_prefill_hmma_out(
   TORCH_CHECK(
       kc.stride(0) % 8 == 0 && kc.stride(1) % 8 == 0 && kc.stride(2) % 8 == 0 &&
           vc.stride(0) % 8 == 0 && vc.stride(1) % 8 == 0 && vc.stride(2) % 8 == 0,
-      "tsuki_luna_qsa_sparse_prefill_hmma_out requires 16-byte aligned K/V strides");
+      "tsuki_luna_qsa_sparse_prefill_hmma_out requires 8-element aligned "
+      "K/V strides (16 bytes for FP16, 8 bytes for FP8)");
   TsukiLunaPrefillArgs a{};
   a.q = reinterpret_cast<const half*>(q.data_ptr());
   a.kc = reinterpret_cast<const half*>(kc.data_ptr());
@@ -703,7 +782,11 @@ torch::Tensor tsuki_luna_qsa_sparse_prefill_hmma_out(
   a.page_size = (int)kc.size(1);
   a.scale_log2 = (float)(scale * 1.4426950408889634);
   auto st = at::cuda::getCurrentCUDAStream();
-  tsuki_luna_sparse_prefill_sm70_kernel<<<dim3((unsigned)total_q, (unsigned)HK), 256, 0, st>>>(a);
+  if (tsuki_luna_is_fp8) {
+    tsuki_luna_sparse_prefill_sm70_kernel<true><<<dim3((unsigned)total_q, (unsigned)HK), 256, 0, st>>>(a);
+  } else {
+    tsuki_luna_sparse_prefill_sm70_kernel<false><<<dim3((unsigned)total_q, (unsigned)HK), 256, 0, st>>>(a);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -895,7 +978,8 @@ def tsuki_sm70_qsa_sparse_prefill_hmma(
     """Native SM70 m8n8k4 HMMA sparse prefill, D=256, direct paged gather.
 
     ``q`` is ``[total_q, HQ, D]`` fp16 (D=256), ``k_cache``/``v_cache`` are
-    ``[num_pages, page_size, HK, D]`` fp16 pools (``page_size == 4`` is the
+    ``[num_pages, page_size, HK, D]`` fp16 or unscaled ``float8_e4m3fn``
+    pools (a ``uint8`` view is also accepted; ``page_size == 4`` is the
     "page4" shape), ``slots`` is ``[total_q, topk]`` int64 of pool slot
     indices (-1 marks padding), ``cu_q`` is ``[entries+1]`` int64, ``kv_lens``
     is ``[entries]`` int64, and ``scale`` the attention scale. One CTA per
@@ -909,6 +993,18 @@ def tsuki_sm70_qsa_sparse_prefill_hmma(
     ext = _tsuki_luna_require_ext("tsuki_sm70_qsa_sparse_prefill_hmma")
     if q.dtype != torch.float16:
         raise ValueError("q must be fp16")
+    tsuki_fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+    if k_cache.dtype != v_cache.dtype or (
+        k_cache.dtype != torch.float16
+        and k_cache.dtype != torch.uint8
+        and k_cache.dtype != tsuki_fp8_dtype
+    ):
+        raise ValueError(
+            "k_cache/v_cache must be fp16 or unscaled float8_e4m3fn"
+        )
+    if tsuki_fp8_dtype is not None and k_cache.dtype == tsuki_fp8_dtype:
+        k_cache = k_cache.view(torch.uint8)
+        v_cache = v_cache.view(torch.uint8)
     if q.ndim != 3 or q.shape[2] != 256:
         raise ValueError("q must be [total_q, HQ, 256]")
     if k_cache.shape[2] != v_cache.shape[2]:
@@ -941,7 +1037,7 @@ def tsuki_sm70_qsa_sparse_prefill_hmma(
 
 
 def warmup_tsuki_sm70_qsa_sparse() -> bool:
-    """Build the extension once and launch both kernels on tiny dummy tensors.
+    """Build the extension once and launch the prep + FP16/FP8 prefill kernels.
 
     Runs only outside CUDA graph capture so neither lazy CUDA module loading
     nor a cold JIT compile can hit a later capture. Returns True when the
@@ -1008,5 +1104,29 @@ def warmup_tsuki_sm70_qsa_sparse() -> bool:
         1,
         1,
     )
+    tsuki_warm_fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+    if tsuki_warm_fp8_dtype is not None:
+        tsuki_warm_kc_fp8 = torch.empty(
+            (1, tsuki_warm_bs, 1, 256),
+            dtype=tsuki_warm_fp8_dtype,
+            device=device,
+        )
+        tsuki_warm_vc_fp8 = torch.empty(
+            (1, tsuki_warm_bs, 1, 256),
+            dtype=tsuki_warm_fp8_dtype,
+            device=device,
+        )
+        ext.tsuki_luna_qsa_sparse_prefill_hmma_out(
+            tsuki_warm_out,
+            tsuki_warm_q,
+            tsuki_warm_kc_fp8.view(torch.uint8),
+            tsuki_warm_vc_fp8.view(torch.uint8),
+            tsuki_warm_slots,
+            tsuki_warm_cu_q,
+            tsuki_warm_kv_lens,
+            0.0625,
+            1,
+            1,
+        )
     torch.cuda.synchronize()
     return True
