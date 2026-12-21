@@ -295,3 +295,10 @@ GEMINI.md
 CLAUDE.local.md
 .claude/settings.local.json
 .claude/*.local.*
+
+# Local ad-hoc verification / diagnostic scripts (never commit)
+/tests/
+scripts/v100_*.py
+scripts/tmp_*.py
+scripts/tmp_*.sh
+handoff/

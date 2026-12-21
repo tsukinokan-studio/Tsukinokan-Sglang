@@ -36,6 +36,10 @@ _is_musa = is_musa()
 
 logger = logging.getLogger(__name__)
 
+# Byte cap of the SM70 pinned-host-memory fallback allreduce (256 KiB per
+# rank per slot, the TsukiSm70HostAllreduce default).
+_TSUKI_HOST_AR_MAX_BYTES = 262144
+
 
 class CustomAllreduce:
     _SUPPORTED_WORLD_SIZES = [2, 4, 6, 8]
@@ -73,10 +77,31 @@ class CustomAllreduce:
         self.disabled = True  # This can be modified in-place by context manager in piecewise cuda graph runner
         self.original_disabled = True  # To store the original state
         self.use_amd_deterministic_impl = _use_amd_deterministic_impl()
+        # SM70 pinned-host-memory fallback for PCIe-only groups; None when
+        # the path is unavailable. ``_ptr`` stays 0 whenever the legacy
+        # P2P/NVLink init below did not run.
+        self._tsuki_host_ar = None
+        self._ptr = 0
+        # Attributes the legacy P2P/NVLink path assigns below. The host-
+        # memory fallback never reads them, but defined defaults keep
+        # future callers from hitting AttributeError on the decline paths.
+        self.group = group
+        self.max_size = max_size
+        self.rank = -1
+        self.world_size = 1
+        self.full_nvlink = False
+        self.enable_register_for_capturing = False
+        self.tms_cudagraph = False
+        if isinstance(device, int):
+            device = torch.device(f"cuda:{device}")
+        elif isinstance(device, str):
+            device = torch.device(device)
+        self.device = device
 
         if not ops.IS_CUSTOM_AR_AVAILABLE:
             # disable because of missing custom allreduce library
             # e.g. in a non-cuda environment
+            self._tsuki_init_host_ar(group, device)
             return
 
         rank = dist.get_rank(group=group)
@@ -96,7 +121,11 @@ class CustomAllreduce:
             cls_name="CustomAllreduce",
         )
         if full_nvlink is None:
-            return  # fail to get nvlink status
+            # Fail to get nvlink status (multi-node, unsupported world size,
+            # or no P2P/NVLink). The legacy AR stays disabled; on an SM70
+            # PCIe-only node the host-memory fallback may still serve it.
+            self._tsuki_init_host_ar(group, device)
+            return
 
         self.group = group
         self.max_size = max_size
@@ -164,6 +193,100 @@ class CustomAllreduce:
             self.tms_cudagraph or expandable_segments
         )
 
+    def _tsuki_host_ar_eligible_group(self, group: ProcessGroup, device) -> bool:
+        """Whether the SM70 host-memory path may serve this group.
+
+        SM70 (Tesla V100) only, world sizes 2/4/8 only, and the group must
+        be node-local because the exchange rides one shared /dev/shm
+        segment. Never raises.
+        """
+        try:
+            tsuki_major, tsuki_minor = torch.cuda.get_device_capability(device)
+        except Exception:
+            return False
+        if (tsuki_major, tsuki_minor) != (7, 0):
+            return False
+        if dist.get_world_size(group=group) not in (2, 4, 8):
+            return False
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+        try:
+            return all(in_the_same_node_as(group, source_rank=0))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _tsuki_consensus_active(group: ProcessGroup, active: bool) -> bool:
+        """True when every rank in *group* reported ``active``.
+
+        The verdict rides a MAX reduction over the group's CPU-side
+        collective, so a single declined rank disables the host path on
+        all of them. Never raises: a failed consensus counts as inactive.
+        """
+        tsuki_flag = torch.tensor([1 if active else 0], dtype=torch.int32)
+        try:
+            dist.all_reduce(tsuki_flag, op=dist.ReduceOp.MAX, group=group)
+            return bool(tsuki_flag.item())
+        except Exception as e:
+            logger.warning(
+                "[AR] Tsuki SM70 host allreduce consensus failed: %s", e
+            )
+            return False
+
+    def _tsuki_init_host_ar(self, group: ProcessGroup, device) -> None:
+        """Stand up the SM70 pinned-host-memory allreduce, never raises.
+
+        Called on the paths where the P2P/NVLink custom AR would disable
+        itself. On success the legacy handle is left at 0, ``disabled`` is
+        cleared so the resolver's ``not disabled`` gate stays open, and
+        every entry point short-circuits cleanly on ``_ptr == 0``.
+        """
+        if not _is_cuda or self.use_amd_deterministic_impl:
+            return
+        tsuki_local_ok = False
+        try:
+            if self._tsuki_host_ar_eligible_group(group, device):
+                from .tsuki_sm70_host_allreduce import (
+                    _ext_or_none,
+                    TsukiSm70HostAllreduce,
+                )
+
+                # Build the extension before any collective runs: a rank
+                # that fails here must not strand peers in the init
+                # broadcast/barrier inside the constructor.
+                if _ext_or_none() is not None:
+                    self._tsuki_host_ar = TsukiSm70HostAllreduce(group, device)
+                    tsuki_local_ok = True
+        except Exception as e:
+            self._tsuki_host_ar = None
+            logger.warning(
+                "[AR] Tsuki SM70 pinned-host-memory allreduce unavailable: %s", e
+            )
+        # Cross-rank consensus: the host-memory path only works when every
+        # rank stood it up, so one decline disables it everywhere and the
+        # group keeps the NCCL fallback.
+        if not self._tsuki_consensus_active(group, tsuki_local_ok):
+            self._tsuki_host_ar = None
+            if tsuki_local_ok:
+                logger.warning(
+                    "[AR] Tsuki SM70 pinned-host-memory allreduce disabled: "
+                    "at least one rank could not initialize it."
+                )
+            return
+        self._ptr = 0
+        self.disabled = False
+        self.original_disabled = False
+        log_info_on_rank0(
+            logger,
+            f"[AR] Tsuki SM70 pinned-host-memory allreduce enabled "
+            f"(PCIe-only group, fp16 <= {_TSUKI_HOST_AR_MAX_BYTES} bytes).",
+        )
+        # Warm the extension outside any graph capture so the first real
+        # launch never hits lazy module loading inside a capture.
+        from .tsuki_sm70_host_allreduce import warmup_tsuki_sm70_host_allreduce
+
+        warmup_tsuki_sm70_host_allreduce()
+
     @staticmethod
     def create_shared_buffer(
         size_in_bytes: int, group: Optional[ProcessGroup] = None
@@ -211,7 +334,9 @@ class CustomAllreduce:
             yield
         finally:
             self._IS_CAPTURING = False
-            if not self.disabled:
+            if not self.disabled and self._ptr:
+                # ``_ptr == 0`` means the host-memory path is serving the
+                # group; there are no IPC buffers to register for it.
                 self.register_graph_buffers()
 
     def _get_ipc_meta(self, inp: torch.Tensor):
@@ -279,6 +404,23 @@ class CustomAllreduce:
             ops.register_graph_buffers(self._ptr, handles, offsets)
 
     def should_custom_ar(self, inp: torch.Tensor):
+        if self._tsuki_host_ar is not None:
+            # Shutdown flips ``disabled``; a later call must not sneak back
+            # into the host path and trip the caller's not-None assert.
+            if self.disabled:
+                return False
+            # The host-memory path replaced the P2P/NVLink custom AR; gate
+            # on exactly the shapes its kernel can serve so the resolver
+            # never picks "ca" for a tensor the kernel cannot handle.
+            return (
+                inp.dtype == torch.float16
+                and inp.is_contiguous()
+                and 0 < inp.numel() * inp.element_size()
+                <= self._tsuki_host_ar.max_bytes
+                and (inp.numel() * inp.element_size()) % 16 == 0
+                and inp.data_ptr() % 16 == 0
+                and inp.device == self._tsuki_host_ar.device
+            )
         if self.disabled:
             return False
         if inp.dtype not in self._SUPPORTED_DTYPES:
@@ -360,6 +502,17 @@ class CustomAllreduce:
 
     def custom_all_reduce(self, input: torch.Tensor) -> Optional[torch.Tensor]:
         """The main allreduce API that provides support for cuda graph."""
+        if self._tsuki_host_ar is not None and not self.disabled:
+            # SM70 pinned-host-memory path: serves eligible fp16 inputs even
+            # though the P2P/NVLink custom AR was never initialized. The
+            # check still honors ``disabled`` so a shutdown-time flip cannot
+            # route a call into the host path and trip the caller's assert.
+            tsuki_out = self._tsuki_host_ar.all_reduce(input)
+            if tsuki_out is not None:
+                return tsuki_out
+            if not self._ptr:
+                # Declined and no legacy AR behind it: fall back to NCCL.
+                return None
         # When custom allreduce is disabled, this will be None.
         if self.disabled or not self.should_custom_ar(input):
             return None
@@ -383,6 +536,9 @@ class CustomAllreduce:
             return self._all_reduce_impl(input, registered=False)
 
     def close(self):
+        if self._tsuki_host_ar is not None:
+            self._tsuki_host_ar.close()
+            self._tsuki_host_ar = None
         if not self.disabled and self._ptr:
             if ops is not None:
                 ops.dispose(self._ptr)

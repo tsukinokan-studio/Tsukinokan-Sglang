@@ -140,6 +140,15 @@ if _is_hip:
     except ImportError:
         _has_rocm_triton_gemma_rms_norm = False
 
+# Triton RMSNorm fast path for pre-SM75 CUDA devices (e.g. V100), where the
+# sgl_kernel CUDA kernels are unavailable and the native fallback costs ~8
+# kernel launches per norm. Import is guarded: triton is absent on CPU-only
+# installs.
+try:
+    from sglang.kernels.ops.layernorm.triton_sm70_rmsnorm import triton_rmsnorm
+except ImportError:
+    triton_rmsnorm = None
+
 if _is_cuda:
     from sglang.kernels.ops.layernorm.norm import (
         fused_add_rmsnorm as _jit_fused_add_rmsnorm,
@@ -447,6 +456,11 @@ def _is_static_per_tensor_fp8_linear(quant_method, linear) -> bool:
     return False
 
 
+@lru_cache(maxsize=1)
+def _is_sm70_or_older() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() < (7, 5)
+
+
 class RMSNorm(BaseFusedOp):
     # Explicit opt-in: implementations must honor use_attn_tp_group=False.
     supports_non_attn_tp_allreduce = True
@@ -545,6 +559,34 @@ class RMSNorm(BaseFusedOp):
         post_residual_addition: Optional[torch.Tensor] = None,
         quant_linear: Optional[nn.Module] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if _is_sm70_or_older():
+            # Pre-SM75 (e.g. V100): the sgl_kernel CUDA kernels are unavailable,
+            # so forward_native would cost ~8 kernel launches per norm. Route the
+            # standard case through a single fused Triton kernel instead.
+            # forward_native remains the safety fallback for empty inputs,
+            # non-CUDA tensors and flag combinations the kernel cannot reproduce
+            # (variance override, HF cast-before-mul, fp32 residual, dtype override).
+            if (
+                triton_rmsnorm is not None
+                and x.is_cuda
+                and x.shape[-1] != 0
+                and x.numel() != 0
+                and self.variance_size_override is None
+                and not self.cast_x_before_out_mul
+                and not self.fp32_residual
+                and (
+                    self.override_orig_dtype is None
+                    or self.override_orig_dtype == x.dtype
+                )
+            ):
+                if residual is not None:
+                    if post_residual_addition is not None:
+                        residual = residual + post_residual_addition
+                    return triton_rmsnorm(
+                        x, self.weight.data, self.variance_epsilon, residual=residual
+                    )
+                return triton_rmsnorm(x, self.weight.data, self.variance_epsilon)
+            return self.forward_native(x, residual, post_residual_addition)
         if quant_linear is None:
             quant_linear = self._quant_linear
         if x.numel() == 0:
@@ -1196,6 +1238,8 @@ class LayerNorm(BaseFusedOp):
         self,
         x: torch.Tensor,
     ) -> torch.Tensor:
+        if _is_sm70_or_older():
+            return self.forward_native(x)
         if (
             _flashinfer_layernorm_available
             and x.dtype == torch.bfloat16
@@ -1358,6 +1402,29 @@ class GemmaRMSNorm(BaseFusedOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if _is_sm70_or_older():
+            # Pre-SM75 (e.g. V100): one fused Triton kernel with the Gemma
+            # 1 + weight convention instead of the ~8-op native chain.
+            if (
+                triton_rmsnorm is not None
+                and x.is_cuda
+                and x.shape[-1] != 0
+                and x.numel() != 0
+            ):
+                if residual is not None:
+                    if post_residual_addition is not None:
+                        residual = residual + post_residual_addition
+                    return triton_rmsnorm(
+                        x,
+                        self.weight.data,
+                        self.variance_epsilon,
+                        residual=residual,
+                        weight_offset=1.0,
+                    )
+                return triton_rmsnorm(
+                    x, self.weight.data, self.variance_epsilon, weight_offset=1.0
+                )
+            return self.forward_native(x, residual, post_residual_addition)
         return self._forward_impl(x, residual, post_residual_addition)
 
     def forward_hip(
@@ -1588,6 +1655,8 @@ class Gemma3RMSNorm(BaseFusedOp):
         return self.forward_native(x)
 
     def forward_cuda(self, x, residual: Optional[torch.Tensor] = None):
+        if _is_sm70_or_older():
+            return self.forward_native(x, residual)
         if residual is not None:
             # The decoder residual is token-major and contiguous. The fused
             # kernel updates both tensors in place: x becomes the normalized
@@ -1729,6 +1798,8 @@ class Gemma4RMSNorm(BaseFusedOp):
         return self.forward_native(x)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_sm70_or_older():
+            return self.forward_native(x)
         if x.numel() == 0:
             return x
         needs_reshape = x.dim() != 2

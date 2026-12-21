@@ -48,6 +48,11 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_paged_decode_triton,
     sparse_gqa_paged_prefill_triton,
+    tsuki_luna_resolve_qsa_prefill_slots_int64,
+)
+from sglang.srt.layers.attention.qsa.tsuki_sm70_qsa_sparse_hmma import (
+    tsuki_sm70_qsa_supported,
+    tsuki_sm70_qsa_sparse_prefill_hmma,
 )
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout, qsa_all_to_all
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
@@ -252,6 +257,10 @@ def _should_use_triton_packed_decode(device_index: Optional[int]) -> bool:
     if not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability(device_index)
+    if major < 8:
+        # Pre-Ampere GPUs (e.g. V100 SM70 / Turing SM75) lack FA2 (SM80+)
+        # support; use Triton decode.
+        return True
     if major < 9:
         try:
             from flash_attn import flash_attn_varlen_func as _  # noqa: F401
@@ -472,6 +481,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
         self._qsa_triton_prewarmed = False
+        # SM70 HMMA prefill observability: log the first fallback (warning) and
+        # the first success (info) once each, so per-layer/per-forward calls do
+        # not spam the log.
+        self._tsuki_hmma_fallback_logged = False
+        self._tsuki_hmma_success_logged = False
 
     def on_after_cuda_graph_warmup(self) -> None:
         """Warm up the Triton prefill kernels once, after CUDA graph warmup."""
@@ -1874,6 +1888,133 @@ class QwenSparseAttnBackend(AttentionBackend):
             new_kv=(k, v, loc, width),
         )
 
+    def _try_tsuki_luna_sm70_hmma_prefill(
+        self,
+        q: torch.Tensor,
+        layer,
+        kv_layer,
+        slot_table: torch.Tensor,
+        topk_indices: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        sequence_lens_tensor: Optional[torch.Tensor],
+        max_q: int,
+    ) -> Optional[torch.Tensor]:
+        """SM70 HMMA fast path for QSA sparse prefill; None when it does not apply.
+
+        Geometry gate (any miss falls back to the Triton paged path): fp16
+        q/k/v, head_dim == 256, page_size == 4 pool (a 4D pool or a contiguous
+        3D pool reshaped to pages), group size 1..8, SM70 device with nvcc
+        available, and no CUDA graph capture in flight (the extension must not
+        JIT-build inside a capture).
+
+        A missing ``sequence_lens_tensor`` (a pure no-prefix extend) is
+        synthesized from ``cu_seqlens_q`` diffs, so
+        prefix-free prefills still take the HMMA path.
+        """
+        if q.dtype != torch.float16:
+            return None
+        if q.ndim != 3 or q.shape[-1] != 256:
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        try:
+            if not tsuki_sm70_qsa_supported():
+                return None
+        except Exception:
+            return None
+        total_q = q.shape[0]
+        if total_q == 0 or max_q <= 0:
+            return None
+        tsuki_luna_k = kv_layer.key()
+        tsuki_luna_v = kv_layer.value()
+        if tsuki_luna_k.dtype != torch.float16 or tsuki_luna_v.dtype != torch.float16:
+            return None
+        if tsuki_luna_k.dim() == 4:
+            # HMMA reads [num_pages, page_size, head_num, head_dim] (NHD
+            # page-major). An HND pool stores [num_pages, head_num, page_size,
+            # head_dim], so its dim 1 is head_num, not the page size. Confirm the
+            # pool's real layout instead of guessing from size(1), so an HND cache
+            # is never misread as a page4 NHD pool.
+            tsuki_luna_pool_view = getattr(kv_layer, "view", None)
+            if bool(getattr(tsuki_luna_pool_view, "use_hnd", False)):
+                return None
+            tsuki_luna_page_size = tsuki_luna_k.size(1)
+            tsuki_luna_pool_page_size = getattr(
+                tsuki_luna_pool_view, "page_size", None
+            )
+            if (
+                tsuki_luna_pool_page_size is not None
+                and tsuki_luna_page_size != tsuki_luna_pool_page_size
+            ):
+                return None
+            tsuki_luna_k_cache = tsuki_luna_k
+            tsuki_luna_v_cache = tsuki_luna_v
+        elif (
+            tsuki_luna_k.dim() == 3
+            and tsuki_luna_k.size(0) % 4 == 0
+            and tsuki_luna_k.is_contiguous()
+            and tsuki_luna_v.is_contiguous()
+            and tsuki_luna_v.size(0) == tsuki_luna_k.size(0)
+        ):
+            tsuki_luna_page_size = 4
+            tsuki_luna_k_cache = tsuki_luna_k.view(-1, 4, *tsuki_luna_k.shape[1:])
+            tsuki_luna_v_cache = tsuki_luna_v.view(-1, 4, *tsuki_luna_v.shape[1:])
+        else:
+            return None
+        if tsuki_luna_page_size != 4:
+            return None
+        if tsuki_luna_k_cache.stride(-1) != 1 or tsuki_luna_v_cache.stride(-1) != 1:
+            return None
+        num_q_heads = q.shape[1]
+        num_kv_heads = tsuki_luna_k_cache.size(2)
+        if num_kv_heads == 0 or num_q_heads % num_kv_heads != 0:
+            return None
+        if num_q_heads // num_kv_heads > 8:
+            return None
+        tsuki_luna_cu_q = cu_seqlens_q.to(torch.int64)
+        if sequence_lens_tensor is None:
+            # Pure no-prefix extend: every request's seq_len equals its
+            # extend length, so the per-request KV lengths are exactly the
+            # cu_seqlens_q diffs.  Deriving them here keeps the HMMA path
+            # firing on prefix-free prefills (e.g. a fresh 5K-token prompt)
+            # instead of silently falling back to Triton.
+            sequence_lens_tensor = tsuki_luna_cu_q[1:] - tsuki_luna_cu_q[:-1]
+        tsuki_luna_kv_lens = sequence_lens_tensor.to(torch.int64)
+        if tsuki_luna_kv_lens.numel() != tsuki_luna_cu_q.numel() - 1:
+            return None
+        try:
+            tsuki_luna_slots = tsuki_luna_resolve_qsa_prefill_slots_int64(
+                topk_indices[:total_q],
+                slot_table,
+                tsuki_luna_cu_q,
+                max_q,
+                total_q,
+            )
+            tsuki_luna_out = tsuki_sm70_qsa_sparse_prefill_hmma(
+                q.contiguous(),
+                tsuki_luna_k_cache,
+                tsuki_luna_v_cache,
+                tsuki_luna_slots,
+                tsuki_luna_cu_q,
+                tsuki_luna_kv_lens,
+                float(layer.scaling),
+            )
+        except Exception as exc:
+            if not self._tsuki_hmma_fallback_logged:
+                self._tsuki_hmma_fallback_logged = True
+                logger.warning(
+                    "tsuki SM70 QSA HMMA prefill fell back to Triton: %s", exc
+                )
+            else:
+                logger.debug("tsuki SM70 QSA HMMA prefill fell back to Triton: %s", exc)
+            return None
+        if tsuki_luna_out.shape != q.shape or tsuki_luna_out.dtype != q.dtype:
+            return None
+        if not self._tsuki_hmma_success_logged:
+            self._tsuki_hmma_success_logged = True
+            logger.info("tsuki SM70 QSA HMMA prefill is active")
+        return tsuki_luna_out
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2015,7 +2156,22 @@ class QwenSparseAttnBackend(AttentionBackend):
                 if extend_any_prefix
                 else None
             )
-        if not extend_any_prefix:
+        # Prefix-free extends used to short-circuit to the direct Triton path
+        # before the pool block. Route them through the SM70 HMMA path too when
+        # it is genuinely available: the current chunk's K/V is already in the
+        # pool, and the HMMA kernel synthesizes per-entry lengths from
+        # cu_seqlens_q. Non-SM70 devices, graph capture, and any probe failure
+        # keep the original direct-Triton behavior without computing slots.
+        tsuki_luna_enter_pool = save_kv_cache
+        if tsuki_luna_enter_pool and not extend_any_prefix:
+            if torch.cuda.is_current_stream_capturing():
+                tsuki_luna_enter_pool = False
+            else:
+                try:
+                    tsuki_luna_enter_pool = tsuki_sm70_qsa_supported()
+                except Exception:
+                    tsuki_luna_enter_pool = False
+        if not extend_any_prefix and not tsuki_luna_enter_pool:
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
                 k[:num_valid_rows].contiguous(),
@@ -2054,17 +2210,43 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             if slot_table.stride(-1) != 1:
                 slot_table = slot_table.contiguous()
-            output = sparse_gqa_paged_prefill_triton(
-                q.contiguous(),
-                kv_layer.key(),
-                kv_layer.value(),
+            tsuki_luna_hmma_output = self._try_tsuki_luna_sm70_hmma_prefill(
+                q,
+                layer,
+                kv_layer,
                 slot_table,
                 topk_indices,
                 cu_seqlens_q,
                 sequence_lens_tensor,
-                layer.scaling,
-                max_q=extend_max_q,
+                extend_max_q,
             )
+            if tsuki_luna_hmma_output is not None:
+                return self._pad_extend_output(
+                    tsuki_luna_hmma_output, num_output_rows
+                )
+            if extend_any_prefix:
+                output = sparse_gqa_paged_prefill_triton(
+                    q.contiguous(),
+                    kv_layer.key(),
+                    kv_layer.value(),
+                    slot_table,
+                    topk_indices,
+                    cu_seqlens_q,
+                    sequence_lens_tensor,
+                    layer.scaling,
+                    max_q=extend_max_q,
+                )
+            else:
+                # Prefix-free HMMA miss: keep the original direct Triton path.
+                output = sparse_gqa_fwd_interface_triton(
+                    q.contiguous(),
+                    k[:num_valid_rows].contiguous(),
+                    v[:num_valid_rows].contiguous(),
+                    extend_max_seqlen,
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                )
             return self._pad_extend_output(output, num_output_rows)
 
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()

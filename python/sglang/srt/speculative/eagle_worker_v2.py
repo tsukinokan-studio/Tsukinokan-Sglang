@@ -218,6 +218,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.use_fused_draft_sample = False
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
+        # True only while EagleWorkerV2 rebuilds a non-initial adaptive state.
+        self._in_adaptive_state_build = False
         self.speculative_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         )
@@ -515,14 +517,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             or not isinstance(self.draft_extend_attn_backend, QwenSparseAttnBackend)
         ):
             return
+        adaptive_initial_state_allowed = False
         if get_spec().speculative_adaptive:
             # Adaptive speculation switches SpecRuntimeState between the draft-extend
             # capture and the decode lookup; per-state index buffers would not match.
-            logger.warning(
-                "index_share_for_mtp_iteration is disabled under adaptive "
-                "speculative decoding"
+            # Only the initial registration is eligible, and only when it is a
+            # multi-step state (steps=1 has no draft-decode step to share across).
+            adaptive_initial_state_allowed = (
+                envs.SGLANG_SPEC_ADAPTIVE_ENABLE_QSA_INDEX_SHARE.get()
+                and not getattr(self, "_in_adaptive_state_build", False)
+                and self.speculative_num_steps > 1
             )
-            return
+            if not adaptive_initial_state_allowed:
+                logger.warning(
+                    "index_share_for_mtp_iteration is disabled under adaptive "
+                    "speculative decoding"
+                )
+                return
         from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 
         layer_ids = sorted(
@@ -538,19 +549,27 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # The expansion emits token_topk + ratio - 1 columns (top-k blocks
         # plus the uncompressed tail of the capture position).
         expanded_width = pool.qsa_token_topk + pool.qsa_compress_ratio - 1
+        tail_width = self.speculative_num_steps + 1
         state = QSAMTPSharedSparseIndices(
             layer_ids=layer_ids,
             num_requests=self.draft_runner.req_to_token_pool.req_to_token.shape[0],
             token_topk=expanded_width,
-            tail_width=get_spec().speculative_num_steps + 1,
+            tail_width=tail_width,
             device=self.draft_runner.device,
         )
         for backend in (self.draft_attn_backend, self.draft_extend_attn_backend):
             backend.set_mtp_shared_sparse_indices(state)
-        logger.info(
-            "QSA MTP index sharing enabled: draft decode steps reuse the "
-            f"draft-extend selection for layers {layer_ids}"
-        )
+        if adaptive_initial_state_allowed:
+            logger.info(
+                "QSA MTP index sharing enabled for the initial adaptive state "
+                f"steps={self.speculative_num_steps} (tail_width={tail_width})"
+            )
+        else:
+            logger.info(
+                "QSA MTP index sharing enabled: draft decode steps reuse the "
+                f"draft-extend selection for layers {layer_ids} "
+                f"(tail_width={tail_width})"
+            )
 
     def _capture_cuda_graphs(self):
         """Capture the draft worker's own cuda graphs (decode + draft-extend)."""
@@ -1640,6 +1659,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         # Adaptive speculative
         self.adaptive_controller: Optional[AdaptiveController] = None
+        self._skip_final_output_draft_extend_logged = False
         if get_spec().speculative_adaptive and self._hosts_draft:
             self.adaptive_controller = AdaptiveController(
                 self,
@@ -1858,6 +1878,63 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
             return batch_output
 
+    def _can_skip_final_output_draft_extend(
+        self, batch: ScheduleBatch, coordination_plan=None
+    ) -> bool:
+        """Whether draft-extend is unused for an all-final prefill batch.
+
+        Fail closed: every safety condition must be present and true, including
+        the radix-cache state that would otherwise retain the draft KV rows.
+        """
+        if not envs.SGLANG_SPEC_SKIP_FINAL_OUTPUT_DRAFT_EXTEND.get():
+            return False
+        if self._draft_worker is None:
+            return False
+        if batch.forward_mode != ForwardMode.EXTEND:
+            return False
+        if batch.is_extend_in_batch or batch.chunked_req is not None:
+            return False
+        if not batch.reqs:
+            return False
+
+        parallel = get_parallel()
+        if (
+            parallel.pp_size > 1
+            or parallel.attn_dp_enabled
+            or parallel.enable_prefill_cp
+        ):
+            return False
+        if coordination_plan is not None or getattr(
+            batch, "dp_spec_prefill_coordination_applied", False
+        ):
+            return False
+
+        tree_cache = batch.tree_cache
+        cache_disabled = tree_cache is None or bool(
+            getattr(tree_cache, "disable", False)
+        )
+        for req in batch.reqs:
+            if (
+                req.beam_group is not None
+                or req.grammar is not None
+                or req.to_finish is not None
+            ):
+                return False
+            if req.sampling_params.max_new_tokens < 1:
+                return False
+            if not (
+                req.extend_is_final
+                and req.next_output_finishes_by_length()
+                and not req.finished()
+            ):
+                return False
+            if not (
+                cache_disabled
+                or bool(getattr(req, "skip_radix_cache_insert", False))
+            ):
+                return False
+        return True
+
     def _forward_prefill_batch(
         self, batch, on_publish=None, pp_proxy_tensors=None, coordination_plan=None
     ):
@@ -1885,6 +1962,25 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # A rank that does not host the draft (prefill-side PP builds it only on
         # the last stage) forwards the target's proxy tensors and stops here.
         if self._draft_worker is None:
+            return batch_output
+
+        if self._can_skip_final_output_draft_extend(
+            batch, coordination_plan=coordination_plan
+        ):
+            # The requests finish with this target output, so the draft KV and
+            # next-round draft input are unused. Keep the runtime sequence count
+            # and a shape-valid stub for the overlap scheduler's bookkeeping.
+            self._draft_worker.draft_runtime.note_draft_extend()
+            batch_output.next_draft_input = EagleDraftInput(
+                bonus_tokens=batch_output.next_token_ids
+            )
+            self._stub_skipped_draft_extend(batch, batch_output)
+            if not self._skip_final_output_draft_extend_logged:
+                logger.info(
+                    "Skipping draft_extend for a final-output prefill batch "
+                    f"(bs={len(batch.reqs)}); next_draft_input uses a stub"
+                )
+                self._skip_final_output_draft_extend_logged = True
             return batch_output
 
         if coordination_plan is not None:
@@ -2108,8 +2204,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 draft_tp_context(self._draft_worker.parallel_layout),
                 draft_model_scope(),
             ):
-                self._draft_worker.init_attention_backend()
-                self._draft_worker._capture_cuda_graphs()
+                self._draft_worker._in_adaptive_state_build = True
+                try:
+                    self._draft_worker.init_attention_backend()
+                    self._draft_worker._capture_cuda_graphs()
+                finally:
+                    self._draft_worker._in_adaptive_state_build = False
 
             # Build target attention backend and CUDA graph runner
             target_model_runner = self._target_worker.model_runner

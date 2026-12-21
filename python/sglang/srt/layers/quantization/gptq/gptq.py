@@ -389,9 +389,20 @@ class GPTQConfig(_GPTQCheckpointMixin, QuantizationConfig):
             self, layer, prefix=prefix, linear_method_cls=GPTQLinearMethod
         )
 
+    def _supports_triton_w4a16(self) -> bool:
+        return (
+            self.weight_bits == 4
+            and not self.desc_act
+            and self.group_size in {-1, 32, 64, 128, 256}
+        )
+
     def get_linear_scheme(self, layer: torch.nn.Module):
         if is_hip():
             return GPTQTritonLinearScheme(self)
+        if torch.cuda.is_available():
+            major, _ = torch.cuda.get_device_capability()
+            if major < 8 and self._supports_triton_w4a16():
+                return GPTQTritonLinearScheme(self)
         return GPTQLinearScheme(self)
 
     def get_moe_scheme(self, layer: torch.nn.Module):

@@ -15,6 +15,7 @@
 
 import logging
 import math
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -131,6 +132,11 @@ if is_mlu():
 logger = logging.getLogger(__name__)
 
 
+@lru_cache(maxsize=1)
+def _is_sm70_or_older() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() < (7, 5)
+
+
 class SiluAndMul(BaseFusedOp):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -147,6 +153,17 @@ class SiluAndMul(BaseFusedOp):
         return F.silu(x[..., :d]) * x[..., d:]
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_sm70_or_older():
+            # SM70 and older have no specialized fused silu_and_mul path;
+            # use a single fused Triton kernel (one launch, CUDA Graph safe)
+            # instead of the multi-kernel pure-PyTorch fallback.
+            if x.is_cuda:
+                from sglang.kernels.ops.activation.triton_sm70_silu import (
+                    triton_silu_and_mul,
+                )
+
+                return triton_silu_and_mul(x)
+            return self.forward_native(x)
         d = x.shape[-1] // 2
         output_shape = x.shape[:-1] + (d,)
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
@@ -281,6 +298,8 @@ class GeluAndMul(BaseFusedOp):
             return self.forward_native(x)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_sm70_or_older():
+            return self.forward_native(x)
         return self._forward_impl(x)
 
     def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
@@ -352,6 +371,8 @@ class ReLU2(BaseFusedOp):
         return x * x
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_sm70_or_older():
+            return self.forward_native(x)
         return relu2(x)
 
     def forward_hip(self, x: torch.Tensor) -> torch.Tensor:

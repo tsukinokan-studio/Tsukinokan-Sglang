@@ -2,17 +2,21 @@
 the torch implementations are the fallback and the reference."""
 
 import functools
+import logging
 import math
 from typing import Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.utils.device import (
     is_gfx95_supported,
     is_gfx942_supported,
     is_hip,
     is_npu,
 )
+
+logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 
@@ -21,15 +25,47 @@ try:
 except ImportError:
     pass
 
-try:
-    import tilelang
-    from tilelang import language as T
-
-    HAS_TILELANG = True
-except ImportError:
+# TileLang's JIT path is built and validated on SM75+; pre-Turing CUDA
+# devices fall back to the torch reference instead of importing it.
+_cuda_arch = current_arch().cuda
+_is_pre_sm75_cuda = _cuda_arch is not None and not _cuda_arch.is_sm_at_least(7, 5)
+if _is_pre_sm75_cuda:
     tilelang = None
     T = None
     HAS_TILELANG = False
+else:
+    try:
+        import tilelang
+        from tilelang import language as T
+
+        HAS_TILELANG = True
+    except ImportError:
+        tilelang = None
+        T = None
+        HAS_TILELANG = False
+
+# Pre-SM75 CUDA has no TileLang path, and the torch references below score from a
+# materialized [tokens, keys, heads] tensor: decode gathers a full copy of the
+# paged cache and prefill einsums the per-head scores, which together cost a
+# 4.00 GiB allocation during decode CUDA-graph capture at bs=32. Triton lowers to
+# the pre-SM75 fp16 MMAs, so those devices score in registers instead.
+HAS_TRITON_SM70_MQA = False
+_SM70_TRITON_MAX_HEAD_DIM = 0
+triton_qsa_mqa_decode = None
+triton_qsa_mqa_prefill = None
+triton_qsa_mqa_prefill_relative = None
+if _is_pre_sm75_cuda:
+    try:
+        from sglang.srt.layers.attention.qsa.triton_sm70_mqa import (
+            MAX_HEAD_DIM as _SM70_TRITON_MAX_HEAD_DIM,
+            triton_qsa_mqa_decode,
+            triton_qsa_mqa_prefill,
+            triton_qsa_mqa_prefill_relative,
+        )
+
+        HAS_TRITON_SM70_MQA = True
+    except ImportError:
+        pass
 
 
 def _validate_q(q: torch.Tensor) -> None:
@@ -119,6 +155,7 @@ def torch_qsa_mqa_decode(
 # TileLang dtype names of the scoring-kernel operands. The logits stay fp32.
 _TILELANG_DTYPES = {
     torch.bfloat16: "bfloat16",
+    torch.float16: "float16",
     torch.float8_e4m3fn: "float8_e4m3fn",
 }
 
@@ -152,6 +189,9 @@ def _scoring_dtype(q: torch.Tensor, k: torch.Tensor) -> torch.dtype:
                 f"got q={q.dtype} k={k.dtype}"
             )
         return torch.float8_e4m3fn
+    if _is_pre_sm75_cuda:
+        # bf16 MMA needs SM80+; pre-Volta tiles the operands up to fp16.
+        return torch.float16
     return torch.bfloat16
 
 
@@ -824,6 +864,45 @@ def tilelang_qsa_mqa_decode(
     return logits
 
 
+# The pre-SM75 kernels accumulate over fp16 MMA operands (Volta has no bf16 MMA),
+# so only these storage dtypes score on device; fp8 keeps the torch path, whose
+# fp32 einsum the fp8 model contract already relies on.
+_SM70_MQA_DTYPES = (torch.float16, torch.bfloat16)
+
+
+def _sm70_triton_prefill_inputs(q: torch.Tensor, k: torch.Tensor) -> bool:
+    """Validate a packed prefill pair and report whether the Triton path fits it."""
+    _validate_q(q)
+    _validate_k(k)
+    if q.shape[-1] != k.shape[-1]:
+        raise ValueError("QSA query and key head dimensions must match")
+    return (
+        HAS_TRITON_SM70_MQA
+        and q.is_cuda
+        and q.dtype in _SM70_MQA_DTYPES
+        and k.dtype in _SM70_MQA_DTYPES
+        and q.shape[-1] <= _SM70_TRITON_MAX_HEAD_DIM
+    )
+
+
+def _sm70_triton_decode_inputs(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    context_lens: torch.Tensor,
+) -> bool:
+    """Validate decode inputs and report whether the Triton path fits them."""
+    _validate_decode_inputs(q, k_cache, page_table, context_lens)
+    return (
+        HAS_TRITON_SM70_MQA
+        and q.is_cuda
+        and q.dtype in _SM70_MQA_DTYPES
+        and k_cache.dtype in _SM70_MQA_DTYPES
+        and q.shape[-1] <= _SM70_TRITON_MAX_HEAD_DIM
+        and k_cache.shape[1] > 0
+    )
+
+
 def qsa_mqa_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -839,6 +918,25 @@ def qsa_mqa_prefill(
         return qsa_mqa_packed(q, k, row_starts, row_ends)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    if _sm70_triton_prefill_inputs(q, k):
+        if q.dtype == torch.float16:
+            try:
+                from sglang.srt.layers.attention.qsa.tsuki_sm70_qsa_prefill import (
+                    tsuki_sm70_qsa_indexer_prefill_cublas,
+                )
+
+                tsuki_result = tsuki_sm70_qsa_indexer_prefill_cublas(
+                    q, k, row_starts, row_ends, score_scale
+                )
+                logger.info_once(
+                    "QSA MQA prefill runs on the tsuki SM70 cublas path"
+                )
+                return tsuki_result
+            except Exception as exc:
+                logger.warning_once(
+                    f"QSA MQA prefill cublas path fell back to Triton: {exc}"
+                )
+        return triton_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
     return torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
 
 
@@ -853,6 +951,10 @@ def qsa_mqa_prefill_relative(
     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill_relative(
+            q, k, row_starts, row_ends, width, score_scale
+        )
+    if _sm70_triton_prefill_inputs(q, k):
+        return triton_qsa_mqa_prefill_relative(
             q, k, row_starts, row_ends, width, score_scale
         )
     return torch_qsa_mqa_prefill_relative(
@@ -890,6 +992,17 @@ def qsa_mqa_decode(
             rows_per_request=rows_per_request,
             num_query_heads=num_query_heads,
         )
+    if _sm70_triton_decode_inputs(q, k_cache, page_table, context_lens):
+        # rows_per_request and num_query_heads only size TileLang launches.
+        return triton_qsa_mqa_decode(
+            q,
+            k_cache,
+            page_table,
+            context_lens,
+            max_model_len,
+            score_scale,
+            min_scored_len=min_scored_len,
+        )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale
     )
@@ -897,6 +1010,7 @@ def qsa_mqa_decode(
 
 __all__ = [
     "HAS_TILELANG",
+    "HAS_TRITON_SM70_MQA",
     "qsa_mqa_decode",
     "qsa_mqa_prefill",
     "qsa_mqa_prefill_relative",

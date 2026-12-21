@@ -51,6 +51,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
     flashinfer_per_tensor_fp8_supported,
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
+from sglang.srt.layers.quantization.marlin_utils import (
+    tsuki_sm70_marlin_gemm_available,
+    tsuki_sm70_marlin_moe_available,
+)
 from sglang.srt.layers.quantization.marlin_utils_fp4 import (
     apply_fp4_marlin_linear,
     prepare_moe_nvfp4_layer_for_marlin,
@@ -1653,7 +1657,17 @@ class ModelOptFp4Config(ModelOptQuantConfig):
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
-        return [torch.bfloat16, torch.half, torch.float8_e4m3fn]
+        tsuki_dtypes = [torch.bfloat16, torch.half, torch.float8_e4m3fn]
+        if _tsuki_pre_sm80_cuda():
+            # Pre-SM80 devices (Tesla V100) have no BF16 tensor cores and the
+            # standalone tsuki SM70 kernels are FP16-only; mirror auto_round's
+            # pre-SM80 dtype gate.
+            tsuki_dtypes = [
+                tsuki_dtype
+                for tsuki_dtype in tsuki_dtypes
+                if tsuki_dtype is not torch.bfloat16
+            ]
+        return tsuki_dtypes
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -2404,6 +2418,19 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
                 f"NVFP4A16 Marlin requires group_size=16, got {self.quant_config.group_size}."
             )
         layer.quant_config = self.quant_config
+        if _tsuki_pre_sm80_cuda():
+            # SM70 (Tesla V100): the generic Marlin repack is a no-op below
+            # SM80, so the standalone tsuki kernel consumes the raw checkpoint
+            # layout instead. Gate on the kernel probe so the failure is clear.
+            if not tsuki_sm70_marlin_gemm_available():
+                raise ValueError(
+                    "W4A16_NVFP4 on SM70 requires the standalone tsuki SM70 "
+                    "Marlin kernels (tsuki_sm70_marlin_gemm); the generic "
+                    "Marlin path needs SM80+ and cannot serve V100."
+                )
+            layer._tsuki_sm70_nvfp4 = True
+            return
+        layer._tsuki_sm70_nvfp4 = False
         prepare_nvfp4_layer_for_marlin(layer)
 
     def apply(
@@ -2412,6 +2439,8 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_tsuki_sm70_nvfp4", False):
+            return self._apply_tsuki_sm70_nvfp4(layer, x, bias)
         return apply_fp4_marlin_linear(
             input=x,
             weight=layer.weight,
@@ -2422,6 +2451,45 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
             size_k=layer.input_size_per_partition,
             bias=bias,
         )
+
+    def _apply_tsuki_sm70_nvfp4(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """SM70 fast path: dense W4A16 NVFP4 via the standalone tsuki kernel.
+
+        Consumes the raw checkpoint layout (packed uint8 FP4 weights, raw E4M3
+        group scales, FP32 global scale) that process_weights_after_loading
+        deliberately did not repack for Marlin.
+        """
+        from sglang.kernels.ops.quantization.tsuki_sm70_marlin_gemm import (
+            tsuki_sm70_marlin_nvfp4_gemm,
+        )
+
+        tsuki_x = x.reshape(-1, x.shape[-1])
+        if tsuki_x.dtype is not torch.float16:
+            raise RuntimeError(
+                "W4A16_NVFP4 on SM70 requires FP16 activations (V100 has no "
+                "BF16 tensor cores)."
+            )
+        tsuki_out = tsuki_sm70_marlin_nvfp4_gemm(
+            a=tsuki_x,
+            qweight=layer.weight.view(torch.int32),
+            scales_fp8=layer.weight_scale,
+            global_scale=layer.weight_global_scale,
+            group_size=self.quant_config.group_size,
+        )
+        if tsuki_out.shape != (tsuki_x.shape[0], layer.output_size_per_partition):
+            raise RuntimeError(
+                "tsuki SM70 NVFP4 GEMM returned an unexpected shape: "
+                f"{tuple(tsuki_out.shape)}."
+            )
+        tsuki_out = tsuki_out.reshape(x.shape[:-1] + (tsuki_out.shape[-1],))
+        if bias is not None:
+            tsuki_out = tsuki_out + bias
+        return tsuki_out
 
 
 def _input_scale_to_local_experts(
@@ -2473,6 +2541,17 @@ def _compute_gemm1_alphas(
     g1_alphas = (w13_input_scale * gate_scale).to(torch.float32)
     g1_alphas_up = (w13_input_scale * up_scale).to(torch.float32)
     return g1_alphas, g1_alphas_up
+
+
+def _tsuki_pre_sm80_cuda() -> bool:
+    """True on CUDA devices older than SM80 (e.g. Tesla V100, SM70)."""
+    if not is_cuda():
+        return False
+    try:
+        tsuki_major, _tsuki_minor = get_device_capability()
+    except Exception:
+        return False
+    return tsuki_major is not None and tsuki_major < 8
 
 
 def _worker_device_capability() -> Tuple[int, int]:
@@ -2547,10 +2626,28 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
         capability = _worker_device_capability() if is_cuda() else None
+        # SM70 (Tesla V100): the generic Marlin kernels hard-gate on
+        # __CUDA_ARCH__ >= 800, so W4A16 NVFP4 MoE is served by the
+        # standalone tsuki SM70 kernel when it can build.
+        self._tsuki_sm70_moe = (
+            capability == (7, 0)
+            and self.quant_config.is_w4a16
+            and tsuki_sm70_marlin_moe_available()
+        )
+        if (
+            capability == (7, 0)
+            and self.quant_config.is_w4a16
+            and not self._tsuki_sm70_moe
+        ):
+            raise ValueError(
+                "W4A16_NVFP4 MoE on SM70 requires the standalone tsuki SM70 "
+                "Marlin kernels (tsuki_sm70_marlin_moe); the generic Marlin "
+                "path needs SM80+ and cannot serve V100."
+            )
         if capability is not None and (
             moe_runner_backend.is_auto() or moe_runner_backend.is_lora()
         ):
-            use_marlin_fallback = (8, 0) <= capability < (10, 0)
+            use_marlin_fallback = (8, 0) <= capability < (10, 0) or self._tsuki_sm70_moe
         else:
             use_marlin_fallback = moe_runner_backend.is_marlin()
         is_blackwell = (
@@ -2596,6 +2693,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             capability = _worker_device_capability() if is_cuda() else (0, 0)
             backend = MoeRunnerBackend.FLASHINFER_TRTLLM
             if (8, 0) <= capability < (10, 0):
+                backend = MoeRunnerBackend.MARLIN
+            elif getattr(self, "_tsuki_sm70_moe", False):
+                # SM70 (V100): keep the Marlin-family plumbing (weight prep
+                # and quant info), but apply() dispatches to the standalone
+                # tsuki kernel, which serves W4A16 without SM80.
                 backend = MoeRunnerBackend.MARLIN
             elif capability[0] in (11, 12):
                 parallel = get_parallel()
@@ -2972,6 +3074,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
+            if self._tsuki_sm70_moe:
+                self._prepare_moe_nvfp4_layer_for_tsuki_sm70(layer)
+                return
             # Marlin supports only a single shared w1/w3 weight scale, so collapse
             # the gate/up columns to the gate scale here. Other backends keep the
             # raw scale and split the halves later (see _compute_gemm1_alphas).
@@ -3416,6 +3521,202 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             global_num_experts=global_num_experts,
         )
 
+    def _prepare_moe_nvfp4_layer_for_tsuki_sm70(
+        self, layer: torch.nn.Module
+    ) -> None:
+        """SM70 fast-path weight prep for W4A16 NVFP4 MoE.
+
+        The generic Marlin repack (prepare_moe_nvfp4_layer_for_marlin) is a
+        no-op below SM80, so the standalone tsuki kernel consumes the raw
+        checkpoint layout: keep the packed uint8 FP4 weights, decode the E4M3
+        group scales to FP16 once (the SM70 MoE kernel takes FP16 scales), and
+        keep the per-expert global scales as FP32. No Marlin workspace.
+        """
+        if layer.w13_weight.dtype is not torch.uint8 or (
+            layer.w2_weight.dtype is not torch.uint8
+        ):
+            raise RuntimeError(
+                "The tsuki SM70 NVFP4 MoE fast path expects packed uint8 weights."
+            )
+        if layer.w13_weight_scale.dtype is not torch.float8_e4m3fn:
+            raise RuntimeError(
+                "The tsuki SM70 NVFP4 MoE fast path expects float8_e4m3fn "
+                "group scales."
+            )
+        copy_or_rebind_param(
+            layer,
+            "w13_weight_scale",
+            layer.w13_weight_scale.to(torch.float16).contiguous(),
+        )
+        copy_or_rebind_param(
+            layer,
+            "w2_weight_scale",
+            layer.w2_weight_scale.to(torch.float16).contiguous(),
+        )
+        # The kernel takes one FP32 global scale per expert; collapse the
+        # gate/up split exactly like the Marlin path.
+        tsuki_w13_global_scale = layer.w13_weight_scale_2
+        if tsuki_w13_global_scale.dim() == 2 and tsuki_w13_global_scale.shape[1] >= 2:
+            if not torch.allclose(
+                tsuki_w13_global_scale[:, 0], tsuki_w13_global_scale[:, 1]
+            ):
+                logger.warning_once(
+                    "w1_weight_scale_2 must match w3_weight_scale_2. "
+                    "Accuracy may be affected."
+                )
+            tsuki_w13_global_scale = tsuki_w13_global_scale[:, 0]
+        copy_or_rebind_param(
+            layer,
+            "w13_weight_scale_2",
+            tsuki_w13_global_scale.to(torch.float32).reshape(-1).contiguous(),
+        )
+        copy_or_rebind_param(
+            layer,
+            "w2_weight_scale_2",
+            layer.w2_weight_scale_2.to(torch.float32).reshape(-1).contiguous(),
+        )
+        layer.workspace = None
+
+    def _run_tsuki_sm70_nvfp4_moe(
+        self,
+        layer: FusedMoE,
+        dispatch_output: StandardDispatchOutput,
+    ) -> CombineInput:
+        """SM70 fast path: W4A16 NVFP4 MoE via the standalone tsuki kernel.
+
+        Two expert-grouped GEMMs (gate/up, then down) bracket a SiLU gate*up
+        activation; the topk weights multiply the final expert outputs, which
+        are then combined per token. The generic Marlin runner needs SM80+,
+        so on V100 this replaces it entirely.
+        """
+        from sglang.kernels.ops.moe.tsuki_sm70_marlin_moe import (
+            TSUKI_MOE_FORMAT_NVFP4,
+            tsuki_sm70_marlin_moe,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardCombineInput,
+        )
+
+        runner_config = layer.moe_runner_config
+        if runner_config.no_combine or runner_config.apply_router_weight_on_input:
+            raise RuntimeError(
+                "The tsuki SM70 NVFP4 MoE fast path does not support "
+                "no_combine / apply_router_weight_on_input; unset them for "
+                "SM70 serving."
+            )
+        if self.moe_runner_config.activation != "silu":
+            raise NotImplementedError(
+                "The tsuki SM70 NVFP4 MoE fast path supports activation='silu' "
+                f"only, got '{self.moe_runner_config.activation}'."
+            )
+        hidden_states = dispatch_output.hidden_states
+        if hidden_states.dtype is not torch.float16:
+            raise RuntimeError(
+                "W4A16_NVFP4 MoE on SM70 requires FP16 activations (V100 has "
+                "no BF16 tensor cores)."
+            )
+        if (
+            getattr(layer, "w13_bias", None) is not None
+            or getattr(layer, "w2_bias", None) is not None
+        ):
+            raise NotImplementedError(
+                "The tsuki SM70 NVFP4 MoE fast path does not support expert biases."
+            )
+        if (
+            hasattr(layer, "dispatcher")
+            and hasattr(layer.dispatcher, "local_expert_mapping")
+            and layer.dispatcher.local_expert_mapping is not None
+        ):
+            raise NotImplementedError(
+                "The tsuki SM70 NVFP4 MoE fast path does not support expert "
+                "parallelism (local_expert_mapping); run tensor-parallel only."
+            )
+
+        topk_output = dispatch_output.topk_output
+        if not hasattr(topk_output, "topk_weights"):
+            # The fused gate+topk kernel emits packed ids/weights; the Marlin
+            # runner unpacks the same way.
+            from sglang.srt.layers.moe.moe_runner.marlin import (
+                _fused_unpack_packed_topk,
+            )
+            from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+            tsuki_topk_ids, tsuki_topk_weights = _fused_unpack_packed_topk(
+                topk_output.packed_topk_ids
+            )
+            topk_output = StandardTopKOutput(
+                topk_weights=tsuki_topk_weights,
+                topk_ids=tsuki_topk_ids,
+                router_logits=topk_output.router_logits,
+            )
+        tsuki_topk_ids = topk_output.topk_ids.reshape(-1).to(torch.int32)
+        tsuki_topk_weights = topk_output.topk_weights.reshape(-1).to(torch.float32)
+        tsuki_num_pairs = tsuki_topk_ids.numel()
+        tsuki_m = hidden_states.shape[0]
+        if tsuki_m == 0 or tsuki_num_pairs == 0:
+            return StandardCombineInput(
+                hidden_states=torch.zeros(
+                    (tsuki_m, hidden_states.shape[1]),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+            )
+        tsuki_top_k = tsuki_num_pairs // tsuki_m
+        if tsuki_top_k * tsuki_m != tsuki_num_pairs:
+            raise RuntimeError(
+                "tsuki SM70 NVFP4 MoE: topk_ids is not a multiple of the "
+                "token count."
+            )
+
+        tsuki_c13 = tsuki_sm70_marlin_moe(
+            hidden_states,
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            tsuki_topk_ids,
+            weight_format=TSUKI_MOE_FORMAT_NVFP4,
+            group_size=self.quant_config.group_size,
+            top_k=tsuki_top_k,
+            mul_routed_weight=False,
+            global_scale=layer.w13_weight_scale_2,
+            topk_weights=None,
+        )
+        if tsuki_c13 is None:
+            raise RuntimeError(
+                "tsuki SM70 NVFP4 MoE GEMM1 could not serve this invocation; "
+                "check the V100 kernel build (nvcc) and the layer shapes."
+            )
+
+        if runner_config.is_gated:
+            tsuki_gate, tsuki_up = tsuki_c13.split(tsuki_c13.shape[1] // 2, dim=1)
+            tsuki_act = torch.nn.functional.silu(tsuki_gate) * tsuki_up
+        else:
+            tsuki_act = torch.nn.functional.silu(tsuki_c13)
+
+        tsuki_c2 = tsuki_sm70_marlin_moe(
+            tsuki_act,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            tsuki_topk_ids,
+            weight_format=TSUKI_MOE_FORMAT_NVFP4,
+            group_size=self.quant_config.group_size,
+            top_k=tsuki_top_k,
+            mul_routed_weight=True,
+            global_scale=layer.w2_weight_scale_2,
+            topk_weights=tsuki_topk_weights,
+        )
+        if tsuki_c2 is None:
+            raise RuntimeError(
+                "tsuki SM70 NVFP4 MoE GEMM2 could not serve this invocation; "
+                "check the V100 kernel build (nvcc) and the layer shapes."
+            )
+
+        tsuki_out = tsuki_c2.reshape(
+            tsuki_m, tsuki_top_k, hidden_states.shape[1]
+        ).sum(dim=1)
+        if runner_config.routed_scaling_factor is not None:
+            tsuki_out = tsuki_out * runner_config.routed_scaling_factor
+        return StandardCombineInput(hidden_states=tsuki_out.to(hidden_states.dtype))
+
     def apply(
         self,
         layer: FusedMoE,
@@ -3443,6 +3744,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 or self._is_cutedsl_v2_standard
             )
         ), f"{activation=} is unsupported by {moe_runner_backend}"
+
+        if (
+            moe_runner_backend.is_marlin()
+            and getattr(self, "_tsuki_sm70_moe", False)
+        ):
+            return self._run_tsuki_sm70_nvfp4_moe(layer, dispatch_output)
 
         if moe_runner_backend.is_flashinfer_megamoe():
             from sglang.srt.layers.moe.flashinfer_megamoe import (

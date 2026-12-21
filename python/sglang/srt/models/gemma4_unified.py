@@ -61,6 +61,12 @@ from sglang.srt.utils import flatten_nested_list
 logger = logging.getLogger(__name__)
 
 
+def _resolve_model_patch_size(vision_config) -> int:
+    return getattr(vision_config, "model_patch_size", None) or (
+        vision_config.patch_size * getattr(vision_config, "pooling_kernel_size", 1)
+    )
+
+
 class Gemma4UnifiedVisionEmbedder(nn.Module):
     """Encoder-free vision embedder.
 
@@ -73,7 +79,7 @@ class Gemma4UnifiedVisionEmbedder(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        patch_dim = config.model_patch_size**2 * 3  # 48*48*3 = 6912
+        patch_dim = _resolve_model_patch_size(config) ** 2 * 3  # 48*48*3 = 6912
         mm_embed_dim = config.mm_embed_dim
 
         self.patch_ln1 = nn.LayerNorm(patch_dim)
@@ -113,7 +119,11 @@ class Gemma4UnifiedMultimodalEmbedder(nn.Module):
 
     def __init__(self, multimodal_config, text_config):
         super().__init__()
-        self.multimodal_hidden_size = multimodal_config.output_proj_dims
+        self.multimodal_hidden_size = (
+            getattr(multimodal_config, "audio_embed_dim", None)
+            or getattr(multimodal_config, "mm_embed_dim", None)
+            or multimodal_config.output_proj_dims
+        )
         self.text_hidden_size = text_config.hidden_size
         self.embedding_pre_projection_norm = Gemma4RMSNorm(
             self.multimodal_hidden_size,
@@ -144,7 +154,7 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
             return None
         return partial(
             validate_gemma4_vision_inputs,
-            patch_width=3 * hf_config.vision_config.model_patch_size**2,
+            patch_width=3 * _resolve_model_patch_size(hf_config.vision_config) ** 2,
             hidden_size=hf_config.text_config.hidden_size,
             image_dims=(2, 3, 4),
             video_dims=(2, 3, 4),

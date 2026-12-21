@@ -85,4 +85,9 @@ def _gemma4_overrides(server_args: Any, hf_config: Any) -> dict:
                 "Use flashinfer_trtllm as MoE runner backend on "
                 "SM100 for Gemma-4 (modelopt_fp4)"
             )
+    if cfg.ple_offload_embedding is None:
+        # Gemma 4 PLE offload is opt-in: the E2B table (~4.7 GiB fp16) fits a
+        # 16 GiB V100 alongside the KV cache, so unlike Qwen4-Exp it is not
+        # enabled by default. Pass --ple-offload-embedding to enable it.
+        overrides["ple_offload_embedding"] = False
     return overrides

@@ -44,7 +44,7 @@ class ClampPositionOp(BaseFusedOp):
     priority = (KernelBackend.JIT, KernelBackend.TORCH)
     capabilities = {
         KernelBackend.JIT: frozenset(
-            {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
+            {CapabilityRequirement.cuda(min_sm=(7, 5)), CapabilityRequirement.HIP}
         )
     }
 

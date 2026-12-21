@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -66,7 +67,34 @@ def grouped_gemma_rmsnorm(
     Normalized tensor, same shape/dtype as input.
     """
     hidden_size = input.size(-1)
+
+    cuda_arch = current_arch().cuda
+    if cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5):
+        # Pre-SM75 (e.g. V100): one CUDA-Graph-safe Triton launch covers the
+        # whole family (any group_size, `out` or not). The kernel flattens the
+        # rows into num_groups variance groups and picks weight slice
+        # `row % num_groups`, matching this function's exact semantics.
+        from sglang.kernels.ops.layernorm.triton_sm70_rmsnorm import (
+            triton_rmsnorm,
+        )
+
+        if group_size <= 0 or hidden_size % group_size != 0:
+            raise ValueError(
+                f"hidden_size ({hidden_size}) must be divisible by a positive "
+                f"group_size ({group_size})"
+            )
+        num_groups = hidden_size // group_size
+        return triton_rmsnorm(
+            input.reshape(-1, group_size),
+            weight,
+            eps,
+            weight_offset=1.0,
+            out=out,
+            num_groups=num_groups,
+        ).reshape(input.shape)
+
     x = input.reshape(-1, hidden_size)
+
     if out is None:
         out = torch.empty_like(x)
     else:

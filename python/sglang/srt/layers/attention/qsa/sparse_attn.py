@@ -419,7 +419,13 @@ def pack_qsa_prefill_kv(
     k_arg = k.view(torch.uint8) if fp8_sw else k
     v_arg = v.view(torch.uint8) if _needs_sw_fp8_e4m3(v) else v
     heads, dim = k.shape[1:]
-    out_dtype = output_dtype or (torch.bfloat16 if fp8_sw else k.dtype)
+    # SW fp8 decode produces fp32 values; store them in bf16 on SM80+, but
+    # pre-Ampere has no bf16, so the scratch follows the fp16 source keys.
+    out_dtype = output_dtype or (
+        torch.bfloat16
+        if fp8_sw and torch.cuda.get_device_capability()[0] >= 8
+        else k.dtype
+    )
     packed_k = torch.empty((total_k, heads, dim), dtype=out_dtype, device=k.device)
     packed_v = torch.empty((total_k, heads, dim), dtype=out_dtype, device=v.device)
     batch_size = req_indices.numel()
@@ -708,6 +714,57 @@ def _sparse_gqa_decode_combine(
 _DECODE_SPLIT_TARGET_PROGRAMS = 512
 
 
+def _try_tsuki_sm70_qsa_paged_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    req_to_token: torch.Tensor,
+    req_indices: torch.Tensor,
+    indices: torch.Tensor,
+    kv_lens: torch.Tensor,
+    scale: float,
+    num_splits: int,
+    workspace=None,
+):
+    """SM70 CUDA QSA paged decode fast path; ``None`` means Triton fallback.
+
+    Gate: a CUDA device, fp16 q/k/v, head dim 256, and the standalone SM70
+    JIT extension built and usable. Everything else -- fp8 KV, ``D != 256``,
+    non-SM70 devices, a missing toolchain, or a CUDA graph capture in flight
+    with no cached extension -- keeps the Triton path below unchanged.
+    """
+    if (
+        not q.is_cuda
+        or q.dtype != torch.float16
+        or k_cache.dtype != torch.float16
+        or v_cache.dtype != torch.float16
+        or q.shape[-1] != 256
+    ):
+        return None
+    try:
+        from sglang.srt.layers.attention.qsa.tsuki_sm70_qsa_paged_decode import (
+            tsuki_sm70_qsa_paged_decode,
+            tsuki_sm70_qsa_paged_decode_supported,
+        )
+
+        if not tsuki_sm70_qsa_paged_decode_supported(q.device):
+            return None
+        return tsuki_sm70_qsa_paged_decode(
+            q,
+            k_cache,
+            v_cache,
+            req_to_token,
+            req_indices,
+            indices,
+            kv_lens,
+            scale,
+            num_splits=num_splits,
+            workspace=workspace,
+        )
+    except Exception:
+        return None
+
+
 def sparse_gqa_decode_splitk_triton(
     q,
     k_cache,
@@ -726,6 +783,21 @@ def sparse_gqa_decode_splitk_triton(
     reading K/V in place (no packed copy). The row's selection is split into
     ``num_splits`` chunks whose partial softmax results one combine pass merges,
     so a handful of rows still occupy the whole GPU."""
+    tsuki_out = _try_tsuki_sm70_qsa_paged_decode(
+        q,
+        k_cache,
+        v_cache,
+        req_to_token,
+        row_req_pool_indices,
+        indices,
+        seq_lens,
+        scale,
+        num_splits if num_splits is not None else 0,
+        None,
+    )
+    if tsuki_out is not None:
+        return tsuki_out
+
     rows, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -1052,6 +1124,21 @@ def sparse_gqa_paged_decode_triton(
     if num_splits <= 0:
         num_splits = recommended_qsa_triton_num_splits(batch, num_kv_heads, topk)
 
+    tsuki_out = _try_tsuki_sm70_qsa_paged_decode(
+        q,
+        k_cache,
+        v_cache,
+        req_to_token,
+        req_indices,
+        indices,
+        kv_lens,
+        scale,
+        num_splits,
+        workspace,
+    )
+    if tsuki_out is not None:
+        return tsuki_out
+
     fp8_sw = _needs_sw_fp8_e4m3(k_cache)
     k_arg = k_cache.view(torch.uint8) if fp8_sw else k_cache
     v_arg = v_cache.view(torch.uint8) if _needs_sw_fp8_e4m3(v_cache) else v_cache
@@ -1219,6 +1306,40 @@ def sparse_gqa_paged_prefill_triton(
         num_stages=stages,
     )
     return out
+
+
+def tsuki_luna_resolve_qsa_prefill_slots_int64(
+    indices: torch.Tensor,
+    slot_table: torch.Tensor,
+    cu_q: torch.Tensor,
+    max_q: int,
+    total_q: int,
+) -> torch.Tensor:
+    """Resolve logical top-k indices to int64 KV-pool slots for the SM70 HMMA path.
+
+    Mirrors the internal ``_resolve_prefill_slots`` pass of
+    ``sparse_gqa_paged_prefill_triton`` but emits int64 (the SM70 HMMA
+    kernel's slots contract) for ``total_q`` rows. ``-1`` marks padding.
+    """
+    topk = indices.shape[-1]
+    num_entries = cu_q.shape[0] - 1
+    tsuki_luna_slots = torch.empty(
+        (total_q, topk), dtype=torch.int64, device=indices.device
+    )
+    _resolve_prefill_slots[(max_q, num_entries)](
+        indices,
+        tsuki_luna_slots,
+        cu_q,
+        slot_table,
+        slot_table.shape[0],
+        topk,
+        indices.stride(0),
+        tsuki_luna_slots.stride(0),
+        slot_table.stride(0),
+        BLOCK=triton.next_power_of_2(topk),
+        num_warps=4,
+    )
+    return tsuki_luna_slots
 
 
 @triton.jit
@@ -1514,4 +1635,5 @@ __all__ = [
     "sparse_gqa_packed_decode_triton",
     "sparse_gqa_paged_decode_triton",
     "sparse_gqa_paged_prefill_triton",
+    "tsuki_luna_resolve_qsa_prefill_slots_int64",
 ]

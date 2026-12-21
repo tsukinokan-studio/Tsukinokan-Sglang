@@ -227,8 +227,24 @@ class Sampler(nn.Module):
             logprobs_via_logsoftmax_kernel = None
             if self.rl_on_policy_target is not None:
                 # TODO: use more inplace ops to save memory
+                # Match the trainer's logprob dtype: bf16 on Ampere+,
+                # fp16 on pre-SM80 (V100) or fp16 logits, where bf16 is not
+                # supported natively.
+                target_dtype = (
+                    torch.float16
+                    if (
+                        logits.dtype == torch.float16
+                        or (
+                            torch.cuda.is_available()
+                            and torch.cuda.get_device_capability()[0] < 8
+                        )
+                    )
+                    else torch.bfloat16
+                )
                 logits_div_temperature = (
-                    logits.bfloat16().div(sampling_info.temperatures).bfloat16()
+                    logits.to(target_dtype)
+                    .div(sampling_info.temperatures)
+                    .to(target_dtype)
                 )
                 logprobs_via_logsoftmax_kernel = torch.log_softmax(
                     logits_div_temperature, dim=-1
@@ -385,6 +401,13 @@ class Sampler(nn.Module):
                 )
         else:
             backend = get_exec().kernel.sampling_backend
+            if (
+                backend == "flashinfer"
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability() < (7, 5)
+            ):
+                # SM70 (V100) lacks sgl_kernel/FlashInfer sm_75+ sampling cubins.
+                backend = "pytorch"
             if sampling_info.sampling_seeds is not None:
                 # Seeded draws must not depend on the row's batch slot; FlashInfer's seeds do,
                 # the torch sampler's hash of (seed, position) does not.

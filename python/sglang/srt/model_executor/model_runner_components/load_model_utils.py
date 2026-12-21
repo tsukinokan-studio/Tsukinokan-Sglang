@@ -130,17 +130,20 @@ def legacy_gpu_dtype(device: str) -> torch.dtype | None:
 
 
 def maybe_downgrade_dtype_for_legacy_gpu(*, model_config: ModelConfig) -> None:
-    if legacy_gpu_dtype("cuda") is not None:
+    major, minor = torch.cuda.get_device_capability()
+    if major < 8:
+        if major < 7:
+            raise RuntimeError("SGLang only supports sm70 (Volta) and above.")
         logger.info(
-            "Compute capability below sm80. Use float16 due to lack of bfloat16 support."
+            "Compute capability below sm80 (sm%d%d). Use float16 due to lack of bfloat16 support.",
+            major,
+            minor,
         )
 
         # Device-driven, so every runner in the process resolves the same way;
         # the per-runner truth is model_config.dtype, this is the record.
         get_context().override("ModelRunner._sm80_dtype_fallback", dtype="float16")
         model_config.dtype = torch.float16
-        if torch.cuda.get_device_capability()[1] < 5:
-            raise RuntimeError("SGLang only supports sm75 and above.")
 
 
 def maybe_trigger_remote_instance_nccl_send_group(
@@ -386,12 +389,16 @@ def load_model_with_memory_saver(
     if not is_draft_worker:
         architectures = model_config.hf_config.architectures or []
         is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
+        is_gemma4 = any(
+            arch in ("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration")
+            for arch in architectures
+        )
         ple_offload_embedding = get_exec().offload.ple_offload_embedding
-        if ple_offload_embedding and not is_qwen4_exp:
+        if ple_offload_embedding and not (is_qwen4_exp or is_gemma4):
             raise ValueError(
-                "--ple-offload-embedding only supports Qwen4ExpForConditionalGeneration"
+                "--ple-offload-embedding only supports Qwen4Exp and Gemma 4 models"
             )
-        if is_qwen4_exp:
+        if is_qwen4_exp or is_gemma4:
             model_config.hf_text_config.ple_offload_embedding = ple_offload_embedding
             model_config.hf_text_config.ple_offload_backend = (
                 get_exec().offload.ple_offload_backend
@@ -399,6 +406,12 @@ def load_model_with_memory_saver(
             if get_exec().offload.ple_offload_backend != "file":
                 model_config.hf_text_config.ple_offload_dir = (
                     get_exec().offload.ple_offload_dir
+                )
+            elif is_gemma4:
+                raise ValueError(
+                    "--ple-offload-backend file is not supported for Gemma 4 "
+                    "PLE offload (the staging gather reads a pinned host "
+                    "table); use the default 'pinned' backend."
                 )
             else:
                 from sglang.srt.layers.ple_host_table import (

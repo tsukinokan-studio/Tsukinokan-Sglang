@@ -31,7 +31,17 @@ __all__ = [
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
 if _is_cuda:
-    from sgl_kernel import int8_scaled_mm
+    try:
+        from sgl_kernel import int8_scaled_mm
+
+        if not hasattr(torch.ops.sgl_kernel, "int8_scaled_mm"):
+            raise ImportError(
+                "sgl_kernel int8_scaled_mm is not registered on this GPU"
+            )
+    except ImportError:
+        # No AOT sgl_kernel op on this build (e.g. CUDA 12.8 / SM70): use
+        # the pure-Triton fallback with the same contract.
+        int8_scaled_mm = int8_scaled_mm_via_int_mm
 
 
 def _requantize_int8_with_max_scale(

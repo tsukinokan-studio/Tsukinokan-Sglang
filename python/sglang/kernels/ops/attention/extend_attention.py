@@ -155,6 +155,17 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
                     BLOCK_M, BLOCK_N = (64, 64)
                 else:
                     BLOCK_M, BLOCK_N = (32, 64)
+        elif arch.is_sm(7, 0):
+            # Volta (V100, SM70) has 96KB max shared memory per SM.
+            # Keep tiles conservative for head_dim=128/256, and shrink to
+            # (16, 16) for head_dim > 256 (e.g. Gemma 4 global head_dim=512)
+            # where (32, 32) requests 131 KB and exceeds the 98304 B limit.
+            if Lq <= 128 and Lv <= 128:
+                BLOCK_M, BLOCK_N = (64, 32)
+            elif Lq <= 256 and Lv <= 256:
+                BLOCK_M, BLOCK_N = (32, 32)
+            else:
+                BLOCK_M, BLOCK_N = (16, 16)
         else:
             # Older architectures
             BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)

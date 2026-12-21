@@ -44,6 +44,21 @@ class Mamba2StateDType:
     temporal: torch.dtype
 
 
+def _is_pre_sm80_cuda() -> bool:
+    """True on CUDA devices with compute capability < 8.0 (e.g., SM70 V100).
+
+    Defensive: returns False when CUDA is unavailable (CPU-only tests or
+    imports) or the device capability cannot be determined.
+    """
+    if not torch.cuda.is_available():
+        return False
+    try:
+        major, _ = torch.cuda.get_device_capability()
+    except Exception:
+        return False
+    return major < 8
+
+
 def mamba2_state_dtype(config=None) -> Mamba2StateDType:
     """
     Get mamba2 state dtype from config or environment variable.
@@ -66,6 +81,17 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
         "float16": torch.float16,
     }
     conv_dtype = dtype_map.get(envs.SGLANG_MAMBA_CONV_DTYPE.get(), torch.bfloat16)
+
+    # Pre-SM80 fallback: bfloat16 has no native hardware support on GPUs
+    # with compute capability < 8.0 (e.g., Tesla V100 / SM70), so fall back
+    # the conv state dtype to float16 while keeping the ssm state float32.
+    if conv_dtype == torch.bfloat16 and _is_pre_sm80_cuda():
+        logger.warning(
+            "Pre-SM80 CUDA device (compute capability < 8.0) lacks native "
+            "bfloat16 support; falling back Mamba conv dtype from bfloat16 "
+            "to float16 (ssm dtype remains float32)."
+        )
+        conv_dtype = torch.float16
 
     # Get SSM dtype: default -> config -> env var
     ssm_dtype = torch.float32  # Step 1: Default value

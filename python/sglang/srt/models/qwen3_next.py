@@ -1,6 +1,7 @@
 import enum
 import functools
 import logging
+import os
 from typing import Any, Iterable, Optional, Set, Tuple
 
 import torch
@@ -99,6 +100,23 @@ _use_fused_prologue = _use_aiter and is_gfx95_supported()
 # The Triton prologue (qk_gemma_norm_rope) is validated on gfx950 only.
 _use_triton_prologue = _is_hip and is_gfx95_supported()
 _is_amx_available = cpu_has_amx_support()
+
+# Wave 3 SM70 fused-hook gate. Read once at import time so the per-forward
+# hot path carries zero env-lookup overhead. Set
+# SGLANG_ENABLE_TSUKI_SM70_QWEN3NEXT_FUSED=0 to force the native/Triton
+# prologue chain and the module norm forward everywhere; by default the hooks
+# stay enabled but self-disable in the decode regime (M <= 8) so bs=1 decode
+# carries zero extra overhead.
+def _tsuki_env_bool(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on", "y")
+
+
+_tsuki_sm70_qwen3next_fused_enabled = _tsuki_env_bool(
+    "SGLANG_ENABLE_TSUKI_SM70_QWEN3NEXT_FUSED", default=True
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -607,7 +625,40 @@ class Qwen3GatedDeltaNet(nn.Module):
             core_attn_out_pad[: core_attn_out.shape[0], :] = core_attn_out
             core_attn_out = core_attn_out_pad
 
-        core_attn_out = self.norm(core_attn_out, z)
+        # Wave 3 SM70 one-pass fused gated RMSNorm (exact silu gating); falls
+        # back to the module forward on any other device/dtype/shape. Env-gated
+        # and self-disabled in the decode regime (M <= 8) so bs=1 decode
+        # carries zero extra overhead.
+        tsuki_norm_out = None
+        tsuki_norm_weight = getattr(self.norm, "weight", None)
+        tsuki_norm_tokens = core_attn_out.shape[0]
+        tsuki_norm_tokens = core_attn_out.shape[0]
+        if (
+            _tsuki_sm70_qwen3next_fused_enabled
+            and tsuki_norm_tokens > 8
+            and isinstance(self.norm, FusedRMSNormGated)
+            and getattr(self.norm, "activation", None) in ("swish", "silu")
+            and tsuki_norm_weight is not None
+            and core_attn_out.is_cuda
+        ):
+            from sglang.kernels.ops.linear.tsuki_sm70_gdn_kernels import (
+                tsuki_sm70_gdn_rmsnorm_gated_onepass,
+                tsuki_sm70_gdn_rmsnorm_gated_supported,
+            )
+
+            if tsuki_sm70_gdn_rmsnorm_gated_supported(
+                core_attn_out, z, tsuki_norm_weight
+            ):
+                tsuki_norm_out = tsuki_sm70_gdn_rmsnorm_gated_onepass(
+                    core_attn_out,
+                    z,
+                    tsuki_norm_weight,
+                    self.layer_norm_epsilon,
+                )
+        if tsuki_norm_out is not None:
+            core_attn_out = tsuki_norm_out
+        else:
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
 
@@ -929,6 +980,73 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
             gate.reshape(-1, self.q_size),
         )
 
+    def forward_prepare_tsuki(self, positions, qkv):
+        """Wave 3 SM70 fused QK-norm + RoPE prologue; None when unsupported.
+
+        Mirrors the native split so downstream attention and the output gate
+        see exactly the tensor shapes the native prologue produces. Any
+        unsupported device/dtype/shape keeps the existing prologue chain.
+        """
+        if not _tsuki_sm70_qwen3next_fused_enabled:
+            return None
+        # Decode regime (M <= 8): the reshape + .contiguous() copies and the
+        # per-call support check cost more than the fused kernel saves at small
+        # M, and they add per-step host work inside CUDA Graph replay. Keep the
+        # native/Triton prologue chain here with zero extra overhead.
+        if qkv.shape[0] <= 8:
+            return None
+        if not _is_cuda:
+            return None
+        from sglang.kernels.ops.linear.tsuki_sm70_gdn_kernels import (
+            tsuki_sm70_fused_qk_norm_rope,
+            tsuki_sm70_fused_qk_norm_rope_supported,
+        )
+
+        rope = self.rotary_emb
+        if rope.cos_sin_cache.device != qkv.device:
+            rope.cos_sin_cache = rope.cos_sin_cache.to(qkv.device)
+        tsuki_cos_sin_cache = rope.cos_sin_cache
+        tsuki_q_weight = self.q_norm.weight
+        tsuki_k_weight = self.k_norm.weight
+        if self.attn_output_gate:
+            tsuki_q_gate, tsuki_k, tsuki_v = qkv.split(
+                [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
+            )
+            tsuki_orig_shape = tsuki_q_gate.shape[:-1]
+            tsuki_q_gate = tsuki_q_gate.view(*tsuki_orig_shape, self.num_heads, -1)
+            tsuki_q, tsuki_gate = torch.chunk(tsuki_q_gate, 2, dim=-1)
+        else:
+            tsuki_q, tsuki_k, tsuki_v = qkv.split(
+                [self.q_size, self.kv_size, self.kv_size], dim=-1
+            )
+            tsuki_gate = None
+        tsuki_q_3d = tsuki_q.reshape(-1, self.num_heads, self.head_dim).contiguous()
+        tsuki_k_3d = tsuki_k.reshape(-1, self.num_kv_heads, self.head_dim).contiguous()
+        if not tsuki_sm70_fused_qk_norm_rope_supported(
+            tsuki_q_3d,
+            tsuki_k_3d,
+            tsuki_q_weight,
+            tsuki_k_weight,
+            positions,
+            tsuki_cos_sin_cache,
+        ):
+            return None
+        tsuki_q_3d, tsuki_k_3d = tsuki_sm70_fused_qk_norm_rope(
+            tsuki_q_3d,
+            tsuki_k_3d,
+            tsuki_q_weight,
+            tsuki_k_weight,
+            positions,
+            tsuki_cos_sin_cache,
+            self.q_norm.variance_epsilon,
+        )
+        return (
+            tsuki_q_3d.reshape(tsuki_q_3d.shape[0], -1),
+            tsuki_k_3d.reshape(tsuki_k_3d.shape[0], -1),
+            tsuki_v,
+            tsuki_gate,
+        )
+
     def forward_prepare_triton(self, positions, qkv):
         rope = self.rotary_emb
         if rope.cos_sin_cache.device != qkv.device:
@@ -998,6 +1116,10 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
         fused = None
         if _use_fused_prologue and self.attn_output_gate:
             fused = self.forward_prepare_fused(positions, qkv)
+        if fused is None and self.attn_output_gate:
+            # Wave 3 SM70 fused QK-norm + RoPE prologue; returns None when
+            # unavailable so the caller keeps the existing prologue chain.
+            fused = self.forward_prepare_tsuki(positions, qkv)
         if fused is not None:
             q, k, v, gate = fused
         elif self.use_triton_prologue:

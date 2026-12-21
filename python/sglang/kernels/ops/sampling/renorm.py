@@ -3,14 +3,34 @@
 A name is ``None`` where the platform has no kernel for it.
 """
 
+import importlib.util
+
 from sglang._lazy_import import LazyImport
 from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu, is_xpu
 
 if is_cuda():
-    # Resolved on first call: CUDA builds without FlashInfer must still import
-    # this module.
-    top_k_renorm_prob = LazyImport("flashinfer.sampling", "top_k_renorm_probs")
-    top_p_renorm_prob = LazyImport("flashinfer.sampling", "top_p_renorm_probs")
+    if importlib.util.find_spec("flashinfer") is not None:
+        # Resolved on first call: CUDA builds with FlashInfer use its sampling ops.
+        top_k_renorm_prob = LazyImport("flashinfer.sampling", "top_k_renorm_probs")
+        top_p_renorm_prob = LazyImport("flashinfer.sampling", "top_p_renorm_probs")
+    else:
+        # Pre-Ada / FlashInfer-free CUDA builds (e.g. V100 SM70): the
+        # standalone SM70 sampling kernels take precedence over Triton. They
+        # fall back to the Triton implementations internally for anything
+        # their JIT extension cannot serve (no nvcc, build failure, capture,
+        # unsupported operands).
+        from sglang.kernels.ops.sampling.tsuki_sm70_sampling import (
+            tsuki_sm70_top_k_renorm_probs as _tsuki_top_k_renorm,
+        )
+        from sglang.kernels.ops.sampling.tsuki_sm70_sampling import (
+            tsuki_sm70_top_p_renorm_probs as _tsuki_top_p_renorm,
+        )
+
+        def top_k_renorm_prob(probs, maybe_top_k_arr=None, top_k_val=None):
+            return _tsuki_top_k_renorm(probs, maybe_top_k_arr, top_k_val)
+
+        def top_p_renorm_prob(probs, maybe_top_p_arr=None, top_p_val=None):
+            return _tsuki_top_p_renorm(probs, maybe_top_p_arr, top_p_val)
 elif is_hip():
     from sglang.kernels.ops.sampling.renorm_triton import (
         top_k_renorm_probs_triton as top_k_renorm_prob,

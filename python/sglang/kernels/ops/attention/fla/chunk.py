@@ -179,6 +179,7 @@ def chunk_gated_delta_rule(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    needs_h: bool = False,
 ):
     r"""
     Args:
@@ -279,7 +280,7 @@ def chunk_gated_delta_rule(
                 "mapped output requires contiguous inference-only varlen output and device indices"
             )
     assert q.dtype != torch.float32, (
-        "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
+        "ChunkGatedDeltaRuleFunction does not support float32. Use bfloat16 or float16."
     )
     assert len(beta.shape) == 3, (
         "beta must be of shape [B, T, H] if head_first=False, or [B, H, T] otherwise."
@@ -318,6 +319,56 @@ def chunk_gated_delta_rule(
         scale = k.shape[-1] ** -0.5
     if initial_state is not None and not has_packed_slots(initial_state):
         initial_state = initial_state.contiguous()
+    # Wave 3: standalone SM70 (Tesla V100) chunk-prefill fast path. One kernel
+    # launch keeps the [V, K] fp32 recurrent state in per-thread registers, so
+    # no intermediate h/w/u HBM buffers are materialized. Mapped outputs,
+    # track-state snapshots and caller-built chunk tables keep the Triton path.
+    # ``needs_h`` also keeps the Triton path: the standalone kernel never
+    # materializes the per-chunk state ``h``, so a caller that needs ``h`` for
+    # prefix-cache tracking must not take this fast path.
+    if (
+        out is None
+        and output_indices is None
+        and track_state is None
+        and track_chunk_idx is None
+        and chunk_indices is None
+        and chunk_offsets is None
+        and not needs_h
+    ):
+        try:
+            from sglang.kernels.ops.linear.tsuki_sm70_gdn_chunk_prefill import (
+                tsuki_sm70_gdn_chunk_prefill,
+                tsuki_sm70_gdn_chunk_prefill_supported,
+            )
+        except ImportError:
+            pass
+        else:
+            if tsuki_sm70_gdn_chunk_prefill_supported(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state=initial_state,
+                initial_state_indices=initial_state_indices,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                inplace_update=inplace_update,
+            ):
+                o, final_state = tsuki_sm70_gdn_chunk_prefill(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    scale=scale,
+                    initial_state=initial_state,
+                    initial_state_indices=initial_state_indices,
+                    cu_seqlens=cu_seqlens,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                    inplace_update=inplace_update,
+                )
+                return o, None, final_state
     o, h = ChunkGatedDeltaRuleFunction.apply(
         q,
         k,

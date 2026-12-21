@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
@@ -137,6 +138,10 @@ class QSAIndexer(MultiPlatformOp):
 
     def _use_fused_prep(self, tensor: torch.Tensor) -> bool:
         """Whether the fused indexer-prep kernels support this configuration."""
+        cuda_arch = current_arch().cuda
+        if cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5):
+            # The fused prep kernels are built and validated on SM75+.
+            return False
         return (
             not _is_npu
             and tensor.is_cuda
@@ -526,6 +531,7 @@ class QSAIndexer(MultiPlatformOp):
                     torch.zeros_like(chunk_starts),
                     chunk_lengths,
                     topk=self.block_topk,
+                    starts_all_zero=True,
                 )
             else:
                 logits = qsa_mqa_prefill(
@@ -634,7 +640,11 @@ class QSAIndexer(MultiPlatformOp):
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(
-                logits, row_starts, compressed_lengths, topk=self.block_topk
+                logits,
+                row_starts,
+                compressed_lengths,
+                topk=self.block_topk,
+                starts_all_zero=True,
             )
         if defer_expansion:
             return block_indices

@@ -721,6 +721,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             embedding_cls = HiCacheVocabParallelEmbedding
         else:
             embedding_cls = VocabParallelEmbedding
+        ple_dtype = (
+            torch.float16
+            if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8)
+            else torch.bfloat16
+        )
         # Offload only needs this embedding's metadata: build it on meta so the
         # shard is never allocated on the device.
         with torch.device("meta") if offload_embedding else nullcontext():
@@ -730,14 +735,14 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 params_dtype=(
                     torch.float8_e4m3fn
                     if _ple_table_is_fp8(config, quant_config, ngram_prefix)
-                    else torch.bfloat16
+                    else ple_dtype
                 ),
-                output_dtype=torch.bfloat16,
+                output_dtype=ple_dtype,
                 use_attn_tp_group=self.use_attn_tp_ngram,
             )
         # weight_scale stays a real device tensor.
         ngram_embedding.register_buffer(
-            "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
+            "weight_scale", torch.ones(1, dtype=ple_dtype), persistent=True
         )
         if offload_embedding and not get_memory().enable_hi_engram:
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
@@ -999,14 +1004,16 @@ def _gather_ple_embedding_from_pinned_kernel(
         norm_val = norm_bits.to(tl.float32, bitcast=True)
         val = tl.where(exp == 0, sub_val, norm_val)
         val = tl.where((exp == 15) & (mant == 7), float("nan"), val)
-        values = val.to(tl.bfloat16)
+        values = val.to(output_ptr.dtype.element_ty)
     else:
-        bf16_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+        src_ptr = weight_ptr.to(tl.int64).to(
+            tl.pointer_type(output_ptr.dtype.element_ty)
+        )
         values = tl.load(
-            bf16_ptr + local_idx * embedding_dim + offsets,
+            src_ptr + local_idx * embedding_dim + offsets,
             mask=mask,
             other=0.0,
-        ).to(tl.bfloat16)
+        ).to(output_ptr.dtype.element_ty)
     tl.store(
         output_ptr + row_id * embedding_dim + offsets,
         tl.where(in_range, values, 0.0),
@@ -1018,7 +1025,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """Host PLE table (pinned or mmap), gathered directly through UVA on NPU.
 
     The table stays in its checkpoint storage dtype (fp8 with a per-tensor
-    weight_scale for fp8 checkpoints, bf16 otherwise); gathers emit bf16.
+    weight_scale for fp8 checkpoints, otherwise the model's target dtype);
+    gathers emit that target dtype: float16 on pre-SM80 GPUs or for
+    float16 weights, bfloat16 otherwise.
 
     The source weight may be on the meta device; only its metadata is used.
     """
@@ -1054,11 +1063,26 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             raise NotImplementedError(
                 "PLE embedding offload requires an unquantized embedding table"
             )
-        if embedding.weight.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        if embedding.weight.dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float8_e4m3fn,
+        ):
             raise TypeError(
-                "PLE embedding offload requires bfloat16 or fp8 weights, got "
-                f"{embedding.weight.dtype}"
+                "PLE embedding offload requires bfloat16, float16, or fp8 "
+                f"weights, got {embedding.weight.dtype}"
             )
+        self._output_dtype = (
+            torch.float16
+            if (
+                embedding.weight.dtype == torch.float16
+                or (
+                    torch.cuda.is_available()
+                    and torch.cuda.get_device_capability()[0] < 8
+                )
+            )
+            else torch.bfloat16
+        )
         if embedding.num_added_embeddings:
             raise NotImplementedError(
                 "PLE embedding offload does not support added vocabulary rows"
@@ -1123,8 +1147,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             )
         with allocation_context, torch.inference_mode(False):
-            # The gather kernel emits bf16 rows regardless of the table dtype.
-            return torch.empty(shape, dtype=torch.bfloat16, device=device)
+            # The gather kernel emits rows in the target dtype regardless of the table dtype.
+            return torch.empty(shape, dtype=self._output_dtype, device=device)
 
     def gather(
         self, input_ids: torch.Tensor, out: Optional[torch.Tensor] = None
@@ -1138,9 +1162,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                     f"invalid PLE prefetch output shape: {tuple(out.shape)} != "
                     f"{expected_shape}"
                 )
-            if out.dtype != torch.bfloat16 or out.device != input_ids.device:
+            if out.dtype != self._output_dtype or out.device != input_ids.device:
                 raise ValueError(
-                    "PLE prefetch output must be bfloat16 on the id device"
+                    f"PLE prefetch output must be {self._output_dtype} on the id device"
                 )
             output = out
 
@@ -1860,10 +1884,15 @@ class Qwen4ExpLayerExtensionMixin:
                 ple_layer_index=ple_layer_index,
             )
 
+        hc_params_dtype = (
+            torch.float16
+            if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8)
+            else torch.bfloat16
+        )
         hc_config = HyperConnectionConfig(
             hc_count=self.hc_count,
             hidden_size=self.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=hc_params_dtype,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -2352,10 +2381,15 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         )
         if hasattr(self, "norm"):
             delattr(self, "norm")
+        hc_params_dtype = (
+            torch.float16
+            if (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8)
+            else torch.bfloat16
+        )
         hc_config = HyperConnectionConfig(
             hc_count=self.hc_count,
             hidden_size=self.hidden_size,
-            params_dtype=torch.bfloat16,
+            params_dtype=hc_params_dtype,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
@@ -2664,10 +2698,16 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if buffer is None:
             return False
         if buffer.shape != loaded_weight.shape:
-            raise ValueError(
-                f"Shape mismatch for {name}: expected {tuple(buffer.shape)}, "
-                f"got {tuple(loaded_weight.shape)}"
-            )
+            # A 0-D scalar scale () may legitimately load into a (1,)
+            # buffer (e.g., a PLE weight_scale); reshape single-element
+            # weights instead of rejecting the mismatch.
+            if buffer.numel() == 1 and loaded_weight.numel() == 1:
+                loaded_weight = loaded_weight.reshape(buffer.shape)
+            else:
+                raise ValueError(
+                    f"Shape mismatch for {name}: expected {tuple(buffer.shape)}, "
+                    f"got {tuple(loaded_weight.shape)}"
+                )
         buffer.copy_(loaded_weight.to(device=buffer.device, dtype=buffer.dtype))
         loaded_buffers.add(name)
         return True
@@ -3000,9 +3040,29 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     if name.endswith(ignore_suffixes) and name not in params_dict:
                         continue
                     if name.endswith("_scale") and name not in params_dict:
-                        assert abs(loaded_weight.item() - 1.0) < 1e-6, (
-                            f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
-                        )
+                        # The model has no parameter for this scale (e.g., a
+                        # PLE weight_scale on a non-quantized model). A
+                        # neutral 1.0 scale is safe to skip; warn instead of
+                        # failing cryptically when it is not.
+                        if loaded_weight.numel() == 1:
+                            scale_value = loaded_weight.item()
+                            if abs(scale_value - 1.0) >= 1e-6:
+                                logger.warning(
+                                    "Skipping %s with scale %s: the model has "
+                                    "no parameter for it, so a non-1.0 "
+                                    "quantization scale cannot be applied "
+                                    "and may change model behavior.",
+                                    name,
+                                    scale_value,
+                                )
+                        else:
+                            logger.warning(
+                                "Skipping %s with a non-scalar scale (shape "
+                                "%s): the model has no parameter for it, so "
+                                "the scale cannot be applied.",
+                                name,
+                                tuple(loaded_weight.shape),
+                            )
                         continue
                     if name in params_dict:
                         param = params_dict[name]

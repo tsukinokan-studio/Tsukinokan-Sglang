@@ -20,6 +20,11 @@ IS_QUICK_AR_AVAILABLE = _is_hip
 
 try:
     import sgl_kernel.allreduce as _custom_ar
+
+    if not hasattr(torch.ops.sgl_kernel, "init_custom_ar"):
+        raise ImportError(
+            "sgl_kernel allreduce ops are not registered on this GPU"
+        )
 except ImportError as e:
     if _is_cuda or _is_hip:
         logger.warning("Failed to import from custom_ar with %r", e)

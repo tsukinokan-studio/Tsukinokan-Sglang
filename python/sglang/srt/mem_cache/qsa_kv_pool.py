@@ -25,6 +25,10 @@ from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 
 logger = logging.getLogger(__name__)
 
+
+def _is_pre_sm80_cuda() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8
+
 # State layer IDs are serialized as uint32 by the disaggregation protocols.
 # Reserve the value below PLE's request-wide sentinel for QSA's request-wide
 # RoPE ring, which is shared by all full-attention layers.
@@ -35,13 +39,23 @@ def _index_k_bytes(*, kv_heads: int, head_dim: int, dtype: torch.dtype) -> int:
     return kv_heads * head_dim * dtype.itemsize
 
 
-# ``--qsa-indexer-dtype`` choices. The pending key ring stays bf16 regardless.
+# ``--qsa-indexer-dtype`` choices. "auto" and "bfloat16" resolve through
+# ``resolve_qsa_indexer_dtype``, which downcasts to fp16 on pre-SM80 CUDA.
 QSA_INDEXER_DTYPE_CHOICES = ("auto", "bfloat16", "fp8_e4m3")
 
 
 def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
     """Storage dtype of the compressed QSA indexer cache for a CLI value."""
     if name in ("auto", "bfloat16"):
+        # bf16 GEMMs/PTX need SM80+; pre-Ampere scoring falls back to fp16,
+        # consistent with the model_config global bf16 downgrade.
+        if name == "bfloat16" and _is_pre_sm80_cuda():
+            logger.warning(
+                "bfloat16 is unsupported before SM80; downgrading the QSA "
+                "indexer cache to float16"
+            )
+        if _is_pre_sm80_cuda():
+            return torch.float16
         return torch.bfloat16
     if name == "fp8_e4m3":
         return torch.float8_e4m3fn
@@ -74,8 +88,9 @@ class QSATokenToKVPool(HybridLinearKVPool):
     # ``compressed_slot = full_slot // ratio`` needs no ownership bookkeeping;
     # lifecycle rides the full-KV allocator and radix tree.
     # Full slot 0 is the reserved padding slot; compressed slot 0 is the inert dump.
-    # Pending-ring dtype: the raw keys are averaged from here, so it stays bf16.
-    index_state_dtype = torch.bfloat16
+    # Pending-ring dtype. Raw keys average into it, so it stays bf16 on SM80+;
+    # pre-SM80 has no bf16 PTX, so the ring follows the fp16 model dtype.
+    index_state_dtype = torch.bfloat16 if not _is_pre_sm80_cuda() else torch.float16
 
     @classmethod
     def qsa_bytes_per_token(
@@ -166,10 +181,14 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_index_kv_heads = int(qsa_index_kv_heads)
         self.qsa_token_topk = int(qsa_token_topk)
         self.qsa_block_topk = self.qsa_token_topk // self.qsa_compress_ratio
-        if qsa_indexer_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        if qsa_indexer_dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float8_e4m3fn,
+        ):
             raise ValueError(
-                "QSA compressed indexer cache dtype must be bfloat16 or "
-                f"float8_e4m3fn, got {qsa_indexer_dtype}"
+                "QSA compressed indexer cache dtype must be bfloat16, "
+                f"float16, or float8_e4m3fn, got {qsa_indexer_dtype}"
             )
         # Storage dtype of the compressed keys and the index Q (the GEMM operands).
         self.qsa_compressed_dtype = qsa_indexer_dtype

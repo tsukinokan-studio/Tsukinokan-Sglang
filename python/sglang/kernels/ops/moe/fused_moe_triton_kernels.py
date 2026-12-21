@@ -1011,6 +1011,92 @@ def invoke_fused_moe_kernel(
                 f"Expected {num_groups} zero-point groups for K={A.shape[1]} "
                 f"and group_size={group_size}, got {B_zp.shape[2]}"
             )
+        from sglang.kernels.ops.moe.sm70_moe_w4a16_cuda import (
+            SM70_W4A16_MAX_PAIRS,
+            try_launch_sm70_w4a16_moe,
+        )
+
+        # Wave 3 SM70 fast path for pair counts above the W4A16 kernel's
+        # envelope (it serves num_pairs <= SM70_W4A16_MAX_PAIRS): the
+        # expert-grouped Marlin kernel covers SM70_W4A16_MAX_PAIRS <
+        # num_pairs <= TSUKI_SM70_MOE_MAX_PAIRS.  The gate mirrors the W4A16
+        # kernel's refusal list -- no bias / c_sorted / sum-all-reduce /
+        # add-to-output / mask epilogues and a single a_output_slices -- so the
+        # expert kernel is never asked to emulate an epilogue it does not have;
+        # anything declined falls through to Triton.  tsuki_sm70_marlin_moe
+        # returns None (fall through to Triton) when unsupported or unavailable.
+        tsuki_num_pairs = topk_ids.numel()
+        if (
+            use_int4_w4a16
+            and not use_int8_w8a16
+            and tsuki_num_pairs > SM70_W4A16_MAX_PAIRS
+            and bias is None
+            and not c_sorted
+            and not fuse_sum_all_reduce
+            and not fuse_add_to_output
+            and not mask_output
+            and a_output_slices == 1
+        ):
+            from sglang.kernels.ops.moe.tsuki_sm70_marlin_moe import (
+                TSUKI_SM70_MOE_MAX_PAIRS,
+                can_use_tsuki_sm70_marlin_moe,
+                tsuki_sm70_marlin_moe,
+            )
+
+            if tsuki_num_pairs <= TSUKI_SM70_MOE_MAX_PAIRS and (
+                can_use_tsuki_sm70_marlin_moe(
+                    A,
+                    B,
+                    B_scale,
+                    topk_ids,
+                    weight_format="uint4",
+                    group_size=group_size,
+                    top_k=top_k,
+                    mul_routed_weight=mul_routed_weight,
+                    b_zeros=B_zp,
+                    topk_weights=topk_weights,
+                    c=C,
+                )
+            ):
+                tsuki_moe_out = tsuki_sm70_marlin_moe(
+                    A,
+                    B,
+                    B_scale,
+                    topk_ids,
+                    weight_format="uint4",
+                    group_size=group_size,
+                    top_k=top_k,
+                    mul_routed_weight=mul_routed_weight,
+                    b_zeros=B_zp,
+                    topk_weights=topk_weights,
+                    c=C,
+                )
+                if tsuki_moe_out is not None:
+                    return
+
+        if try_launch_sm70_w4a16_moe(
+            A,
+            B,
+            C,
+            B_scale,
+            B_zp,
+            topk_weights,
+            topk_ids,
+            group_size=group_size,
+            top_k=top_k,
+            mul_routed_weight=mul_routed_weight,
+            use_int4_w4a16=use_int4_w4a16,
+            use_int8_w8a16=use_int8_w8a16,
+            block_shape=block_shape,
+            bias=bias,
+            c_sorted=c_sorted,
+            fuse_sum_all_reduce=fuse_sum_all_reduce,
+            fuse_add_to_output=fuse_add_to_output,
+            mask_output=mask_output,
+            a_output_slices=a_output_slices,
+            compute_type=compute_type,
+        ):
+            return
         fused_moe_kernel_gptq_awq[grid](
             A,
             B,

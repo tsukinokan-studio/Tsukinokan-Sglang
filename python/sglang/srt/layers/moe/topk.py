@@ -1323,6 +1323,30 @@ def fused_topk(
             )
         # ===== END TO BE REFACTORED ====
         elif _is_cuda or use_rocm_triton:
+            if (
+                _is_cuda
+                and 1 <= M <= 64
+                and gating_output.dtype == torch.float16
+                and gating_output.shape[1] in (256, 512)
+                and torch.cuda.get_device_capability(gating_output.device) == (7, 0)
+            ):
+                from sglang.kernels.ops.moe.tsuki_sm70_fused_router import (
+                    tsuki_sm70_fused_topk_router,
+                )
+
+                _tsuki_tei = torch.empty(
+                    (M, topk), dtype=torch.int32, device=gating_output.device
+                )
+                if tsuki_sm70_fused_topk_router(
+                    gating_output,
+                    topk_weights,
+                    topk_ids,
+                    _tsuki_tei,
+                    use_sigmoid=False,
+                    renormalize=renormalize,
+                ):
+                    return topk_weights, topk_ids
+
             # Unified Triton router (subsumes the AOT topk_softmax CUDA kernel).
             from sglang.kernels.ops.moe.moe_fused_gate import (
                 moe_fused_gate as _jit_moe_fused_gate,

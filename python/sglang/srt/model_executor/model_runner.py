@@ -1338,7 +1338,7 @@ class ModelRunner:
             if w.dtype in fp8_dtypes and (
                 isinstance(w_scale, (int, float)) or w_scale.numel() == 1
             ):
-                return (w.to(torch.bfloat16) * w_scale).contiguous()
+                return (w.to(self.dtype) * w_scale).contiguous()
             return None
 
         n_prepared = 0

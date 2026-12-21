@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import importlib.util
 import math
 from typing import TYPE_CHECKING
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+
+_HAS_FLASHINFER = importlib.util.find_spec("flashinfer") is not None
 
 if TYPE_CHECKING:
     import torch
@@ -46,6 +49,34 @@ def tree_speculative_sampling_target_only(
     threshold_acc: float = 1.0,
     deterministic: bool = True,
 ) -> None:
+    if not _HAS_FLASHINFER:
+        # Pre-Ada / FlashInfer-free CUDA builds (e.g. V100 SM70): the
+        # standalone SM70 kernel replaces the Triton multi-launch pipeline
+        # with a single fused CTA-per-request launch. It falls back to the
+        # Triton port internally whenever the JIT extension cannot serve the
+        # operands (no nvcc, build failure, capture, unsupported shapes).
+        from sglang.kernels.ops.sampling.tsuki_sm70_sampling import (
+            tsuki_sm70_tree_speculative_sampling_target_only,
+        )
+
+        tsuki_sm70_tree_speculative_sampling_target_only(
+            predicts,
+            accept_index,
+            accept_token_num,
+            candidates,
+            retrive_index,
+            retrive_next_token,
+            retrive_next_sibling,
+            uniform_samples,
+            uniform_samples_for_final_sampling,
+            target_probs,
+            draft_probs,
+            threshold_single=threshold_single,
+            threshold_acc=threshold_acc,
+            deterministic=deterministic,
+        )
+        return
+
     vec_size = math.gcd(4, target_probs.shape[-1])
     module = _jit_sampling_module(vec_size, deterministic)
     module.sample(

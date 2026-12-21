@@ -404,6 +404,17 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     )
 
 
+def _is_pre_sm80() -> bool:
+    """Whether the active CUDA device is below SM80 (e.g. V100 SM70), which
+    lacks native bfloat16 and FlashInfer support. CPU/non-CUDA hosts: False."""
+    try:
+        import torch
+
+        return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8
+    except Exception:
+        return False
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
@@ -460,8 +471,13 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         elif is_mps():
             return "torch_native"
         else:
-            # FlashInfer does not support attention sinks.
-            if get_platform().has_flashinfer and not model_config.has_attention_sinks:
+            # FlashInfer (FA2) requires SM80+ (Ampere); pre-SM80 GPUs (e.g. V100
+            # SM70) use Triton. FlashInfer also does not support attention sinks.
+            if (
+                not _is_pre_sm80()
+                and get_platform().has_flashinfer
+                and not model_config.has_attention_sinks
+            ):
                 if flashinfer_fa2_serves_head_dims(model_config):
                     return "flashinfer"
                 logger.info(

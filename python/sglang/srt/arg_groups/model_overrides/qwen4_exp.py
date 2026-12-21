@@ -53,9 +53,13 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.ple_offload_embedding is None:
         import torch
 
+        # Offload needs an fp16/bf16/fp8 weight; pre-Ampere model_config
+        # downgrades bf16 to fp16, so include fp16 or offload never engages
+        # on SM70.
         overrides["ple_offload_embedding"] = (
             get_platform().is_cuda
-            and model_config_of(server_args).dtype == torch.bfloat16
+            and model_config_of(server_args).dtype
+            in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
         )
 
     text_config = getattr(hf_config, "text_config", hf_config)

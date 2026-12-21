@@ -336,6 +336,231 @@ def use_track_state_snapshot(kernel: LinearAttnKernelBase) -> bool:
     return kernel.supports_track_state_snapshot and is_batch_invariant_mode_enabled()
 
 
+# ---------------------------------------------------------------------------
+# Wave 3: standalone SM70 (Tesla V100) recurrent GDN decode/verify bridge
+# ---------------------------------------------------------------------------
+
+_tsuki_sm70_capability_cache: dict[int, bool] = {}
+
+
+def _tsuki_sm70_is_target_device(device: torch.device) -> bool:
+    """True only on SM70 (Tesla V100 class) devices; cached per device index."""
+    if not is_cuda():
+        return False
+    tsuki_device_index = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    tsuki_known = _tsuki_sm70_capability_cache.get(tsuki_device_index)
+    if tsuki_known is None:
+        try:
+            tsuki_known = (
+                torch.cuda.get_device_capability(tsuki_device_index) == (7, 0)
+            )
+        except Exception:
+            tsuki_known = False
+        _tsuki_sm70_capability_cache[tsuki_device_index] = tsuki_known
+    return tsuki_known
+
+
+# Cached per-device-index outcome of the extension-availability probe, so the
+# hot decode/verify path never re-probes (and never runs the eager gate math)
+# on devices where the standalone kernel can never serve the call.
+_tsuki_gdn_ext_probe_cache: dict[int, bool] = {}
+
+
+def _tsuki_sm70_gdn_ext_ready(device: torch.device) -> bool:
+    """Cheap host-side readiness check for the standalone SM70 GDN kernel.
+
+    True when the ``tsukinokan_sm70_gdn`` extension is already built, or when
+    a build is still worth attempting on this device (SM70 + nvcc). No tensor
+    math is performed here, so callers can skip the eager gate computation
+    before it. A negative result observed during a CUDA Graph capture is not
+    cached (the capture only suppresses the build attempt; the outcome is not
+    definitive).
+    """
+    if not is_cuda():
+        return False
+    tsuki_device_index = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    tsuki_cached = _tsuki_gdn_ext_probe_cache.get(tsuki_device_index)
+    if tsuki_cached is not None:
+        return tsuki_cached
+    try:
+        from sglang.kernels.ops.linear.tsuki_sm70_gdn_kernels import (
+            _ext_or_none,
+            _is_stream_capturing,
+        )
+    except Exception:
+        return False
+    tsuki_capturing = False
+    try:
+        tsuki_capturing = _is_stream_capturing()
+    except Exception:
+        pass
+    try:
+        tsuki_ready = _ext_or_none() is not None
+    except Exception:
+        tsuki_ready = False
+    if tsuki_ready or not tsuki_capturing:
+        _tsuki_gdn_ext_probe_cache[tsuki_device_index] = tsuki_ready
+    return tsuki_ready
+
+
+def _tsuki_luna_gdn_gate_inputs(
+    a: torch.Tensor, b: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Recreate the Triton fused kernel's GDN gating in fp32.
+
+    Mirrors ``fused_sigmoid_gating_delta_rule_update`` with
+    ``softplus_beta=1.0`` / ``softplus_threshold=20.0``:
+    ``g = -exp(A_log) * softplus(a + dt_bias)`` and ``beta = sigmoid(b)``,
+    both flattened to [T, HV] fp32 contiguous.
+    """
+    tsuki_a = a.reshape(-1, a.shape[-1]).to(torch.float32)
+    tsuki_x = tsuki_a + dt_bias.to(torch.float32)
+    tsuki_softplus = torch.where(
+        tsuki_x <= 20.0,
+        torch.log1p(torch.exp(tsuki_x)),
+        tsuki_x,
+    )
+    tsuki_g = -torch.exp(A_log.to(torch.float32)) * tsuki_softplus
+    tsuki_beta = torch.sigmoid(b.reshape(-1, b.shape[-1]).to(torch.float32))
+    return tsuki_g, tsuki_beta
+
+
+def _tsuki_sm70_gdn_decode_verify_attempt(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    scale: Optional[float],
+    use_qk_l2norm_in_kernel: bool = False,
+    has_initial_state: bool = True,
+) -> Optional[torch.Tensor]:
+    """Try the standalone SM70 recurrent decode/verify kernel.
+
+    Returns the updated [T, HV, 128] fp16 output tensor, or None whenever the
+    SM70 path cannot serve the call: a non-CUDA device, a non-SM70 capability,
+    a failed kernel-module import, tensors rejected by
+    ``tsuki_sm70_gdn_decode_verify_supported``, or a None/False kernel result.
+    Callers fall back to the resolved Triton kernel in that case.
+
+    The standalone kernel has no q/k L2-norm step and always reads the
+    committed state, so requests that need in-kernel q/k L2 norm or a zeroed
+    initial state (``has_initial_state=False``) are rejected here and served by
+    the Triton/fallback path instead of producing wrong output.
+    """
+    if use_qk_l2norm_in_kernel or not has_initial_state:
+        return None
+    if not is_cuda() or not q.is_cuda:
+        return None
+    if not _tsuki_sm70_is_target_device(q.device):
+        return None
+    try:
+        from sglang.kernels.ops.linear.tsuki_sm70_gdn_kernels import (
+            tsuki_sm70_gdn_decode_verify,
+            tsuki_sm70_gdn_decode_verify_supported,
+        )
+    except Exception:
+        return None
+    # Skip the eager gate math below (and the tensor prep) before doing it,
+    # on any device where the standalone kernel can never serve the call.
+    if not _tsuki_sm70_gdn_ext_ready(q.device):
+        return None
+
+    # Dispatchers hand [1, T, H, D] q/k/v; the standalone kernel takes [T, H, 128].
+    tsuki_q = (q.squeeze(0) if q.dim() == 4 else q).contiguous()
+    tsuki_k = (k.squeeze(0) if k.dim() == 4 else k).contiguous()
+    tsuki_v = (v.squeeze(0) if v.dim() == 4 else v).contiguous()
+    tsuki_g, tsuki_beta = _tsuki_luna_gdn_gate_inputs(a, b, A_log, dt_bias)
+    tsuki_scale = float(scale) if scale is not None else q.shape[-1] ** -0.5
+    if not tsuki_sm70_gdn_decode_verify_supported(
+        tsuki_q,
+        tsuki_k,
+        tsuki_v,
+        tsuki_g,
+        tsuki_beta,
+        ssm_states,
+        cache_indices,
+        query_start_loc,
+    ):
+        return None
+    tsuki_out = tsuki_sm70_gdn_decode_verify(
+        tsuki_q,
+        tsuki_k,
+        tsuki_v,
+        tsuki_g,
+        tsuki_beta,
+        ssm_states,
+        cache_indices,
+        query_start_loc,
+        tsuki_scale,
+    )
+    if tsuki_out is None or tsuki_out is False:
+        return None
+    return tsuki_out
+
+
+def _tsuki_sm70_decode_from_mixed_qkv(
+    layer: RadixLinearAttention,
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """SM70 decode entry from the packed post-conv QKV tensor.
+
+    Splits the packed projection with the layer's head geometry and hands it
+    to the standalone recurrent kernel. Returns None (fall back to the
+    packed/Triton decode path) on any unsupported device, dtype or geometry.
+    """
+    if not is_cuda():
+        return None
+    if not _tsuki_sm70_is_target_device(mixed_qkv.device):
+        return None
+    if not _tsuki_sm70_gdn_ext_ready(mixed_qkv.device):
+        return None
+    tsuki_qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+    if mixed_qkv.shape[-1] != tsuki_qkv_dim:
+        return None
+    tsuki_batch = mixed_qkv.shape[0]
+    tsuki_q, tsuki_k, tsuki_v = torch.split(
+        mixed_qkv, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
+    )
+    tsuki_q = tsuki_q.contiguous().view(
+        tsuki_batch, layer.num_q_heads, layer.head_q_dim
+    )
+    tsuki_k = tsuki_k.contiguous().view(
+        tsuki_batch, layer.num_k_heads, layer.head_k_dim
+    )
+    tsuki_v = tsuki_v.contiguous().view(
+        tsuki_batch, layer.num_v_heads, layer.head_v_dim
+    )
+    return _tsuki_sm70_gdn_decode_verify_attempt(
+        tsuki_q,
+        tsuki_k,
+        tsuki_v,
+        a,
+        b,
+        layer.A_log,
+        layer.dt_bias,
+        ssm_states,
+        cache_indices,
+        query_start_loc,
+        layer.head_k_dim**-0.5,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+
 class GDNKernelDispatcher:
     """Dispatches GDN kernel calls to the appropriate backend per mode."""
 
@@ -549,6 +774,28 @@ class GDNKernelDispatcher:
         query_start_loc: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
+        # Wave 3 SM70 recurrent kernel first: on SM70 devices the recurrent
+        # state steps through the standalone fp32 decode/verify kernel. Fall
+        # back to the resolved decode kernel (Triton) whenever the SM70 path
+        # cannot serve the batch (non-SM70 device, unsupported tensors, or a
+        # None/False kernel result).
+        tsuki_decode_out = _tsuki_sm70_gdn_decode_verify_attempt(
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            ssm_states,
+            cache_indices,
+            query_start_loc,
+            kwargs.get("scale"),
+            use_qk_l2norm_in_kernel=True,
+        )
+        if tsuki_decode_out is not None:
+            # Match the Triton decode contract: [1, T, HV, V].
+            return tsuki_decode_out.unsqueeze(0)
         return self.decode_kernel.decode(
             q,
             k,
@@ -576,6 +823,32 @@ class GDNKernelDispatcher:
         query_start_loc: torch.Tensor,
         **kwargs,
     ) -> tuple:
+        # The standalone SM70 chunk-prefill kernel does not materialize the
+        # per-chunk state ``h``. When the caller needs ``h`` for prefix-cache
+        # tracking (``needs_track_state``) but no fp32 snapshot buffer was
+        # allocated (``track_state is None``) on an SM70 device, the fast path
+        # must not serve the call; route to the Triton path that returns ``h``.
+        if (
+            kwargs.get("needs_track_state")
+            and kwargs.get("track_state") is None
+            and _tsuki_sm70_is_target_device(q.device)
+        ):
+            from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+
+            return chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=ssm_states,
+                initial_state_indices=cache_indices,
+                cu_seqlens=query_start_loc,
+                head_first=False,
+                use_qk_l2norm_in_kernel=kwargs.get("use_qk_l2norm_in_kernel", True),
+                inplace_update=kwargs.get("inplace_update", True),
+                needs_h=True,
+            )
         return self.extend_kernel.extend(
             q,
             k,
@@ -606,6 +879,39 @@ class GDNKernelDispatcher:
         verify_kernel = self._get_target_verify_kernel(
             kwargs.get("retrieve_parent_token")
         )
+        # Wave 3 SM70 recurrent kernel for plain linear verify: the kernel
+        # steps the whole draft window over the fp32 state with a fixed
+        # reduction order. Tree drafts, the lossless (u, k, g) tuple ring,
+        # per-draft state snapshots and PP stable rows all keep the Triton
+        # verify kernel, because the standalone kernel cannot write those side
+        # buffers; the SM70 path stays dormant until a caller supplies none.
+        tsuki_verify_out = None
+        if (
+            verify_kernel is self.verify_kernel
+            and kwargs.get("retrieve_parent_token") is None
+            and kwargs.get("u_states_buffer") is None
+            and kwargs.get("k_states_buffer") is None
+            and kwargs.get("g_states_buffer") is None
+            and kwargs.get("intermediate_states_buffer") is None
+            and not kwargs.get("stable_rows")
+        ):
+            tsuki_verify_out = _tsuki_sm70_gdn_decode_verify_attempt(
+                q,
+                k,
+                v,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+                kwargs.get("scale"),
+                use_qk_l2norm_in_kernel=True,
+            )
+        if tsuki_verify_out is not None:
+            # Match the Triton target_verify contract: [1, T, HV, V].
+            return tsuki_verify_out.unsqueeze(0)
         return verify_kernel.target_verify(
             A_log=A_log,
             dt_bias=dt_bias,
@@ -1277,6 +1583,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
             )
             return (core_attn_out, z) if return_z else core_attn_out
+
+        # Wave 3 SM70 recurrent kernel fallback when packed Triton is disabled.
+        tsuki_decode_out = None
+        if replayssm_d is None and replayssm_k is None and replayssm_g is None:
+            tsuki_decode_out = _tsuki_sm70_decode_from_mixed_qkv(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+            )
+        if tsuki_decode_out is not None:
+            self._track_mamba_state_decode(
+                forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
+            )
+            return (tsuki_decode_out, z) if return_z else tsuki_decode_out
 
         query, key, value = torch.split(
             mixed_qkv,

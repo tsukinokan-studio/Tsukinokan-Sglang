@@ -61,6 +61,76 @@ class MarlinLinearLayerConfig:
     has_g_idx: bool
 
 
+# ---------------------------------------------------------------------------
+# Tsukinokan / moon-family SM70 (Tesla V100) standalone kernel probes.
+#
+# The generic Marlin CUDA kernels hard-gate on __CUDA_ARCH__ >= 800 (and
+# gptq_marlin_repack is a no-op stub below SM80), so on SM70 the standalone
+# tsuki_sm70_marlin_gemm / tsuki_sm70_marlin_moe modules serve W4A16 and
+# NVFP4A16 instead. These cached probes let callers bypass the capability
+# >= 80 Marlin gates exactly when the standalone kernels can serve the
+# workload; every failure mode returns False so fallbacks stay unchanged.
+# ---------------------------------------------------------------------------
+
+_tsuki_sm70_gemm_support: Optional[bool] = None
+_tsuki_sm70_moe_support: Optional[bool] = None
+
+
+def _tsuki_sm70_capability() -> bool:
+    """True when this worker's current CUDA device reports capability 7.0."""
+    if not _is_cuda:
+        return False
+    try:
+        tsuki_major, tsuki_minor = get_device_capability()
+    except Exception:
+        return False
+    return tsuki_major == 7 and tsuki_minor == 0
+
+
+def tsuki_sm70_marlin_gemm_available() -> bool:
+    """Whether the standalone SM70 W4A16/NVFP4A16 dense GEMM can run here.
+
+    Builds the extension once (lazily, outside graph capture) and caches the
+    outcome so SM70 callers never re-probe the SM80+ Marlin path.
+    """
+    global _tsuki_sm70_gemm_support
+    if _tsuki_sm70_gemm_support is None:
+        if _tsuki_sm70_capability():
+            try:
+                from sglang.kernels.ops.quantization.tsuki_sm70_marlin_gemm import (
+                    warmup_tsuki_sm70_marlin,
+                )
+
+                _tsuki_sm70_gemm_support = bool(warmup_tsuki_sm70_marlin())
+            except Exception:
+                _tsuki_sm70_gemm_support = False
+        else:
+            _tsuki_sm70_gemm_support = False
+    return _tsuki_sm70_gemm_support
+
+
+def tsuki_sm70_marlin_moe_available() -> bool:
+    """Whether the standalone SM70 expert-grouped MoE GEMM can run here.
+
+    Builds the extension once (lazily, outside graph capture) and caches the
+    outcome so SM70 callers never re-probe the SM80+ Marlin path.
+    """
+    global _tsuki_sm70_moe_support
+    if _tsuki_sm70_moe_support is None:
+        if _tsuki_sm70_capability():
+            try:
+                from sglang.kernels.ops.moe.tsuki_sm70_marlin_moe import (
+                    warmup_tsuki_sm70_marlin_moe,
+                )
+
+                _tsuki_sm70_moe_support = bool(warmup_tsuki_sm70_marlin_moe())
+            except Exception:
+                _tsuki_sm70_moe_support = False
+        else:
+            _tsuki_sm70_moe_support = False
+    return _tsuki_sm70_moe_support
+
+
 # For binary size and compile time, we don't support the same types for with and
 #  without runtime zero-point. We support common cases, i.e. AWQ and GPTQ.
 #  TODO: we may want to move this into the C++ so its closer to the actual impl

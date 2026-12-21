@@ -271,12 +271,23 @@ def _get_quantization_config(
                 assert 0 <= minor < 10
                 capability = major * 10 + minor
                 if capability < quant_config.get_min_capability():
-                    raise ValueError(
-                        f"The quantization method {model_config.quantization} "
-                        "is not supported for the current GPU. "
-                        f"Minimum capability: {quant_config.get_min_capability()}. "
-                        f"Current capability: {capability}."
+                    # SM70 (Tesla V100) W4A16_NVFP4 is served by the
+                    # standalone tsuki SM70 Marlin kernels even though the
+                    # generic Marlin path requires SM80+. Do not lower the
+                    # config minimum wholesale: W4A4 NVFP4 genuinely needs
+                    # SM80+/SM100+ and would fail later with a worse message.
+                    tsuki_sm70_w4a16 = (
+                        capability == 70
+                        and quant_config.get_name() == "modelopt_fp4"
+                        and getattr(quant_config, "is_w4a16", False)
                     )
+                    if not tsuki_sm70_w4a16:
+                        raise ValueError(
+                            f"The quantization method {model_config.quantization} "
+                            "is not supported for the current GPU. "
+                            f"Minimum capability: {quant_config.get_min_capability()}. "
+                            f"Current capability: {capability}."
+                        )
         supported_dtypes = quant_config.get_supported_act_dtypes()
         if model_config.dtype not in supported_dtypes:
             raise ValueError(

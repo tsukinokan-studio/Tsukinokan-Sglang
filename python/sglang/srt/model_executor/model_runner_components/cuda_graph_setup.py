@@ -464,6 +464,92 @@ def capture_cuda_graphs(
     if not defer_distributed_setup:
         refresh_deep_gemm_layout_memory_budget(model_runner)
 
+    if current_platform.is_cuda and torch.cuda.is_available():
+        if torch.cuda.get_device_capability() == (7, 0):
+            import importlib
+
+            # Each SM70 warmup is isolated: a failure in one (import or launch)
+            # is logged and the remaining warmups still run, instead of a single
+            # try/except swallowing every step.
+            sm70_warmups = (
+                (
+                    "w4a16_cuda",
+                    "sglang.kernels.ops.quantization.sm70_w4a16_cuda",
+                    "warmup_sm70_w4a16_cuda",
+                ),
+                (
+                    "w4a16_ext",
+                    "sglang.kernels.ops.moe.sm70_moe_w4a16_cuda",
+                    "warmup_sm70_w4a16_ext",
+                ),
+                (
+                    "qsa_prefill",
+                    "sglang.srt.layers.attention.qsa.tsuki_sm70_qsa_prefill",
+                    "warmup_tsuki_sm70_qsa_prefill",
+                ),
+                (
+                    "router",
+                    "sglang.kernels.ops.moe.tsuki_sm70_fused_router",
+                    "warmup_tsuki_sm70_router",
+                ),
+                (
+                    "gdn",
+                    "sglang.kernels.ops.linear.tsuki_sm70_gdn_kernels",
+                    "warmup_tsuki_sm70_gdn",
+                ),
+                (
+                    "gdn_chunk_prefill",
+                    "sglang.kernels.ops.linear.tsuki_sm70_gdn_chunk_prefill",
+                    "warmup_tsuki_sm70_gdn_chunk_prefill",
+                ),
+                (
+                    "sampling",
+                    "sglang.kernels.ops.sampling.tsuki_sm70_sampling",
+                    "warmup_tsuki_sm70_sampling",
+                ),
+                (
+                    "qsa_paged_decode",
+                    "sglang.srt.layers.attention.qsa.tsuki_sm70_qsa_paged_decode",
+                    "warmup_tsuki_sm70_qsa_paged_decode",
+                ),
+                (
+                    "qsa_sparse",
+                    "sglang.srt.layers.attention.qsa.tsuki_sm70_qsa_sparse_hmma",
+                    "warmup_tsuki_sm70_qsa_sparse",
+                ),
+                (
+                    "marlin_moe",
+                    "sglang.kernels.ops.moe.tsuki_sm70_marlin_moe",
+                    "warmup_tsuki_sm70_marlin_moe",
+                ),
+            )
+            sm70_warmups_succeeded = 0
+            for sm70_warmup_name, sm70_warmup_module, sm70_warmup_func in sm70_warmups:
+                try:
+                    sm70_warmup_ok = getattr(
+                        importlib.import_module(sm70_warmup_module), sm70_warmup_func
+                    )()
+                    if sm70_warmup_ok is not False:
+                        sm70_warmups_succeeded += 1
+                    else:
+                        logger.warning(
+                            "SM70 warmup %s returned False", sm70_warmup_name
+                        )
+                except Exception as exc:
+                    logger.warning("SM70 warmup %s failed: %s", sm70_warmup_name, exc)
+            if sm70_warmups_succeeded < len(sm70_warmups):
+                logger.warning(
+                    "SM70 warmup summary: %d/%d succeeded",
+                    sm70_warmups_succeeded,
+                    len(sm70_warmups),
+                )
+            else:
+                logger.info(
+                    "SM70 warmup summary: %d/%d succeeded",
+                    sm70_warmups_succeeded,
+                    len(sm70_warmups),
+                )
+
     # cuda-graph capture: prefill before decode, so both coalesce onto the
     # eager buffer allocated above. (capture_prefill_graph routes prefill
     # to the eager runner when the prefill graph is disabled.)

@@ -373,6 +373,11 @@ class Envs:
     SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB = EnvFloat(8.0)
     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
+    # Gemma 4 PLE offload: token capacity of the static GPU staging buffer and
+    # of the two pinned host slots the CPU gather writes into. Sized for the
+    # largest single forward (chunked prefill chunk / decode batch); larger
+    # eager steps fall back to a temporary buffer.
+    SGLANG_GEMMA4_PLE_STAGING_TOKENS = EnvInt(8192)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
     # Copy rank-local MoE slices into independent CPU storage before H2D when
@@ -2081,6 +2086,12 @@ class Envs:
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).
     SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND = EnvBool(False)
+    # A/B: skip the draft-extend pass only when every prefill row is already at
+    # its final output token and no radix row can retain that draft KV.
+    SGLANG_SPEC_SKIP_FINAL_OUTPUT_DRAFT_EXTEND = EnvBool(False)
+    # A/B: allow QSA MTP index sharing for the initial adaptive runtime state
+    # only when it registers steps > 1; rebuilt adaptive states stay disabled.
+    SGLANG_SPEC_ADAPTIVE_ENABLE_QSA_INDEX_SHARE = EnvBool(False)
     # Which speculative decisions rank 0 broadcasts to its TP group. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".

@@ -30,6 +30,7 @@ def qsa_fast_topk(
     row_starts: torch.Tensor,
     row_ends: torch.Tensor,
     topk: int,
+    starts_all_zero: Optional[bool] = None,
 ) -> torch.Tensor:
     """Select compressed blocks with platform kernels or a Torch reference.
 
@@ -60,24 +61,56 @@ def qsa_fast_topk(
                 dsa_graph_safe=True,
                 row_starts=starts,
             )
-        if topk == 512:
-            # Prefer the JIT kernel: it ships with the sglang python package,
-            # so top-k 512 works regardless of the installed sgl_kernel version.
-            from sglang.kernels.ops.attention.fast_topk import fast_topk
+        # Wave 2 SM70 lexicographic Top-K: exact deterministic selection for
+        # the QSA prefill shape where every row starts at block 0. Falls back
+        # to the generic CUDA/JIT path below when the extension is unavailable
+        # or the invocation is unsupported. ``starts_all_zero`` lets a caller
+        # that already knows the answer on the host skip the device reduction:
+        # ``True``/``False`` short-circuit it, ``None`` keeps the original
+        # ``torch.all(starts == 0)`` check.
+        if (
+            starts_all_zero is not False
+            and torch.cuda.get_device_capability(logits.device) == (7, 0)
+            and (
+                starts_all_zero
+                if starts_all_zero is not None
+                else bool(torch.all(starts == 0))
+            )
+        ):
+            from sglang.srt.layers.attention.qsa.tsuki_sm70_qsa_prefill import (
+                tsuki_sm70_lexicographic_topk,
+                tsuki_sm70_qsa_topk_supported,
+            )
 
-            return fast_topk(logits, lengths, topk=512, row_starts=starts)
+            if tsuki_sm70_qsa_topk_supported():
+                try:
+                    tsuki_topk_result = tsuki_sm70_lexicographic_topk(
+                        logits, lengths, topk
+                    )
+                except (RuntimeError, ValueError):
+                    tsuki_topk_result = None
+                if tsuki_topk_result is not None:
+                    return tsuki_topk_result
 
+        # The JIT fast_topk ships with the sglang python package and carries a
+        # torch.topk reference under SM75, so any k it supports works without
+        # the AOT sgl_kernel binary.
+        from sglang.kernels.ops.attention.fast_topk import (
+            _FAST_TOPK_SUPPORTED_K,
+            fast_topk,
+        )
+
+        if topk in _FAST_TOPK_SUPPORTED_K:
+            return fast_topk(logits, lengths, topk=topk, row_starts=starts)
         from sgl_kernel import top_k as top_k_module
 
         supported_topk = getattr(top_k_module, "_FAST_TOPK_SUPPORTED_K", (2048,))
-        if topk in supported_topk:
-            return top_k_module.fast_topk_v2(
-                logits, lengths, topk=topk, row_starts=starts
+        if topk not in supported_topk:
+            raise ValueError(
+                f"QSA top-k {topk} is unsupported by sgl_kernel; "
+                f"supported values are {supported_topk}"
             )
-        raise ValueError(
-            f"QSA top-k {topk} is unsupported by sgl_kernel; "
-            f"supported values are {supported_topk}"
-        )
+        return top_k_module.fast_topk_v2(logits, lengths, topk=topk, row_starts=starts)
 
     # CPU/reference path mirrors the CUDA operator's fixed-width, relative output.
     output = torch.full(

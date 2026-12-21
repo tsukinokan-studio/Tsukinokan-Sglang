@@ -32,13 +32,14 @@ from sglang.srt.layers.quantization.marlin_utils import (
     marlin_repeat_scales_on_all_ranks,
     marlin_sort_g_idx,
     marlin_zero_points,
+    tsuki_sm70_marlin_gemm_available,
 )
 from sglang.srt.layers.quantization.utils import (
     get_scalar_types,
     replace_parameter,
     unpack_cols,
 )
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import get_device_capability, is_cuda
 
 _is_cuda = is_cuda()
 
@@ -69,6 +70,40 @@ MARLIN_TILE_N = 64
 # width that is only 64-aligned leaves (128, 64) as the usable config.
 MARLIN_GEMM_THREAD_K = 64
 MARLIN_GEMM_THREAD_N = 128
+
+
+def _tsuki_sm70_w4a16_device() -> bool:
+    """True when this worker is an SM70 (Tesla V100) CUDA device."""
+    if not _is_cuda:
+        return False
+    try:
+        tsuki_major, tsuki_minor = get_device_capability()
+    except Exception:
+        return False
+    return tsuki_major == 7 and tsuki_minor == 0
+
+
+def _tsuki_convert_packing_to_exllama(packed: torch.Tensor) -> torch.Tensor:
+    """Repack compressed-tensors int4 words into the ExLlama layout.
+
+    The checkpoint stores value k of a row at bits 4 * (k % 8) of word k // 8
+    (LSB-first sequential). The tsuki SM70 kernel's FORMAT 0 reads logical
+    value j from bit (j >> 1) * 4 + (j & 1) * 16 instead, i.e. slot s of the
+    converted word holds checkpoint value [0, 2, 4, 6, 1, 3, 5, 7][s]. This is
+    a one-time load-time conversion; the kernel then streams the words with no
+    per-call repack.
+    """
+    tsuki_shifts = torch.tensor(
+        [0, 4, 8, 12, 16, 20, 24, 28], dtype=torch.int32, device=packed.device
+    )
+    tsuki_nibbles = (packed.unsqueeze(-1) >> tsuki_shifts) & 0xF
+    tsuki_perm = torch.tensor(
+        [0, 2, 4, 6, 1, 3, 5, 7], dtype=torch.long, device=packed.device
+    )
+    tsuki_out_nibbles = tsuki_nibbles[..., tsuki_perm]
+    return (tsuki_out_nibbles << tsuki_shifts.unsqueeze(0)).sum(
+        dim=-1, dtype=torch.int32
+    )
 
 
 def _check_marlin_supports_padded_shape(
@@ -140,6 +175,11 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
+        # SM70 (Tesla V100): the standalone tsuki SM70 W4A16 kernel serves
+        # 4-bit W4A16 without Marlin (the generic Marlin path needs
+        # __CUDA_ARCH__ >= 800). Everything else stays Ampere+.
+        if tsuki_sm70_marlin_gemm_available():
+            return 70
         # ampere and up
         return 80
 
@@ -288,6 +328,86 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
         weight = (codes - (1 << (num_bits - 1))).to(scale.dtype)
         return weight * scale.repeat_interleave(group_size, dim=1)
 
+    def _is_tsuki_sm70_w4a16(self) -> bool:
+        """True when this 4-bit W4A16 layer can run on the standalone SM70 kernel."""
+        return (
+            _tsuki_sm70_w4a16_device()
+            and self.pack_factor == 8
+            and not self.has_g_idx
+            and tsuki_sm70_marlin_gemm_available()
+        )
+
+    def _prepare_w4a16_for_tsuki_sm70(
+        self, layer: torch.nn.Module, c: MarlinLinearLayerConfig
+    ) -> None:
+        """SM70 fast-path weight prep for W4A16 (Q4 QAT).
+
+        The generic Marlin repack is a no-op below SM80, so the standalone
+        tsuki kernel consumes the checkpoint layout directly: convert the
+        packed int32 weights once from the compressed-tensors sequential nibble
+        order to the ExLlama order the kernel reads, keep the FP16 group scales,
+        and store no Marlin workspace.
+        """
+        if not self.symmetric:
+            raise NotImplementedError(
+                "compressed-tensors W4A16 on SM70 (tsuki standalone kernel) "
+                "supports symmetric 4-bit quantization only; this checkpoint "
+                "carries a weight zero-point."
+            )
+        tsuki_weight = layer.weight_packed.data
+        if tsuki_weight.dtype is not torch.int32:
+            raise RuntimeError(
+                "The tsuki SM70 W4A16 fast path expects int32 packed weights."
+            )
+        layer.weight_packed.data = _tsuki_convert_packing_to_exllama(
+            tsuki_weight
+        ).contiguous()
+        tsuki_scales = layer.weight_scale.data
+        if tsuki_scales.dtype is not torch.float16:
+            raise RuntimeError(
+                "The tsuki SM70 W4A16 fast path expects FP16 group scales; "
+                f"got {tsuki_scales.dtype}."
+            )
+        layer._tsuki_sm70_w4a16 = True
+
+    def _apply_w4a16_tsuki_sm70(
+        self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        """SM70 fast path: dense W4A16 via the standalone tsuki kernel."""
+        from sglang.kernels.ops.quantization.tsuki_sm70_marlin_gemm import (
+            tsuki_sm70_marlin_gemm,
+        )
+
+        c = self.kernel_config
+        tsuki_x = x.reshape(-1, x.shape[-1])
+        if tsuki_x.dtype is not torch.float16:
+            raise RuntimeError(
+                "compressed-tensors W4A16 on SM70 requires FP16 activations "
+                "(V100 has no BF16 tensor cores)."
+            )
+        # Channelwise checkpoints store one scale per row over the full K; the
+        # tsuki kernel takes the effective per-rank group size.
+        tsuki_group_size = (
+            c.group_size if c.group_size != -1 else c.partition_weight_shape[0]
+        )
+        tsuki_out = tsuki_sm70_marlin_gemm(
+            a=tsuki_x,
+            qweight=layer.weight_packed.data,
+            scales=layer.weight_scale.data,
+            group_size=tsuki_group_size,
+            qzeros=None,
+            zp_bias=8,
+        )
+        if tsuki_out.shape != (tsuki_x.shape[0], c.partition_weight_shape[1]):
+            raise RuntimeError(
+                "tsuki SM70 W4A16 GEMM returned an unexpected shape: "
+                f"{tuple(tsuki_out.shape)}."
+            )
+        tsuki_out = tsuki_out.reshape(x.shape[:-1] + (tsuki_out.shape[-1],))
+        if bias is not None:
+            tsuki_out = tsuki_out + bias
+        return tsuki_out
+
     # Checkpoints are serialized in compressed-tensors format, which is
     # different from the format the kernel may want. Handle repacking here.
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -301,6 +421,10 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
 
         device = getattr(layer, self.w_q_name).device
         c = self.kernel_config
+
+        if self._is_tsuki_sm70_w4a16():
+            self._prepare_w4a16_for_tsuki_sm70(layer, c)
+            return
 
         size_n = c.partition_weight_shape[1]
         size_n_padded = -(-size_n // MARLIN_TILE_N) * MARLIN_TILE_N
@@ -401,6 +525,8 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
 
     def apply_weights(self, layer: torch.nn.Module, x: torch.Tensor,
                       bias: Optional[torch.Tensor]) -> torch.Tensor:
+        if getattr(layer, "_tsuki_sm70_w4a16", False):
+            return self._apply_w4a16_tsuki_sm70(layer, x, bias)
         c = self.kernel_config
 
         def _get_weight_params(
