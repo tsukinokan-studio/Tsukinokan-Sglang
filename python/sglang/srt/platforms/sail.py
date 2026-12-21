@@ -16,16 +16,41 @@ from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 _ZW_TAG = "ZW"
 
 
+def _get_device_name_without_cuda_init() -> str | None:
+    """Return device 0's name via NVML so torch.cuda stays uninitialized."""
+    try:
+        import pynvml
+
+        getter = getattr(torch.cuda, "_get_nvml_device_index", None)
+        if getter is None:
+            return None
+        idx = getter(0)
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
+            name = pynvml.nvmlDeviceGetName(handle)
+        finally:
+            pynvml.nvmlShutdown()
+        if isinstance(name, bytes):
+            name = name.decode("utf-8", errors="ignore")
+        return str(name)
+    except Exception:
+        return None
+
+
 @lru_cache(maxsize=1)
 def is_sail_available() -> bool:
     """Return True when the local device is a T-HEAD SAIL (device name holds "ZW")."""
-    # A HIP build can answer availability without a context. Asking for its
-    # device name here would initialize GPU 0 in every importing process.
-    return (
-        torch.version.hip is None
-        and torch.cuda.is_available()
-        and _ZW_TAG in torch.cuda.get_device_name()
-    )
+    # A HIP build can answer availability without a context, and on CUDA querying
+    # torch.cuda.get_device_name() initializes a ~368 MiB GPU 0 context in every
+    # importing process (including launch_server). Prefer NVML first.
+    if torch.version.hip is not None or not torch.cuda.is_available():
+        return False
+    if not torch.cuda.is_initialized():
+        name = _get_device_name_without_cuda_init()
+        if name is not None:
+            return _ZW_TAG in name
+    return _ZW_TAG in torch.cuda.get_device_name()
 
 
 class SailDeviceMixin(CudaDeviceMixin):

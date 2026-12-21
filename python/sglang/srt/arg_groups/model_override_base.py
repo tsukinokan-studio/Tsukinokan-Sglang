@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.device import is_mps
+from sglang.srt.utils.device import get_device_sm, is_mps
 
 logger = logging.getLogger(__name__)
 
@@ -408,9 +408,8 @@ def _is_pre_sm80() -> bool:
     """Whether the active CUDA device is below SM80 (e.g. V100 SM70), which
     lacks native bfloat16 and FlashInfer support. CPU/non-CUDA hosts: False."""
     try:
-        import torch
-
-        return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8
+        sm = get_device_sm()
+        return 0 < sm < 80
     except Exception:
         return False
 
