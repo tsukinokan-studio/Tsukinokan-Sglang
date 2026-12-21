@@ -117,7 +117,9 @@ _SIG_CHUNK_PREFILL = """std::vector<torch::Tensor> tsuki_sm70_gdn_chunk_prefill_
     c10::optional<torch::Tensor> cu_seqlens,
     double scale,
     bool use_qk_l2norm_in_kernel,
-    bool inplace_update)"""
+    bool inplace_update,
+    c10::optional<torch::Tensor> track_state,
+    c10::optional<torch::Tensor> track_chunk_idx)"""
 
 _CUDA_KERNEL_SOURCE = r"""
 #include <torch/extension.h>
@@ -285,6 +287,10 @@ __global__ void tsuki_luna_moon_gdn_chunk_prefill_kernel(
     const int32_t* __restrict__ cu_i32,         // [N + 1] or null
     const int64_t* __restrict__ cu_i64,         // [N + 1] or null
     scalar_t* __restrict__ output,        // [B, T, Hv, V]
+    float* __restrict__ track_state,      // [N, Hv, V, K] fp32 snapshot or null
+    const int32_t* __restrict__ track_chunk_i32,  // [N] chunk idx or null
+    const int64_t* __restrict__ track_chunk_i64,  // [N] chunk idx or null
+    int64_t track_slot_stride,            // elements per sequence in track_state
     int tokens,
     int q_heads,
     int v_heads,
@@ -342,7 +348,34 @@ __global__ void tsuki_luna_moon_gdn_chunk_prefill_kernel(
     }
   }
 
+  int64_t track_token = -1;
+  if (track_state != nullptr &&
+      (track_chunk_i32 != nullptr || track_chunk_i64 != nullptr)) {
+    const int64_t tc =
+        tsuki_luna_load_index(track_chunk_i32, track_chunk_i64, n);
+    if (tc >= 0) {
+      // Match chunk_delta_h: store state BEFORE processing chunk `tc` (64 tok/chunk).
+      track_token = static_cast<int64_t>(seq_start) + tc * 64;
+    }
+  }
+
   for (int t = seq_start; t < seq_end; ++t) {
+    if (static_cast<int64_t>(t) == track_token) {
+#pragma unroll
+      for (int c = 0; c < COLS; ++c) {
+        const int col = col_base + c;
+        if (col < V) {
+#pragma unroll
+          for (int r = 0; r < rows_per_lane; ++r) {
+            const int row = r * WIDTH + lane;
+            const int64_t ts_idx =
+                static_cast<int64_t>(n) * track_slot_stride +
+                (static_cast<int64_t>(hv) * V + col) * K + row;
+            track_state[ts_idx] = state_shard[c][r];
+          }
+        }
+      }
+    }
     // Varlen inputs are flattened [1, T, H, D]: the global token index t
     // addresses them directly. Batch inputs address token t of batch n.
     const int64_t tok_base =
@@ -485,6 +518,10 @@ void tsuki_luna_launch_chunk_prefill(
     const int32_t* cu_i32,
     const int64_t* cu_i64,
     scalar_t* output,
+    float* track_state,
+    const int32_t* track_chunk_i32,
+    const int64_t* track_chunk_i64,
+    int64_t track_slot_stride,
     int tokens,
     int q_heads,
     int v_heads,
@@ -517,13 +554,15 @@ void tsuki_luna_launch_chunk_prefill(
         tsuki_luna_moon_gdn_chunk_prefill_kernel<scalar_t, state_t, K, V, cols_c, width, true, true>
             <<<grid, block, 0, stream>>>(q, k, v, g, beta, initial_state, indices_i32,
                                          indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-                                         output, tokens, q_heads, v_heads, scale,
+                                         output, track_state, track_chunk_i32, track_chunk_i64,
+                                         track_slot_stride, tokens, q_heads, v_heads, scale,
                                          inplace_update ? 1 : 0);
       } else {
         tsuki_luna_moon_gdn_chunk_prefill_kernel<scalar_t, state_t, K, V, cols_c, width, false, true>
             <<<grid, block, 0, stream>>>(q, k, v, g, beta, initial_state, indices_i32,
                                          indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-                                         output, tokens, q_heads, v_heads, scale,
+                                         output, track_state, track_chunk_i32, track_chunk_i64,
+                                         track_slot_stride, tokens, q_heads, v_heads, scale,
                                          inplace_update ? 1 : 0);
       }
     } else {
@@ -531,13 +570,15 @@ void tsuki_luna_launch_chunk_prefill(
         tsuki_luna_moon_gdn_chunk_prefill_kernel<scalar_t, state_t, K, V, cols_c, width, true, false>
             <<<grid, block, 0, stream>>>(q, k, v, g, beta, initial_state, indices_i32,
                                          indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-                                         output, tokens, q_heads, v_heads, scale,
+                                         output, track_state, track_chunk_i32, track_chunk_i64,
+                                         track_slot_stride, tokens, q_heads, v_heads, scale,
                                          inplace_update ? 1 : 0);
       } else {
         tsuki_luna_moon_gdn_chunk_prefill_kernel<scalar_t, state_t, K, V, cols_c, width, false, false>
             <<<grid, block, 0, stream>>>(q, k, v, g, beta, initial_state, indices_i32,
                                          indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-                                         output, tokens, q_heads, v_heads, scale,
+                                         output, track_state, track_chunk_i32, track_chunk_i64,
+                                         track_slot_stride, tokens, q_heads, v_heads, scale,
                                          inplace_update ? 1 : 0);
       }
     }
@@ -656,6 +697,43 @@ void tsuki_luna_launch_chunk_prefill(
     }
   }
 
+  float* track_ptr = nullptr;
+  const int32_t* track_chunk_i32 = nullptr;
+  const int64_t* track_chunk_i64 = nullptr;
+  int64_t track_slot_stride = 0;
+  const bool has_track_state =
+      track_state.has_value() && track_state.value().defined();
+  const bool has_track_chunk =
+      track_chunk_idx.has_value() && track_chunk_idx.value().defined();
+  TORCH_CHECK(has_track_state == has_track_chunk,
+              "tsuki_sm70_gdn_chunk_prefill: track_state and track_chunk_idx "
+              "must be passed together");
+  if (has_track_state) {
+    const auto& ts = *track_state;
+    const auto& tc = *track_chunk_idx;
+    TORCH_CHECK(ts.is_cuda() && ts.device() == q.device() &&
+                    ts.scalar_type() == torch::kFloat32 && ts.is_contiguous() &&
+                    ts.dim() == 4 && ts.size(0) == num_sequences &&
+                    ts.size(1) == v_heads && ts.size(2) == 128 &&
+                    ts.size(3) == 128,
+                "tsuki_sm70_gdn_chunk_prefill: track_state must be contiguous "
+                "fp32 [N, Hv, 128, 128] on q's device");
+    TORCH_CHECK(tc.is_cuda() && tc.device() == q.device() &&
+                    (tc.scalar_type() == at::kInt ||
+                     tc.scalar_type() == at::kLong) &&
+                    tc.is_contiguous() && tc.dim() == 1 &&
+                    tc.size(0) == num_sequences,
+                "tsuki_sm70_gdn_chunk_prefill: track_chunk_idx must be "
+                "contiguous [N] int32/int64 on q's device");
+    track_ptr = ts.data_ptr<float>();
+    track_slot_stride = ts.stride(0);
+    if (tc.scalar_type() == at::kInt) {
+      track_chunk_i32 = tc.data_ptr<int32_t>();
+    } else {
+      track_chunk_i64 = tc.data_ptr<int64_t>();
+    }
+  }
+
   auto output = torch::empty_like(v);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
   const cudaStream_t stream =
@@ -684,7 +762,9 @@ void tsuki_luna_launch_chunk_prefill(
           beta.data_ptr<float>(),
           initial_ptr == nullptr ? nullptr : reinterpret_cast<const float*>(initial_ptr),
           indices_i32, indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-          reinterpret_cast<at::Half*>(output.data_ptr<at::Half>()), tokens_arg,
+          reinterpret_cast<at::Half*>(output.data_ptr<at::Half>()),
+          track_ptr, track_chunk_i32, track_chunk_i64, track_slot_stride,
+          tokens_arg,
           q_heads_arg, v_heads_arg, static_cast<float>(scale),
           use_qk_l2norm_in_kernel, inplace_update, is_varlen, num_sequences_arg, stream);
     } else if (state_dtype == torch::kHalf) {
@@ -697,7 +777,9 @@ void tsuki_luna_launch_chunk_prefill(
               ? nullptr
               : reinterpret_cast<const at::Half*>(initial_ptr),
           indices_i32, indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-          reinterpret_cast<at::Half*>(output.data_ptr<at::Half>()), tokens_arg,
+          reinterpret_cast<at::Half*>(output.data_ptr<at::Half>()),
+          track_ptr, track_chunk_i32, track_chunk_i64, track_slot_stride,
+          tokens_arg,
           q_heads_arg, v_heads_arg, static_cast<float>(scale),
           use_qk_l2norm_in_kernel, inplace_update, is_varlen, num_sequences_arg, stream);
     } else {
@@ -710,7 +792,9 @@ void tsuki_luna_launch_chunk_prefill(
               ? nullptr
               : reinterpret_cast<const at::BFloat16*>(initial_ptr),
           indices_i32, indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-          reinterpret_cast<at::Half*>(output.data_ptr<at::Half>()), tokens_arg,
+          reinterpret_cast<at::Half*>(output.data_ptr<at::Half>()),
+          track_ptr, track_chunk_i32, track_chunk_i64, track_slot_stride,
+          tokens_arg,
           q_heads_arg, v_heads_arg, static_cast<float>(scale),
           use_qk_l2norm_in_kernel, inplace_update, is_varlen, num_sequences_arg, stream);
     }
@@ -723,7 +807,9 @@ void tsuki_luna_launch_chunk_prefill(
           g.data_ptr<float>(), beta.data_ptr<float>(),
           initial_ptr == nullptr ? nullptr : reinterpret_cast<const float*>(initial_ptr),
           indices_i32, indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-          reinterpret_cast<at::BFloat16*>(output.data_ptr<at::BFloat16>()), tokens_arg,
+          reinterpret_cast<at::BFloat16*>(output.data_ptr<at::BFloat16>()),
+          track_ptr, track_chunk_i32, track_chunk_i64, track_slot_stride,
+          tokens_arg,
           q_heads_arg, v_heads_arg, static_cast<float>(scale),
           use_qk_l2norm_in_kernel, inplace_update, is_varlen, num_sequences_arg, stream);
     } else if (state_dtype == torch::kHalf) {
@@ -736,7 +822,9 @@ void tsuki_luna_launch_chunk_prefill(
               ? nullptr
               : reinterpret_cast<const at::Half*>(initial_ptr),
           indices_i32, indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-          reinterpret_cast<at::BFloat16*>(output.data_ptr<at::BFloat16>()), tokens_arg,
+          reinterpret_cast<at::BFloat16*>(output.data_ptr<at::BFloat16>()),
+          track_ptr, track_chunk_i32, track_chunk_i64, track_slot_stride,
+          tokens_arg,
           q_heads_arg, v_heads_arg, static_cast<float>(scale),
           use_qk_l2norm_in_kernel, inplace_update, is_varlen, num_sequences_arg, stream);
     } else {
@@ -749,7 +837,9 @@ void tsuki_luna_launch_chunk_prefill(
               ? nullptr
               : reinterpret_cast<const at::BFloat16*>(initial_ptr),
           indices_i32, indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-          reinterpret_cast<at::BFloat16*>(output.data_ptr<at::BFloat16>()), tokens_arg,
+          reinterpret_cast<at::BFloat16*>(output.data_ptr<at::BFloat16>()),
+          track_ptr, track_chunk_i32, track_chunk_i64, track_slot_stride,
+          tokens_arg,
           q_heads_arg, v_heads_arg, static_cast<float>(scale),
           use_qk_l2norm_in_kernel, inplace_update, is_varlen, num_sequences_arg, stream);
     }
@@ -760,7 +850,9 @@ void tsuki_luna_launch_chunk_prefill(
           g.data_ptr<float>(), beta.data_ptr<float>(),
           initial_ptr == nullptr ? nullptr : reinterpret_cast<const float*>(initial_ptr),
           indices_i32, indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-          output.data_ptr<float>(), tokens_arg, q_heads_arg, v_heads_arg,
+          output.data_ptr<float>(),
+          track_ptr, track_chunk_i32, track_chunk_i64, track_slot_stride,
+          tokens_arg, q_heads_arg, v_heads_arg,
           static_cast<float>(scale), use_qk_l2norm_in_kernel, inplace_update,
           is_varlen, num_sequences_arg, stream);
     } else if (state_dtype == torch::kHalf) {
@@ -771,7 +863,9 @@ void tsuki_luna_launch_chunk_prefill(
               ? nullptr
               : reinterpret_cast<const at::Half*>(initial_ptr),
           indices_i32, indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-          output.data_ptr<float>(), tokens_arg, q_heads_arg, v_heads_arg,
+          output.data_ptr<float>(),
+          track_ptr, track_chunk_i32, track_chunk_i64, track_slot_stride,
+          tokens_arg, q_heads_arg, v_heads_arg,
           static_cast<float>(scale), use_qk_l2norm_in_kernel, inplace_update,
           is_varlen, num_sequences_arg, stream);
     } else {
@@ -782,7 +876,9 @@ void tsuki_luna_launch_chunk_prefill(
               ? nullptr
               : reinterpret_cast<const at::BFloat16*>(initial_ptr),
           indices_i32, indices_i64, state_slot_stride, state_pool_size, cu_i32, cu_i64,
-          output.data_ptr<float>(), tokens_arg, q_heads_arg, v_heads_arg,
+          output.data_ptr<float>(),
+          track_ptr, track_chunk_i32, track_chunk_i64, track_slot_stride,
+          tokens_arg, q_heads_arg, v_heads_arg,
           static_cast<float>(scale), use_qk_l2norm_in_kernel, inplace_update,
           is_varlen, num_sequences_arg, stream);
     }
@@ -964,6 +1060,8 @@ def _warmup_tsuki_luna_chunk_prefill(ext) -> None:
         128.0**-0.5,
         True,
         True,
+        None,
+        None,
     )
     ext.tsuki_sm70_gdn_chunk_prefill_cuda(
         tsuki_q,
@@ -977,6 +1075,8 @@ def _warmup_tsuki_luna_chunk_prefill(ext) -> None:
         128.0**-0.5,
         False,
         False,
+        None,
+        None,
     )
 
 
@@ -1098,6 +1198,8 @@ def tsuki_sm70_gdn_chunk_prefill_supported(
     cu_seqlens=None,
     use_qk_l2norm_in_kernel: bool = False,
     inplace_update: bool = True,
+    track_state=None,
+    track_chunk_idx=None,
 ) -> bool:
     """True when the CUDA chunk-prefill kernel can run on these tensors."""
     if _disabled_by_env():
@@ -1193,6 +1295,23 @@ def tsuki_sm70_gdn_chunk_prefill_supported(
             return False
         if not initial_state_indices.is_contiguous():
             return False
+    if (track_state is None) != (track_chunk_idx is None):
+        return False
+    if track_state is not None:
+        if not track_state.is_cuda or track_state.device != q.device:
+            return False
+        if track_state.dtype is not torch.float32 or not track_state.is_contiguous():
+            return False
+        if track_state.shape != (num_sequences, v_heads, 128, 128):
+            return False
+        if not track_chunk_idx.is_cuda or track_chunk_idx.device != q.device:
+            return False
+        if track_chunk_idx.dtype not in (torch.int32, torch.int64):
+            return False
+        if track_chunk_idx.ndim != 1 or track_chunk_idx.shape[0] != num_sequences:
+            return False
+        if not track_chunk_idx.is_contiguous():
+            return False
     return True
 
 
@@ -1213,6 +1332,8 @@ def tsuki_sm70_gdn_chunk_prefill(
     cu_seqlens: Optional[torch.Tensor] = None,
     use_qk_l2norm_in_kernel: bool = False,
     inplace_update: bool = True,
+    track_state: Optional[torch.Tensor] = None,
+    track_chunk_idx: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Single-launch SM70 chunk-prefill forward for the gated delta rule.
 
@@ -1257,6 +1378,8 @@ def tsuki_sm70_gdn_chunk_prefill(
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         inplace_update=inplace_update,
+        track_state=track_state,
+        track_chunk_idx=track_chunk_idx,
     ):
         _log_tsuki_chunk_prefill_path_once("fallback")
         return _tsuki_luna_reference_chunk_prefill(
@@ -1286,6 +1409,8 @@ def tsuki_sm70_gdn_chunk_prefill(
         float(scale),
         bool(use_qk_l2norm_in_kernel),
         bool(inplace_update),
+        track_state,
+        track_chunk_idx,
     )
     if final_state is None:
         final_state = None

@@ -2038,11 +2038,19 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if (
                 forward_metadata.has_mamba_track_mask
                 and forward_metadata.track_ssm_h_src.numel() > 0
-                and use_track_state_snapshot(self.kernel_dispatcher.extend_kernel)
+                and forward_metadata.track_chunk_idx is not None
+                and (
+                    use_track_state_snapshot(self.kernel_dispatcher.extend_kernel)
+                    or (
+                        _tsuki_sm70_is_target_device(ssm_states.device)
+                        and self.kernel_dispatcher.extend_kernel.supports_track_state_snapshot
+                    )
+                )
             ):
                 # Snapshot-capable kernels can supply just the selected FP32
                 # checkpoint instead of materializing all per-chunk states.
-                assert forward_metadata.track_chunk_idx is not None
+                # On SM70 this keeps the standalone chunk-prefill kernel active
+                # with radix prefix caching and HiCache enabled.
                 h_track_buf = torch.empty(
                     (len(cache_indices), *ssm_states.shape[1:]),
                     dtype=torch.float32,
