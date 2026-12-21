@@ -56,6 +56,11 @@ jobs:
             python/sglang/srt/multimodal/processors/qwen_vl.py \
             python/sglang/srt/entrypoints/openai/serving_chat.py \
             python/sglang/srt/utils/patch_tokenizer.py \
+            python/sglang/srt/environ.py \
+            python/sglang/srt/arg_groups/model_overrides/gemma4.py \
+            python/sglang/srt/model_executor/model_runner_components/load_model_utils.py \
+            python/sglang/srt/models/gemma4_causal.py \
+            python/sglang/srt/models/gemma4_mm.py \
             scripts/preflight_check.py
           python3 python/sglang/srt/utils/tsukinokan_topology.py
           python3 scripts/preflight_check.py --self-test

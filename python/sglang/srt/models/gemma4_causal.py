@@ -82,6 +82,7 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.gemma3_causal import Gemma3MLP, Gemma3TextScaledWordEmbedding
+from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
@@ -249,6 +250,7 @@ class Gemma4Router(nn.Module):
 
     def fuse_scale(self):
         """Fold scale * root_size into norm.weight so forward needs no extra mul."""
+        self.norm.with_scale = True
         fused = (self.scale * self.root_size).to(self.norm.weight.dtype)
         self.norm.weight.data.copy_(fused)
         self._scale_fused = True
@@ -2304,15 +2306,7 @@ class Gemma4ForCausalLM(PreTrainedModel):
         return self.get_embed_and_head(draft_embedding=draft_embedding)
 
     def set_eagle3_layers_to_capture(self, layer_ids: Optional[List[int]] = None):
-        if layer_ids is None:
-            self.capture_aux_hidden_states = True
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
-        else:
-            self.capture_aux_hidden_states = True
-            # we plus 1 here because in sglang, for the ith layer, it takes the output
-            # of the (i-1)th layer as aux hidden state
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_eagle3_capture(self, layer_ids)
 
 
 EntryClass = Gemma4ForCausalLM

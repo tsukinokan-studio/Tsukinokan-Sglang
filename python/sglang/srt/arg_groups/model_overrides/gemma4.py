@@ -86,8 +86,8 @@ def _gemma4_overrides(server_args: Any, hf_config: Any) -> dict:
                 "SM100 for Gemma-4 (modelopt_fp4)"
             )
     if cfg.ple_offload_embedding is None:
-        # Gemma 4 PLE offload is opt-in: the E2B table (~4.7 GiB fp16) fits a
-        # 16 GiB V100 alongside the KV cache, so unlike Qwen4-Exp it is not
-        # enabled by default. Pass --ple-offload-embedding to enable it.
+        # Gemma 4 PLE offload is opt-in: keep it default off unlike Qwen4-Exp.
+        # Pass --ple-offload-embedding explicitly to move the PLE table to
+        # pinned host memory (e.g. for higher KV-cache concurrency).
         overrides["ple_offload_embedding"] = False
     return overrides

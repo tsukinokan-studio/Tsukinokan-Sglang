@@ -16,46 +16,9 @@ import torch
 import triton
 import triton.language as tl
 
-GPTQ_TRITON_SUPPORTED_GROUP_SIZES = {-1, 32, 64, 128, 256}
+from sglang.kernels.ops.quantization._w4a16_config import skinny_gemm_config
 
-# Offline-tuned on Radeon 8060S (gfx1151), ROCm 7.2.4, Triton 3.5.1.
-# Key: (M bucket, K, N), value: (BLOCK_M, BLOCK_N, BLOCK_K, warps, stages).
-_GFX1151_W4A16_CONFIGS = {
-    (8, 5120, 16384): (16, 64, 128, 4, 1),
-    (8, 17408, 5120): (16, 32, 128, 2, 1),
-    (12, 5120, 16384): (16, 64, 128, 4, 1),
-    (12, 5120, 14336): (32, 16, 128, 2, 1),
-    (12, 5120, 34816): (16, 32, 128, 2, 1),
-    (12, 17408, 5120): (16, 32, 128, 2, 1),
-    (16, 5120, 16384): (16, 64, 128, 4, 1),
-    (16, 5120, 34816): (16, 32, 128, 2, 1),
-    (16, 17408, 5120): (16, 32, 128, 2, 1),
-    (64, 5120, 16384): (64, 32, 128, 4, 1),
-    (64, 5120, 96): (128, 64, 64, 8, 2),
-    (64, 6144, 5120): (128, 32, 128, 4, 1),
-    (64, 5120, 14336): (64, 64, 128, 4, 1),
-    (64, 5120, 34816): (64, 64, 128, 4, 1),
-    (64, 17408, 5120): (64, 64, 128, 4, 1),
-    (128, 5120, 16384): (128, 64, 64, 8, 2),
-    (128, 5120, 96): (64, 32, 128, 4, 1),
-    (128, 6144, 5120): (128, 32, 128, 4, 1),
-    (128, 5120, 14336): (128, 64, 64, 8, 2),
-    (128, 5120, 34816): (128, 64, 64, 8, 2),
-    (128, 17408, 5120): (128, 64, 64, 8, 2),
-    (512, 5120, 16384): (128, 128, 64, 8, 2),
-    (512, 6144, 5120): (128, 64, 64, 8, 2),
-    (512, 5120, 14336): (128, 128, 64, 8, 2),
-    (512, 17408, 5120): (128, 256, 32, 8, 2),
-    (1024, 5120, 16384): (128, 128, 64, 8, 2),
-    (1024, 6144, 5120): (128, 128, 64, 8, 2),
-    (1024, 5120, 14336): (128, 256, 32, 8, 2),
-    (1024, 5120, 34816): (128, 512, 32, 16, 2),
-    (1024, 17408, 5120): (128, 128, 64, 8, 2),
-    (4096, 5120, 16384): (128, 256, 32, 8, 2),
-    (4096, 5120, 96): (64, 128, 32, 4, 3),
-    (4096, 5120, 14336): (128, 256, 32, 8, 2),
-    (4096, 5120, 34816): (128, 256, 32, 8, 2),
-}
+GPTQ_TRITON_SUPPORTED_GROUP_SIZES = {-1, 32, 64, 128, 256}
 
 
 @functools.cache
@@ -64,30 +27,6 @@ def _is_gfx1151() -> bool:
         return False
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0]
     return arch.startswith("gfx1151")
-
-
-def _gfx1151_w4a16_config(
-    m: int, k: int, n: int, group_size: int
-) -> tuple[int, int, int, int, int] | None:
-    if group_size != 128 or not _is_gfx1151():
-        return None
-    if m in (8, 12, 16):
-        bucket = m
-    elif m <= 32:
-        return None
-    elif m <= 64:
-        bucket = 64
-    elif m <= 128:
-        bucket = 128
-    elif m <= 512:
-        bucket = 512
-    elif m <= 1024:
-        bucket = 1024
-    elif m <= 4096:
-        bucket = 4096
-    else:
-        return None
-    return _GFX1151_W4A16_CONFIGS.get((bucket, k, n))
 
 
 @triton.jit
@@ -214,8 +153,9 @@ def _gptq_w4a16_dequant_kernel(
             mask=mask_n[:, None] & mask_k[None, :],
             other=0,
         )
-        # AutoGPTQ stores qzeros biased by one: unpacked 7 means zp 8.
-        zero = ((zero_word >> (4 * (offs_n % 8)[:, None])) & 0xF) + 1
+        # gptq_triton_kernels already normalizes GPTQ v1 qzeros (+1) and leaves
+        # GPTQ v2 as the true zero point.
+        zero = (zero_word >> (4 * (offs_n % 8)[:, None])) & 0xF
         b = (b - zero).to(scales.dtype) * scales
     else:
         b = (b - ZP_BIAS).to(scales.dtype) * scales
@@ -330,8 +270,9 @@ def _gptq_w4a16_skinny_gemm_kernel(
                 mask=offs_n < N,
                 other=0,
             )
-            # AutoGPTQ stores qzeros biased by one: unpacked 7 means zp 8.
-            zero = ((zero_word >> (4 * (offs_n % 8))) & 0xF) + 1
+            # gptq_triton_kernels already normalizes GPTQ v1 qzeros (+1) and leaves
+            # GPTQ v2 as the true zero point.
+            zero = (zero_word >> (4 * (offs_n % 8))) & 0xF
             b = (b - zero[:, None]).to(scales.dtype) * scales[:, None]
         else:
             b = (b - ZP_BIAS).to(scales.dtype) * scales[:, None]
@@ -410,8 +351,9 @@ def _gptq_w4a16_splitk_gemv_kernel(
                 mask=mask_n,
                 other=0,
             )
-            # AutoGPTQ stores qzeros biased by one: unpacked 7 means zp 8.
-            zero = ((zero_word >> (4 * (offs_n % 8))) & 0xF) + 1
+            # gptq_triton_kernels already normalizes GPTQ v1 qzeros (+1) and leaves
+            # GPTQ v2 as the true zero point.
+            zero = (zero_word >> (4 * (offs_n % 8))) & 0xF
             b_f32 = (b - zero[:, None]).to(tl.float32) * scales[:, None]
         else:
             b_f32 = (b - ZP_BIAS).to(tl.float32) * scales[:, None]
@@ -522,8 +464,9 @@ def _gptq_w4a16_splitk_gemm_kernel(
                 mask=mask_n,
                 other=0,
             )
-            # AutoGPTQ stores qzeros biased by one: unpacked 7 means zp 8.
-            zero = ((zero_word >> (4 * (offs_n % 8))) & 0xF) + 1
+            # gptq_triton_kernels already normalizes GPTQ v1 qzeros (+1) and leaves
+            # GPTQ v2 as the true zero point.
+            zero = (zero_word >> (4 * (offs_n % 8))) & 0xF
             b = (b - zero[:, None]).to(scales.dtype) * scales[:, None]
         else:
             b = (b - ZP_BIAS).to(scales.dtype) * scales[:, None]
@@ -807,14 +750,9 @@ def gptq_w4a16_skinny_gemm(
         )
         return torch.matmul(input, weight_fp16.t())
 
-    tuned_config = (
-        None if is_cuda else _gfx1151_w4a16_config(m, k, n, effective_group_size)
-    )
-    num_stages = 2 if is_sm70 else None
-    if tuned_config is not None:
-        block_m, block_n, block_k, num_warps, num_stages = tuned_config
-    elif is_sm70:
+    if is_sm70:
         # V100 SM70: 96KB max shared memory, HMMA 16x16x16.
+        num_stages = 2
         if m <= 32:
             block_m, block_n, block_k, num_warps = 32, 64, 64, 4
         elif m <= 128:
@@ -822,28 +760,9 @@ def gptq_w4a16_skinny_gemm(
         else:
             block_m, block_n, block_k, num_warps = 64, 128, 32, 8
     else:
-        if m <= 32:
-            block_m, block_n, block_k, num_warps = 32, 32, 128, 4
-        elif m <= 64:
-            block_m, block_n, block_k, num_warps = 64, 64, 32, 4
-        elif m <= 128:
-            if k >= 2 * n:
-                block_m, block_n, block_k, num_warps = 64, 16, 64, 1
-            elif n > k:
-                block_m, block_n, block_k, num_warps = 64, 64, 64, 4
-            else:
-                block_m, block_n, block_k, num_warps = 64, 32, 64, 4
-        elif m <= 1024:
-            if k >= 2 * n:
-                block_m, block_n, block_k, num_warps = 64, 64, 64, 4
-            elif n >= 4 * k:
-                block_m, block_n, block_k, num_warps = 128, 64, 64, 8
-            else:
-                block_m, block_n, block_k, num_warps = 64, 128, 32, 4
-        elif k >= 2 * n:
-            block_m, block_n, block_k, num_warps = 128, 512, 32, 16
-        else:
-            block_m, block_n, block_k, num_warps = 128, 64, 64, 8
+        block_m, block_n, block_k, num_warps, num_stages = skinny_gemm_config(
+            m, k, n, use_tuned=(not is_cuda) and effective_group_size == 128 and _is_gfx1151()
+        )
     block_k = min(block_k, effective_group_size)
 
     output = torch.empty((m, n), dtype=input.dtype, device=input.device)

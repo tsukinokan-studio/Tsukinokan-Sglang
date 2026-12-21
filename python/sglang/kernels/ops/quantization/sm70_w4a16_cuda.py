@@ -51,7 +51,7 @@ import tempfile
 
 import torch
 
-_EXT_NAME = "tsukinokan_sm70_speed_patch_a"
+_EXT_NAME = "tsukinokan_sm70_speed_patch_a_zpfix"
 _W4A16_EXT_FN = "sm70_w4a16_exllama_gemv_cuda"
 _SKINNY_EXT_FN = "sm70_fp16_skinny_gemv_cuda"
 _DEQUANT_EXT_FN = "sm70_w4a16_exllama_dequant_cuda"
@@ -226,9 +226,10 @@ __global__ void sm70_w4a16_exllama_gemv_kernel(
     const __half scale = __ldg(scales + scale_row + group_idx);
     int zero_point = zp_bias;
     if (qzeros != nullptr) {
-      // AutoGPTQ stores qzeros biased by one: unpacked 7 means zp 8.
+      // gptq_triton_kernels already normalizes GPTQ v1 qzeros (+1) and leaves
+      // GPTQ v2 as the true zero point.
       const int32_t zero_word = __ldg(qzeros + zero_row + group_idx);
-      zero_point = int((zero_word >> zero_shift) & 0xF) + 1;
+      zero_point = int((zero_word >> zero_shift) & 0xF);
     }
     const uint32_t word =
         __ldg(reinterpret_cast<const uint32_t*>(qweight) + weight_row + chunk);
@@ -312,10 +313,11 @@ __global__ void tsuki_w4a16_exllama_dequant_kernel(
 
   int luna_zero_point = zp_bias;
   if (qzeros != nullptr) {
-    // AutoGPTQ stores qzeros biased by one: unpacked 7 means zp 8.
+    // gptq_triton_kernels already normalizes GPTQ v1 qzeros (+1) and leaves
+    // GPTQ v2 as the true zero point.
     const int32_t zero_word = __ldg(
         qzeros + static_cast<int64_t>(n >> 3) * num_groups + group_idx);
-    luna_zero_point = int((zero_word >> (4 * (n & 7))) & 0xF) + 1;
+    luna_zero_point = int((zero_word >> (4 * (n & 7))) & 0xF);
   }
   const __half tsuki_scale =
       __ldg(scales + static_cast<int64_t>(n) * num_groups + group_idx);

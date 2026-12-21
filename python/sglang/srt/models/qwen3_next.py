@@ -632,7 +632,6 @@ class Qwen3GatedDeltaNet(nn.Module):
         tsuki_norm_out = None
         tsuki_norm_weight = getattr(self.norm, "weight", None)
         tsuki_norm_tokens = core_attn_out.shape[0]
-        tsuki_norm_tokens = core_attn_out.shape[0]
         if (
             _tsuki_sm70_qwen3next_fused_enabled
             and tsuki_norm_tokens > 8
@@ -1006,8 +1005,8 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
         if rope.cos_sin_cache.device != qkv.device:
             rope.cos_sin_cache = rope.cos_sin_cache.to(qkv.device)
         tsuki_cos_sin_cache = rope.cos_sin_cache
-        tsuki_q_weight = self.q_norm.weight
-        tsuki_k_weight = self.k_norm.weight
+        tsuki_q_weight = self.q_norm.gemma_weight
+        tsuki_k_weight = self.k_norm.gemma_weight
         if self.attn_output_gate:
             tsuki_q_gate, tsuki_k, tsuki_v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
@@ -1291,6 +1290,13 @@ class HybridLayerType(enum.Enum):
 
 
 class Qwen3NextForCausalLM(nn.Module):
+    @staticmethod
+    def _is_unused_checkpoint_weight(name: str, is_mtp: bool) -> bool:
+        return "rotary_emb.inv_freq" in name or ("mtp" in name) != is_mtp
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._is_unused_checkpoint_weight(name, is_mtp=False)
+
     fall_back_to_pt_during_load = False
 
     # Map fused module names to their checkpoint (unfused) counterparts.
@@ -1453,10 +1459,9 @@ class Qwen3NextForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
         for name, loaded_weight in weights:
+            if self._is_unused_checkpoint_weight(name, is_mtp):
+                continue
             if is_mtp:
-                if "mtp" not in name:
-                    continue
-
                 if name in [
                     "mtp.fc.weight",
                     "mtp.pre_fc_norm_embedding.weight",
@@ -1465,12 +1470,6 @@ class Qwen3NextForCausalLM(nn.Module):
                     name = name.replace("mtp.", "")
                 else:
                     name = name.replace("mtp", "model")
-
-            if not is_mtp and "mtp" in name:
-                continue
-
-            if "rotary_emb.inv_freq" in name:
-                continue
 
             if ".self_attn." in name:
                 name = name.replace(".self_attn", "")

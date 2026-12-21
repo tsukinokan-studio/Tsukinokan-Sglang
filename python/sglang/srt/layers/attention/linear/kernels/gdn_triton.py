@@ -79,6 +79,8 @@ _gdn_packed_decode_op = register_custom_op(
 class TritonGDNKernel(LinearAttnKernelBase):
     """Triton-based kernel for GDN (Gated Delta Network) linear attention."""
 
+    supports_request_scratch = True
+
     supports_packed_decode: bool = not is_cpu() and not is_npu()
     supports_strided_target_verify_qkv: bool = True
     # The shared chunk kernel writes the fp32 track snapshot; without it, prefix-cache
@@ -289,6 +291,9 @@ class TritonGDNKernel(LinearAttnKernelBase):
             cu_seqlens=query_start_loc,
             head_first=False,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            needs_h=bool(
+                kwargs.get("needs_track_state") and kwargs.get("track_state") is None
+            ),
             **recurrent_state_indices_args,
             **inplace_update_args,
             **track_args,

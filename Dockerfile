@@ -11,14 +11,16 @@
 # Python extras (flashinfer[cu13], humming-kernels[cu13], cutlass-dsl[cu13],
 # nvshmem4py-cu13, cuda-python>=13) are excluded at install time.
 #
-# sglang's pyproject.toml pins torch==2.14.1 / torchaudio==2.11.0, but the
-# download.pytorch.org cu128 index publishes no 2.14.x wheels, so the stack
-# uses the cu126 local variant -- the CUDA-12 series build that still
-# carries sm_70 (Volta) kernels.
+# sglang's pyproject.toml pins a newer CUDA-13 torch stack (torch==2.15.0 /
+# torchaudio==2.11.1 / torchvision==0.29.2), while the download.pytorch.org
+# cu126 index stops at torch==2.14.1+cu126 / torchvision==0.29.1+cu126 /
+# torchaudio==2.11.0+cu126 -- the latest CUDA-12 build that still carries
+# sm_70 (Volta) kernels. The sed step below strips those exact pins before
+# installing sglang so pip keeps the preinstalled cu126 wheels.
 #
 # VERIFICATION: the cu126 wheels pinned below (torch 2.14.1+cu126,
 # torchvision 0.29.1+cu126, torchaudio 2.11.0+cu126) are published on
-# download.pytorch.org/whl/cu126 (checked 2026-12-08); the SM70 hard gate
+# download.pytorch.org/whl/cu126 (checked 2026-12-22); the SM70 hard gate
 # below verifies sm_70 at build time.
 # ============================================================================
 
@@ -90,18 +92,26 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 #     patches). CUDA-13-only dependencies are stripped from a temporary copy
 #     of pyproject.toml before the install.
 COPY python/ /tmp/sglang_src/
-RUN sed -i \
+RUN SGLANG_KERNEL_SPEC=$(grep -oE 'sglang-kernel==[^",]+' /tmp/sglang_src/pyproject.toml | head -n1) \
+    && sed -i \
       -e '/cuda-python>=13\.0/d' \
       -e '/flashinfer_python\[cu13\]/d' \
       -e '/humming-kernels\[cu13\]/d' \
       -e '/nvidia-cutlass-dsl\[cu13\]/d' \
       -e '/nvshmem4py-cu13/d' \
+      -e '/"torch==/d' \
+      -e '/"torchaudio==/d' \
+      -e '/"torchvision==/d' \
+      -e '/"sglang-kernel==/d' \
       /tmp/sglang_src/pyproject.toml \
     && SGLANG_BUILD_RUST_EXTS=none \
        SETUPTOOLS_SCM_PRETEND_VERSION=0.0.7.post70 \
        /opt/sglang/bin/python -m pip install --no-build-isolation \
          --extra-index-url https://pypi.org/simple \
          /tmp/sglang_src \
+    && if [ -n "${SGLANG_KERNEL_SPEC}" ]; then \
+         /opt/sglang/bin/python -m pip install --no-cache-dir --no-deps "${SGLANG_KERNEL_SPEC}"; \
+       fi \
     && /opt/sglang/bin/python -m pip install --no-cache-dir --no-deps "sentencepiece==0.2.1" \
     && rm -rf /tmp/sglang_src
 
