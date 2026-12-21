@@ -392,6 +392,7 @@ __global__ void tsuki_luna_tree_spec_kernel(
         break;
       }
     }
+    accept_token_num[row] = num_accepted;
     meta[0] = cur_row;
     meta[1] = num_accepted;
     meta[2] = (num_accepted != num_spec_tokens - 1) ? 1 : 0;
