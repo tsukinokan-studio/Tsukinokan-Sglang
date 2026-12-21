@@ -93,6 +93,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 #     of pyproject.toml before the install.
 COPY python/ /tmp/sglang_src/
 RUN SGLANG_KERNEL_SPEC=$(grep -oE 'sglang-kernel==[^",]+' /tmp/sglang_src/pyproject.toml | head -n1) \
+    && /opt/sglang/bin/python -m pip freeze \
+         | grep -E '^(torch|torchvision|torchaudio|triton)==' > /tmp/v100_constraints.txt \
+    && cat /tmp/v100_constraints.txt \
     && sed -i \
       -e '/cuda-python>=13\.0/d' \
       -e '/flashinfer_python\[cu13\]/d' \
@@ -102,18 +105,24 @@ RUN SGLANG_KERNEL_SPEC=$(grep -oE 'sglang-kernel==[^",]+' /tmp/sglang_src/pyproj
       -e '/"torch==/d' \
       -e '/"torchaudio==/d' \
       -e '/"torchvision==/d' \
+      -e '/"torchcodec==/d' \
+      -e '/"sgl-fa3==/d' \
+      -e '/"sgl-flash-mla==/d' \
+      -e '/"sgl-deep-ep==/d' \
+      -e '/"sgl-deep-gemm==/d' \
       -e '/"sglang-kernel==/d' \
       /tmp/sglang_src/pyproject.toml \
     && SGLANG_BUILD_RUST_EXTS=none \
        SETUPTOOLS_SCM_PRETEND_VERSION=0.0.7.post70 \
        /opt/sglang/bin/python -m pip install --no-build-isolation \
+         -c /tmp/v100_constraints.txt \
          --extra-index-url https://pypi.org/simple \
          /tmp/sglang_src \
     && if [ -n "${SGLANG_KERNEL_SPEC}" ]; then \
          /opt/sglang/bin/python -m pip install --no-cache-dir --no-deps "${SGLANG_KERNEL_SPEC}"; \
        fi \
     && /opt/sglang/bin/python -m pip install --no-cache-dir --no-deps "sentencepiece==0.2.1" \
-    && rm -rf /tmp/sglang_src
+    && rm -rf /tmp/sglang_src /tmp/v100_constraints.txt
 
 # --- Remove CUDA-13-only wheels that cannot run on the CUDA 12.8 / SM70
 #     (Tesla V100) target. The sglang source tree pulls these Hopper+ /
