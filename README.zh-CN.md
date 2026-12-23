@@ -102,7 +102,7 @@ Tsukinokan-Sglang 现在会**依据每卡显存（VRAM）自动为 Prefill CUDA 
 docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev
 
 # 默认持久化 /root/.cache 与 fp8_e4m3 KV 启动
-docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \
+docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host --ulimit memlock=-1 \
   -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \
   -v ./cache/sglang:/root/.cache \
   ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \
@@ -111,11 +111,14 @@ docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \
     --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \
     --attention-backend triton --ple-offload-embedding \
     --trust-remote-code --mem-fraction-static 0.78 \
-    --host 0.0.0.0 --port 19080
+    --host 127.0.0.1 --port 19080
 
 # 运行启动前自检
 python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 ```
+
+- 开放远程访问前，请先配置身份认证并隔离服务网络。仅对可信且已固定版本的模型使用 `--trust-remote-code`。
+- SM86 上已安装 FA2 时，可设置 `SGLANG_OPT_USE_SM86_QSA_FUSED_DECODE=1` 实验性地优先选择 Triton 融合 QSA 解码。该开关默认关闭，不改变缺少 FA2 时回退到 Triton 的行为。不保证提速。
 
 ---
 
@@ -124,7 +127,7 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 > **提示（截至 2026/12/07 东京时间）：** 上游 `sgl-project/sglang` `main`（`v1.0.0`）暂不支持 Qwen4。在本项目运行 Qwen4（如 `Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE`）的用户，请拉取 **`dev`** 分支（`git clone -b dev ...`）或使用镜像 **`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`**。
 
 - **`main`**：`< SM89` 优化（FP8 PLE 位级解码、融合 QSA paged decode、IEEE FP8 E4M3FN、拓扑自适应）+ 项目官网（`website/`，自动部署至 <https://tsukinokan-sglang.tsukinokan.com/>）（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`）
-- **`dev`**：Qwen4 与 Day-0 新模型预览分支（基于上游 `qwen4` 基础镜像 + SM86 补丁，自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`）
+- **`dev`**：Qwen4 与 Day-0 新模型预览分支（Dockerfile 通过 digest 固定基础镜像，并从当前源码安装 SGLang，自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`）
 - **`v100`**：Tesla V100（SM70）抢先适配分支（自动构建 `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`；按 `dev` 同款快速迭代方式跟进 `main` + SM70 FP16 / Triton Split-K W4A16 补丁，仅不含 Day-0 新模型基座；尚未在真实 V100 硬件上充分测试）
 
 > **关于上游与 Fork 网络的说明：** 本仓库基于 [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）构建并持续跟进上游主线。未出现在 GitHub 官方 Fork 网络中只是建库时忘记通过 Fork 按钮创建，并非故意脱离；由于镜像包和发布流水线已上线，便直接沿用当前仓库了。

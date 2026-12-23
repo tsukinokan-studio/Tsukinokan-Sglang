@@ -102,7 +102,7 @@ Use the interactive command generator at **[https://tsukinokan-sglang.tsukinokan
 docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev
 
 # Launch with persistent /root/.cache & fp8_e4m3 KV
-docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \
+docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host --ulimit memlock=-1 \
   -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \
   -v ./cache/sglang:/root/.cache \
   ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \
@@ -111,11 +111,14 @@ docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \
     --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \
     --attention-backend triton --ple-offload-embedding \
     --trust-remote-code --mem-fraction-static 0.78 \
-    --host 0.0.0.0 --port 19080
+    --host 127.0.0.1 --port 19080
 
 # Run preflight checker
 python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 ```
+
+- Before allowing remote access, configure authentication and isolate the service on a private network. Use `--trust-remote-code` only with trusted models pinned to a specific revision.
+- On SM86 with FA2 installed, set `SGLANG_OPT_USE_SM86_QSA_FUSED_DECODE=1` to experimentally prefer Triton fused QSA decode over FA2. The flag is off by default and leaves the existing Triton fallback unchanged when FA2 is unavailable. No speedup is guaranteed.
 
 ---
 
@@ -124,7 +127,7 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 > **Notice (as of 2026/12/21):** Upstream `sgl-project/sglang` `main` now includes Qwen4 support, and the **`dev`** branch tracks `upstream/main` with `< SM89` patches (`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`).
 
 - **`main`**: `< SM89` optimizations (FP8 PLE bitwise decode, fused QSA paged decode, IEEE FP8 E4M3FN, topology auto-tuning) + project website (`website/`, auto-deployed to <https://tsukinokan-sglang.tsukinokan.com/>) (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest`)
-- **`dev`**: Day-0 upstream `main` tracking branch + `< SM89` Qwen4/runtime patches (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`)
+- **`dev`**: Day-0 upstream `main` tracking branch + `< SM89` Qwen4/runtime patches (the Dockerfile pins the base image by digest and installs SGLang from the current source tree to build `ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`)
 - **`v100`**: Tesla V100 (SM70) preview & adaptation branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`; follows the `dev` fast-track model with `main` + SM70 FP16 / Triton Split-K W4A16 patches, without Day-0 new-model base; not yet fully tested on real V100 hardware)
 
 > **Note on Upstream & Fork Network:** This repository is built directly on top of [`sgl-project/sglang`](https://github.com/sgl-project/sglang) (Apache-2.0) and continues to track upstream SGLang. It is not in the GitHub Fork network simply because we forgot to create it via the Fork button when initializing the repo—not intentionally detached, and since packages and releases are already live, we kept it as-is.

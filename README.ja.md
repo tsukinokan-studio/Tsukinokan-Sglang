@@ -102,7 +102,7 @@ Tsukinokan-Sglang は**各 GPU の VRAM に応じて Prefill CUDA Graph の段�
 docker pull ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev
 
 # 永続 /root/.cache + fp8_e4m3 KV で起動
-docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \
+docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host --ulimit memlock=-1 \
   -v /path/to/Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE:/models:ro \
   -v ./cache/sglang:/root/.cache \
   ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev \
@@ -111,11 +111,14 @@ docker run -d --name tsukinokan-sglang --gpus all --ipc=host --network=host \
     --tp 4 --ep 4 --kv-cache-dtype fp8_e4m3 \
     --attention-backend triton --ple-offload-embedding \
     --trust-remote-code --mem-fraction-static 0.78 \
-    --host 0.0.0.0 --port 19080
+    --host 127.0.0.1 --port 19080
 
 # 起動前チェックを実行
 python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 ```
+
+- リモートアクセスを許可する前に、認証を設定し、サービスのネットワークを分離してください。`--trust-remote-code` は、信頼できるモデルのバージョンを固定した場合にのみ使用してください。
+- FA2 がインストールされている SM86 環境では、`SGLANG_OPT_USE_SM86_QSA_FUSED_DECODE=1` を設定すると、試験的に Triton の融合 QSA デコードを FA2 より優先できます。このフラグは既定で無効で、FA2 がない場合の Triton へのフォールバックには影響しません。高速化は保証されません。
 
 ---
 
@@ -124,7 +127,7 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 > **お知らせ（2026/12/07 東京時間時点）：** 上流 `sgl-project/sglang` の `main`（`v1.0.0`）はまだ Qwen4 に対応していません。本プロジェクトで Qwen4（`Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE` 等）を利用する場合は、**`dev`** ブランチ（`git clone -b dev ...`）または **`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev`** をご利用ください。
 
 - **`main`**：`< SM89` 最適化（FP8 PLE ビットデコード、融合 QSA paged decode、IEEE FP8 E4M3FN、トポロジー自動最適化）+ 公式サイト（`website/`、<https://tsukinokan-sglang.tsukinokan.com/> へ自動デプロイ）（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:latest` を自動ビルド）
-- **`dev`**：Qwen4・Day-0 モデル対応ブランチ（上流 `qwen4` ベース + SM86 パッチ、`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev` を自動ビルド）
+- **`dev`**：Qwen4・Day-0 モデル対応ブランチ（Dockerfile でベースイメージをダイジェストで固定し、現在のソースから SGLang をインストールして、`ghcr.io/tsukinokan-studio/tsukinokan-sglang:dev` を自動ビルド）
 - **`v100`**：Tesla V100（SM70）先行対応ブランチ（`ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100` を自動ビルド；`dev` と同様の先行開発スタイルで `main` + SM70 FP16 / Triton Split-K W4A16 パッチを統合、Day-0 新モデルベースは含まず；実機 V100 での十分なテストは未完了）
 
 > **アップストリームと Fork ネットワークについて：** 本リポジトリは [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（Apache-2.0）をベースにしており、引き続き上流の変更を追従しています。GitHub の Fork ネットワークに属していないのは、リポジトリ作成時に Fork ボタンから作成し忘れたためであり意図的なものではありません。すでにパッケージやリリースが稼働しているため、このまま維持しています。
