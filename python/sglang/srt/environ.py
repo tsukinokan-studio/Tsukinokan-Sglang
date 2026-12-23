@@ -380,6 +380,9 @@ class Envs:
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
+    # SM86 (e.g. RTX 3080/3090) opt-in for the fused Triton QSA decode when
+    # FA2 is installed. Off by default, SM86 only, other architectures unaffected.
+    SGLANG_OPT_USE_SM86_QSA_FUSED_DECODE = EnvBool(False)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.

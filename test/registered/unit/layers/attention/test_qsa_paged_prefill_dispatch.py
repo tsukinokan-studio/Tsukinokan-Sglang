@@ -1,11 +1,13 @@
 """Unit tests for in-place paged QSA prefill dispatch in QwenSparseAttnBackend."""
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_module
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -262,6 +264,56 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         ck_mock.assert_called_once()
         self.assertEqual(case.pool.store_calls, 0)
         self.assertEqual(tuple(out.shape), (sum(case.extend_lens), 4 * 16))
+
+
+class TestQSAFusedDecodeDispatch(CustomTestCase):
+    """SGLANG_OPT_USE_SM86_QSA_FUSED_DECODE opts SM86 into the fused Triton
+    decode even with FA2 installed; other architectures and the default-off
+    behavior are unchanged."""
+
+    def test_flag_defaults_off(self):
+        self.assertIs(envs.SGLANG_OPT_USE_SM86_QSA_FUSED_DECODE.default, False)
+
+    def _dispatch(self, capability, *, fa2_installed, env_value):
+        qsa_backend_module._should_use_triton_packed_decode.cache_clear()
+        try:
+            with (
+                patch.object(qsa_backend_module, "is_hip", return_value=False),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(
+                    torch.cuda, "get_device_capability", return_value=capability
+                ),
+                patch.dict(
+                    sys.modules, {"flash_attn": Mock() if fa2_installed else None}
+                ),
+                envs.SGLANG_OPT_USE_SM86_QSA_FUSED_DECODE.override(env_value),
+            ):
+                return qsa_backend_module._should_use_triton_packed_decode(0)
+        finally:
+            qsa_backend_module._should_use_triton_packed_decode.cache_clear()
+
+    def test_sm86_fa2_installed_defaults_to_fa2_path(self):
+        self.assertFalse(self._dispatch((8, 6), fa2_installed=True, env_value=False))
+
+    def test_sm86_fa2_installed_env_on_selects_fused_decode(self):
+        self.assertTrue(self._dispatch((8, 6), fa2_installed=True, env_value=True))
+
+    def test_sm86_without_fa2_still_uses_triton_decode(self):
+        self.assertTrue(self._dispatch((8, 6), fa2_installed=False, env_value=False))
+        self.assertTrue(self._dispatch((8, 6), fa2_installed=False, env_value=True))
+
+    def test_other_architectures_unaffected(self):
+        # The opt-in must not change SM80/SM89 behavior even when enabled.
+        for capability in ((8, 0), (8, 9)):
+            self.assertFalse(
+                self._dispatch(capability, fa2_installed=True, env_value=True)
+            )
+            self.assertTrue(
+                self._dispatch(capability, fa2_installed=False, env_value=True)
+            )
+        # SM90 and above never consult the SM86 opt-in, even when it is on.
+        self.assertFalse(self._dispatch((9, 0), fa2_installed=True, env_value=True))
+        self.assertFalse(self._dispatch((9, 0), fa2_installed=False, env_value=True))
 
 
 if __name__ == "__main__":

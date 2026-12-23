@@ -266,8 +266,11 @@ def _should_use_triton_packed_decode(device_index: Optional[int]) -> bool:
         return True
     if not torch.cuda.is_available():
         return False
-    major, _ = torch.cuda.get_device_capability(device_index)
+    major, minor = torch.cuda.get_device_capability(device_index)
     if major < 9:
+        # SM86 opt-in: pick the fused Triton decode even when FA2 is installed.
+        if (major, minor) == (8, 6) and envs.SGLANG_OPT_USE_SM86_QSA_FUSED_DECODE.get():
+            return True
         try:
             from flash_attn import flash_attn_varlen_func as _  # noqa: F401
         except ImportError:
