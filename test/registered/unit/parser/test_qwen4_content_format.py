@@ -1,5 +1,8 @@
+import threading
 import unittest
+from collections import OrderedDict
 from types import SimpleNamespace
+from unittest import mock
 
 from tokenizers import Tokenizer, models
 from transformers import PreTrainedTokenizerFast
@@ -57,6 +60,64 @@ class TestQwen4ContentFormat(CustomTestCase):
     def test_qwen4_jinja_template_is_detected(self):
         template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
         self.assertEqual(self._format("qwen4_exp", template), "string")
+
+
+class TestQwen4SegmentTokenCache(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.tokenize = mock.Mock(
+            side_effect=lambda text, allow_special: list(map(ord, text))
+        )
+        tokenizer = SimpleNamespace(tokenize_segment=self.tokenize)
+        encoder = SimpleNamespace(
+            encode=lambda messages, **kwargs: [
+                SimpleNamespace(text=m["content"], allow_special=False)
+                for m in messages
+            ]
+        )
+        self.cache = OrderedDict()
+        self.chat = object.__new__(OpenAIServingChat)
+        self.chat.tokenizer_manager = SimpleNamespace(tokenizer=tokenizer)
+        self.chat._qwen4_chat_encoder_cls = lambda tokenizer: encoder
+        self.chat._qwen4_encode_kwarg_names = frozenset()
+        self.chat._qwen4_segment_token_cache = self.cache
+        self.chat._qwen4_segment_token_cache_lock = threading.Lock()
+        self.chat._qwen4_segment_token_cache_total_tokens = 0
+        patcher = mock.patch.multiple(
+            OpenAIServingChat.__module__,
+            _QWEN4_SEGMENT_TOKEN_CACHE_MAX_TOKENS=4,
+            _QWEN4_SEGMENT_TOKEN_CACHE_MAX_SIZE=2,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _encode(self, *texts):
+        return self.chat._encode_qwen4_chat_segments_cached(
+            [{"role": "user", "content": text} for text in texts],
+            tools=None,
+            add_generation_prompt=False,
+            template_kwargs={},
+        )
+
+    def test_hit_promotes_entry_before_size_eviction(self):
+        self._encode("a", "b", "a", "c")
+        self.assertEqual(self.tokenize.call_count, 3)
+        self.assertEqual([key[0] for key in self.cache], ["a", "c"])
+        self.assertEqual(self.chat._qwen4_segment_token_cache_total_tokens, 2)
+
+    def test_exact_budget_segment_evicts_multiple_entries(self):
+        self._encode("aa", "bb")
+        self.assertEqual(len(self.cache), 2)
+        self.assertEqual(self._encode("abcd"), list(map(ord, "abcd")))
+        self.assertEqual([key[0] for key in self.cache], ["abcd"])
+        self.assertEqual(self.chat._qwen4_segment_token_cache_total_tokens, 4)
+
+    def test_oversized_segment_leaves_cache_unchanged(self):
+        self._encode("aa", "bb")
+        before = self.cache.copy()
+        self.assertEqual(self._encode("abcde"), list(map(ord, "abcde")))
+        self.assertEqual(self.cache, before)
+        self.assertEqual(self.chat._qwen4_segment_token_cache_total_tokens, 4)
 
 
 class TestQwen4InlineSystemSupport(CustomTestCase):

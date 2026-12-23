@@ -214,6 +214,7 @@ logger = logging.getLogger(__name__)
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
 _QWEN4_SEGMENT_TOKEN_CACHE_MAX_SIZE = 4096
+_QWEN4_SEGMENT_TOKEN_CACHE_MAX_TOKENS = 1 << 20
 _TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES = 256
 # A 177-tool strict tag with its key takes about 1 MiB.
 _TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES = 64 << 20
@@ -1526,6 +1527,7 @@ class OpenAIServingChat(OpenAIServingBase):
             tuple[Any, int, bool], tuple[int, ...]
         ] = OrderedDict()
         self._qwen4_segment_token_cache_lock = threading.Lock()
+        self._qwen4_segment_token_cache_total_tokens = 0
         self._qwen4_chat_encoder_cls = None
         self._qwen4_encode_kwarg_names: frozenset[str] = frozenset()
         if self.is_qwen4_tokenizer and hasattr(tokenizer, "tokenize_segment"):
@@ -4103,10 +4105,16 @@ class OpenAIServingChat(OpenAIServingBase):
                     if existing is not None:
                         toks = existing
                         cache.move_to_end(seg_key)
-                    else:
+                    elif len(toks) <= _QWEN4_SEGMENT_TOKEN_CACHE_MAX_TOKENS:
                         cache[seg_key] = toks
-                        if len(cache) > _QWEN4_SEGMENT_TOKEN_CACHE_MAX_SIZE:
-                            cache.popitem(last=False)
+                        self._qwen4_segment_token_cache_total_tokens += len(toks)
+                        while (
+                            len(cache) > _QWEN4_SEGMENT_TOKEN_CACHE_MAX_SIZE
+                            or self._qwen4_segment_token_cache_total_tokens
+                            > _QWEN4_SEGMENT_TOKEN_CACHE_MAX_TOKENS
+                        ):
+                            _, evicted = cache.popitem(last=False)
+                            self._qwen4_segment_token_cache_total_tokens -= len(evicted)
             prompt_ids.extend(toks)
         return prompt_ids
 
