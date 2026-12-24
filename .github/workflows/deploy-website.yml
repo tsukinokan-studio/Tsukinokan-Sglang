@@ -3,7 +3,7 @@ name: Deploy Website to Cloudflare Workers
 on:
   push:
     branches:
-      - main
+      - dev
     paths:
       - 'website/**'
       - '.github/workflows/deploy-website.yml'
@@ -11,6 +11,7 @@ on:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     defaults:
       run:
