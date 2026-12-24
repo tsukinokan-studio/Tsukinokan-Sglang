@@ -856,34 +856,49 @@ class Fp8LinearMethod(LinearMethodBase):
             )
 
             mx_weight, mx_scale = layer.weight.data, layer.weight_scale_inv.data
-            qweight, scale = convert_mxfp8_weight_to_block_fp8(
-                mx_weight, mx_scale, block=128
-            )
-            layer.weight = Parameter(qweight, requires_grad=False)
-            if (
-                _use_aiter
-                and _is_gfx95_supported
-                and self.w8a8_block_fp8_linear is aiter_w8a8_block_fp8_linear
-            ):
-                # rowwise-fp8 copy for the small-M path of aiter_w8a8_block_fp8_linear;
-                # the later bpreshuffle is an in-place copy_, so these attrs survive
-                weight_fp32 = dequant_mxfp8_2d_to_bf16(mx_weight, mx_scale).float()
-                fp8_max = torch.finfo(torch.float8_e4m3fn).max
-                row_scale = (
-                    weight_fp32.abs().amax(dim=1, keepdim=True).clamp(min=1e-12)
-                    / fp8_max
+            if self.use_marlin:
+                # gptq_marlin only instantiates kFE4M3fn for group_size in
+                # {-1, 128} (BIGGROUP_GET_IF). Converting 1x32 MXFP8 -> 128x128
+                # breaks non-128-divisible TP shards (e.g. Muse-Glimmer vision
+                # fc2: 8960/4 = 2240) and adds re-quantization loss. Dequantize
+                # losslessly to orig_dtype and run native cuBLAS linear instead.
+                orig_dtype = getattr(layer, "orig_dtype", torch.bfloat16)
+                deq_weight = dequant_mxfp8_2d_to_bf16(mx_weight, mx_scale).to(
+                    orig_dtype
                 )
-                layer.weight._ptpc_weight = shuffle_weight(
-                    (weight_fp32 / row_scale)
-                    .clamp(-fp8_max, fp8_max)
-                    .to(torch.float8_e4m3fn),
-                    (16, 16),
+                layer.weight = Parameter(deq_weight, requires_grad=False)
+                del layer.weight_scale_inv
+                layer._mxfp8_dequant_bf16 = True
+                return
+            else:
+                qweight, scale = convert_mxfp8_weight_to_block_fp8(
+                    mx_weight, mx_scale, block=128
                 )
-                layer.weight._ptpc_scale = row_scale
-            layer.weight_scale_inv = Parameter(scale, requires_grad=False)
-            self.use_mxfp8 = False
-            self.convert_mxfp8_to_block = False
-            self.weight_block_size = [128, 128]
+                layer.weight = Parameter(qweight, requires_grad=False)
+                if (
+                    _use_aiter
+                    and _is_gfx95_supported
+                    and self.w8a8_block_fp8_linear is aiter_w8a8_block_fp8_linear
+                ):
+                    # rowwise-fp8 copy for the small-M path of aiter_w8a8_block_fp8_linear;
+                    # the later bpreshuffle is an in-place copy_, so these attrs survive
+                    weight_fp32 = dequant_mxfp8_2d_to_bf16(mx_weight, mx_scale).float()
+                    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+                    row_scale = (
+                        weight_fp32.abs().amax(dim=1, keepdim=True).clamp(min=1e-12)
+                        / fp8_max
+                    )
+                    layer.weight._ptpc_weight = shuffle_weight(
+                        (weight_fp32 / row_scale)
+                        .clamp(-fp8_max, fp8_max)
+                        .to(torch.float8_e4m3fn),
+                        (16, 16),
+                    )
+                    layer.weight._ptpc_scale = row_scale
+                layer.weight_scale_inv = Parameter(scale, requires_grad=False)
+                self.use_mxfp8 = False
+                self.convert_mxfp8_to_block = False
+                self.weight_block_size = [128, 128]
         elif self.use_mxfp8:
             # MXFP8 (e4m3fn + UE8M0) must NOT be fnuz-normalized; check before
             # the fnuz branch since is_fp8_fnuz() is also True on gfx942.
@@ -1522,7 +1537,7 @@ class Fp8LinearMethod(LinearMethodBase):
         if _is_xpu and self.use_xpu_w8a16:
             prepare_xpu_fp8_w8a16_layer(layer, self.block_quant)
 
-        if self.use_marlin:
+        if self.use_marlin and not getattr(layer, "_mxfp8_dequant_bf16", False):
             if self.block_quant:
                 layer.weight_block_size = self.weight_block_size
             prepare_fp8_layer_for_marlin(layer, not self.block_quant)
@@ -1535,6 +1550,9 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_mxfp8_dequant_bf16", False):
+            return torch.nn.functional.linear(x, layer.weight, bias)
+
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
                 input=x,
