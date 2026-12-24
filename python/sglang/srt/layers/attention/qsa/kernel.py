@@ -9,9 +9,11 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
+from sglang.srt.utils import is_cuda, is_hip, is_npu
 
 _is_npu = is_npu()
+_is_cuda = is_cuda()
 
 
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
@@ -48,7 +50,9 @@ def qsa_fast_topk(
         return fast_topk(logits, lengths, topk, starts)
 
     if logits.is_cuda:
-        if is_batch_invariant_mode_enabled() and not is_hip():
+        sm = torch.cuda.get_device_capability(logits.device) if _is_cuda else (0, 0)
+        pre_sm75 = _is_cuda and sm < (7, 5)
+        if is_batch_invariant_mode_enabled() and not is_hip() and not pre_sm75:
             from flashinfer import TopKTieBreak, top_k_ragged_transform
 
             return top_k_ragged_transform(
@@ -70,11 +74,11 @@ def qsa_fast_topk(
         # ``torch.all(starts == 0)`` check.
         if (
             starts_all_zero is not False
-            and torch.cuda.get_device_capability(logits.device) == (7, 0)
+            and sm == (7, 0)
             and (
                 starts_all_zero
                 if starts_all_zero is not None
-                else bool(torch.all(starts == 0))
+                else (not torch.cuda.is_current_stream_capturing() and bool(torch.all(starts == 0)))
             )
         ):
             from sglang.srt.layers.attention.qsa.tsuki_sm70_qsa_prefill import (
@@ -91,17 +95,27 @@ def qsa_fast_topk(
                     tsuki_topk_result = None
                 if tsuki_topk_result is not None:
                     return tsuki_topk_result
+        # Pre-SM75 has neither the new DeepSeek-V4 JIT top-k nor FlashInfer.
+        # Reuse the dev Torch reference rather than the removed fast_topk module.
+        # Deterministic mode uses stable ties without a device-to-host sync.
+        if pre_sm75:
+            from sglang.srt.layers.attention.dsa.dsa_topk_backend import _topk_unfused
 
-        # The JIT fast_topk ships with the sglang python package and carries a
-        # torch.topk reference under SM75, so any k it supports works without
-        # the AOT sgl_kernel binary.
-        from sglang.kernels.ops.attention.fast_topk import (
-            _FAST_TOPK_SUPPORTED_K,
-            fast_topk,
-        )
+            if is_batch_invariant_mode_enabled():
+                def stable_topk(scores, k, dim=-1):
+                    indices = torch.argsort(
+                        scores, dim=dim, descending=True, stable=True
+                    ).narrow(dim, 0, k)
+                    return scores.gather(dim, indices), indices
 
-        if topk in _FAST_TOPK_SUPPORTED_K:
-            return fast_topk(logits, lengths, topk=topk, row_starts=starts)
+                return _topk_unfused(
+                    logits, lengths, topk, row_starts=starts, topk_op=stable_topk
+                )
+            return _topk_unfused(logits, lengths, topk, row_starts=starts)
+        # ROCm's AOT fast_topk_v2 only supports k=2048.
+        if _is_cuda or topk == 512:
+            return topk_unfused_v2(logits, lengths, topk, row_starts=starts)
+
         from sgl_kernel import top_k as top_k_module
 
         supported_topk = getattr(top_k_module, "_FAST_TOPK_SUPPORTED_K", (2048,))

@@ -136,6 +136,9 @@ _is_npu = is_npu()
 _use_aiter = use_aiter()
 
 if _is_npu:
+    from sgl_kernel_npu.operators.activation import (
+        fused_sigmoid_mul as npu_fused_sigmoid_mul,
+    )
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
@@ -172,6 +175,12 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     allocates a new bridge when ``output`` is None."""
     # Read the live batch on every replay of this eager break.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
+    if forward_batch.global_num_token_non_padded_cpu == 0:
+        # Idle DP ranks replay a dummy EXTEND graph for collective participation.
+        # Their skipped metadata init can leave the preceding request mapping.
+        assert output is not None, "qsa top-k bridge not allocated before replay"
+        output.zero_()
+        return
     topk = layer._compute_qsa_topk_indices_eager(
         hidden_states=hidden_states,
         positions=positions,
@@ -664,6 +673,14 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _is_npu:
+            from sgl_kernel_npu.operators.norm import (
+                can_use_grouped_gemma_rmsnorm,
+                grouped_gemma_rmsnorm,
+            )
+
+            if can_use_grouped_gemma_rmsnorm(x, self.weight, self.group_size):
+                return grouped_gemma_rmsnorm(x, self.weight, self.group_size, self.eps)
         if (
             not _is_npu
             and x.is_cuda
@@ -1041,12 +1058,15 @@ def _gather_ple_embedding_from_pinned_kernel(
     local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
+    # Ids outside the shard must not touch the table over PCIe: mask the load off
+    # (local_idx stays 0 as a safe fallback) and let the store below write zeros.
+    load_mask = in_range & mask
     if is_fp8:
         # SM8x/SM86 lacks native FP8 load lowering in Triton; read raw uint8 and decode IEEE E4M3FN bitwise.
         fp8_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
         raw = tl.load(
             fp8_ptr + local_idx * embedding_dim + offsets,
-            mask=mask,
+            mask=load_mask,
             other=0,
         ).to(tl.int32)
         sign = (raw >> 7) & 1
@@ -1065,7 +1085,7 @@ def _gather_ple_embedding_from_pinned_kernel(
         )
         values = tl.load(
             src_ptr + local_idx * embedding_dim + offsets,
-            mask=mask,
+            mask=load_mask,
             other=0.0,
         ).to(output_ptr.dtype.element_ty)
     tl.store(
@@ -1273,20 +1293,25 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         ids = flat_ids.cpu()  # a prefill chunk's ids: one sync, as the page hint takes
         in_range = (ids >= vocab_start) & (ids < vocab_end)
         rows, inverse = torch.unique(ids[in_range] - vocab_start, return_inverse=True)
-        if rows.numel() == 0:
-            # The kernel reads row 0 for an id outside the shard before zeroing it.
-            rows = torch.zeros(1, dtype=torch.int64)
+        local = torch.full(ids.shape, -1, dtype=torch.int64)
+        local[in_range] = inverse
+        device = flat_ids.device
         # [rows, row bytes], whatever the dtype.
         table = self.weight.data.view(torch.uint8)
+        if rows.numel() == 0:
+            # Every id is outside the shard. The kernel masks its table load off for
+            # these ids, so hand it a valid non-empty device scratch instead of
+            # reading table row 0 and staging a copy nobody reads.
+            staged = torch.empty((1, table.shape[1]), dtype=torch.uint8, device=device)
+            return staged.view(self.weight.dtype), local.pin_memory().to(
+                device, non_blocking=True
+            )
         # The copy below runs on one thread: queue every cold row's read first.
         advise_rows_willneed(self._table_fd, rows, table.shape[1])
         staged = torch.empty(
             (rows.numel(), table.shape[1]), dtype=torch.uint8, pin_memory=True
         )
         torch.index_select(table, 0, rows, out=staged)
-        local = torch.full(ids.shape, -1, dtype=torch.int64)
-        local[in_range] = inverse
-        device = flat_ids.device
         staged = staged.to(device, non_blocking=True).view(self.weight.dtype)
         return staged, local.pin_memory().to(device, non_blocking=True)
 
@@ -2335,8 +2360,10 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        idle_qsa = self.is_qsa and _get_ple_forward_mode(forward_batch).is_idle()
         overlap_indexer = (
             self.is_qsa
+            and not idle_qsa
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
@@ -2355,6 +2382,11 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        if idle_qsa:
+            # Padded draft ranks still participate in the projections, but have
+            # no live sparse indices or output gate to apply.
+            output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
+            return output
         if self.kv_fp4_quant:
             k = _kv_fp4_round_trip(k, self.head_dim)
             v = _kv_fp4_round_trip(v, self.head_dim)
@@ -2385,7 +2417,12 @@ class Qwen4ExpAttentionDecoderLayer(
             gate = None
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if gate is not None:
-            if attn_output.is_cuda:
+            # The NPU compatibility layer can also report is_cuda.
+            if _is_npu:
+                attn_output = npu_fused_sigmoid_mul(
+                    attn_output, gate.reshape_as(attn_output)
+                )
+            elif attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)

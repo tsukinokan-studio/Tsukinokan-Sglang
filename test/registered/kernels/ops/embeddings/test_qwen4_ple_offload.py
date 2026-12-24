@@ -153,6 +153,79 @@ def test_qwen4_ple_pinned_gather_shard_boundaries_and_out_buffer():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("embedding_dim", [13, 257])
+def test_qwen4_ple_pinned_gather_outside_shard_writes_zeros(dtype, embedding_dim):
+    """Ids outside the shard gather zero rows and ids inside gather exact rows, for
+    both table dtypes and dims that are not a multiple of the kernel's BLOCK_D. The
+    kernel masks the table load off for out-of-shard ids, so those rows are written
+    as zeros without reading the table (row 0 below is non-zero)."""
+    source = _make_source_embedding(
+        embedding_dim=embedding_dim, dtype=dtype, vocab_start=4, vocab_end=8
+    )
+    offloaded = Qwen4ExpPinnedHostEmbedding(source)
+    values = (
+        torch.arange(8 * embedding_dim, dtype=torch.float32, device=DEVICE)
+        .reshape(8, embedding_dim)
+        % 31
+        - 15
+    )
+    _load_rows(offloaded, values.to(dtype))
+    reference = values[4:8].to(dtype).to(torch.bfloat16)
+
+    outside = torch.tensor([[-1, 2, 3], [8, 9, 100]], device=DEVICE)
+    output = torch.full(
+        (*outside.shape, embedding_dim), torch.nan, dtype=torch.bfloat16, device=DEVICE
+    )
+    actual = offloaded.gather(outside, out=output)
+    assert actual.data_ptr() == output.data_ptr()
+    torch.testing.assert_close(actual, torch.zeros_like(output), rtol=0, atol=0)
+
+    mixed = torch.tensor([[4, 5, 9], [2, 7, 100]], device=DEVICE)
+    expected = torch.zeros_like(output)
+    expected[0, 0] = reference[0]
+    expected[0, 1] = reference[1]
+    expected[1, 1] = reference[3]
+    torch.testing.assert_close(offloaded.gather(mixed), expected, rtol=0, atol=0)
+
+
+def test_qwen4_ple_stage_rows_outside_shard_uses_scratch(monkeypatch):
+    """Every id outside the shard: no WILLNEED advice and no table row is read, the
+    kernel gets a valid non-empty device scratch, and every id remaps to -1. A mixed
+    batch still stages exactly its in-shard rows."""
+    embedding_dim = 13
+    source = _make_source_embedding(
+        embedding_dim=embedding_dim, vocab_start=4, vocab_end=8, org_vocab_size=8
+    )
+    offloaded = Qwen4ExpPinnedHostEmbedding(source)
+    rows = (
+        torch.arange(8 * embedding_dim, dtype=torch.float32, device=DEVICE)
+        .reshape(8, embedding_dim)
+        % 31
+        - 15
+    ).to(torch.bfloat16)
+    _load_rows(offloaded, rows)
+    advised = []
+    monkeypatch.setattr(
+        qwen4_exp_module,
+        "advise_rows_willneed",
+        lambda fd, staged_rows, row_bytes: advised.append(staged_rows.tolist()),
+    )
+
+    outside = torch.full((64,), 2, dtype=torch.int64, device=DEVICE)
+    staged, local = offloaded._stage_rows(outside, 4, 8)
+    assert advised == []  # row 0 is never read, so nothing is advised
+    assert staged.device.type == DEVICE
+    assert staged.numel() > 0  # the kernel must not receive an empty pointer
+    assert local.tolist() == [-1] * 64
+
+    mixed = torch.tensor([4, 9, 5, 2, 7, 100], dtype=torch.int64, device=DEVICE)
+    staged, local = offloaded._stage_rows(mixed, 4, 8)
+    assert local.tolist() == [0, -1, 1, -1, 2, -1]
+    assert advised == [[0, 1, 3]]
+    torch.testing.assert_close(staged.cpu(), rows[[4, 5, 7]].cpu(), rtol=0, atol=0)
+
+
 def test_qwen4_ple_pinned_gather_empty_input():
     offloaded = Qwen4ExpPinnedHostEmbedding(_make_source_embedding())
     _load_rows(offloaded, torch.zeros((8, 7), dtype=torch.bfloat16, device=DEVICE))

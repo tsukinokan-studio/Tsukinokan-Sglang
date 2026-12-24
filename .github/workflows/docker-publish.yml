@@ -11,6 +11,9 @@ on:
       - 'scripts/**'
       - 'Dockerfile'
       - '.github/workflows/docker-publish.yml'
+      - 'rust/**'
+      - 'proto/**'
+      - '.dockerignore'
     tags:
       - 'v*'
   pull_request:
@@ -23,6 +26,9 @@ on:
       - 'scripts/**'
       - 'Dockerfile'
       - '.github/workflows/docker-publish.yml'
+      - 'rust/**'
+      - 'proto/**'
+      - '.dockerignore'
   workflow_dispatch:
 
 permissions:
@@ -69,7 +75,7 @@ jobs:
 
       # Reclaim ~50-60 GB on GitHub Actions Ubuntu runners for 30+ GB image builds.
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871  # pinned to current main SHA (was @main)
         with:
           tool-cache: false
           android: true
@@ -109,6 +115,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-args: |
+            TSUKINOKAN_BUILD_COMMIT=${{ github.sha }}
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}

@@ -9,9 +9,8 @@ tuning profile before the server starts:
   contiguous block (e.g. ``0,2,1,3`` for two cross-linked pairs),
 * ``setdefault`` a set of NCCL environment knobs suited to multi-GPU
   NVLink machines, so explicit user env vars always win,
-* disable the custom all-reduce when the tensor-parallel group is larger
-  than the largest NVLink island, or on PCIe-only machines with
-  ``tp_size > 2``.
+* leave custom all-reduce selection to per-process-group backend checks.
+  PCIe-only devices may have a supported alternative to legacy NVLink AR.
 
 Everything here is best-effort: :func:`apply_tsukinokan_topology_tuning`
 never raises, and it is a no-op when ``nvidia-smi`` is unavailable or
@@ -24,7 +23,6 @@ import logging
 import os
 import re
 import subprocess
-import sys
 from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -303,6 +301,16 @@ def select_gpus(ordered: List[int], topology: Dict[str, object], world: int) -> 
     as few NVLink boundaries as possible; leftover slots are filled from
     the remaining GPUs in island order.
     """
+    # PCIe-only GPU sets have singleton NVLink components. Prefer a dense
+    # same-NUMA group instead of raw PCIe numbering (which can cross sockets).
+    if topology.get("classification") == "pcie_only" and topology.get("numa_nodes"):
+        nodes = topology["numa_nodes"]
+        if all(node not in (None, "N/A") for node in nodes):
+            groups: Dict[str, List[int]] = {}
+            for gpu, node in enumerate(nodes):
+                groups.setdefault(node, []).append(gpu)
+            ranked = sorted(groups.values(), key=lambda g: (-len(g), g[0]))
+            return [gpu for group in ranked for gpu in group][:world]
     comps = [list(comp) for comp in topology["components"]]  # type: ignore[union-attr]
     chosen: List[int] = []
     for comp in comps:
@@ -332,6 +340,7 @@ def _apply_nccl_defaults(
     multi_gpu: bool = True,
     single_node: bool = True,
     pcie_attn_dp: bool = False,
+    full_nvlink: Optional[bool] = None,
 ) -> List[str]:
     """``setdefault`` the Tsukinokan NCCL knobs; return what was applied.
 
@@ -348,7 +357,8 @@ def _apply_nccl_defaults(
     knobs: List = []
     if single_node:
         knobs += list(_SINGLE_NODE_DEFAULTS)
-    if has_nvlink:
+    # Forcing NVL on partial islands would disable useful PCIe P2P.
+    if (has_nvlink if full_nvlink is None else full_nvlink):
         knobs += list(_NVLINK_DEFAULTS)
     if cross_numa:
         knobs += list(_CROSS_NUMA_DEFAULTS)
@@ -449,17 +459,52 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
                 "[Tsukinokan-Sglang] Auto-topology: normalized NCCL_P2P_LEVEL=NODE -> SYS "
                 "(NCCL only accepts LOC/NVL/PIX/PXB/PHB/SYS)."
             )
-        has_nvlink = bool(topology["nvlink_pairs"])
-        cross_numa = bool(topology["nvlink_cross_numa"]) or bool(
-            topology["cross_numa_pairs"]
+        # Tune the actual visible device subset, not unrelated idle GPUs.
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+        if visible:
+            try:
+                active = [int(gpu.strip()) for gpu in visible.split(",")][:world]
+                if (
+                    not active
+                    or len(set(active)) != len(active)
+                    or any(gpu not in identity for gpu in active)
+                ):
+                    raise ValueError("unresolved visible devices")
+            except ValueError:
+                logger.info(
+                    "[Tsukinokan-Sglang] Auto-topology: cannot map explicit visible GPU IDs; "
+                    "leaving topology-dependent defaults unchanged."
+                )
+                return
+        else:
+            active = identity[:world]
+        active_set = set(active)
+        active_nvlink = {
+            (i, j)
+            for i, j in topology["nvlink_pairs"]
+            if i in active_set and j in active_set
+        }
+        has_nvlink = bool(active_nvlink)
+        full_nvlink = (
+            len(active) > 1
+            and len(active_nvlink) == len(active) * (len(active) - 1) // 2
         )
+        cross_numa = any(
+            i in active_set and j in active_set
+            for i, j in topology["cross_numa_pairs"]
+        )
+        nodes = topology.get("numa_nodes")
+        if nodes is not None:
+            actual_nodes = {nodes[i] for i in active if nodes[i] is not None}
+            cross_numa = cross_numa or len(actual_nodes) > 1
         single_node = (getattr(server_args, "nnodes", 1) or 1) == 1
         attn_dp_size = getattr(server_args, "attn_dp_size", 1) or 1
-        pcie_attn_dp = (not has_nvlink) and attn_dp_size > 1
+        pcie_attn_dp = not has_nvlink and attn_dp_size > 1
         applied = _apply_nccl_defaults(
             has_nvlink=has_nvlink,
+            full_nvlink=full_nvlink,
             cross_numa=cross_numa,
-            multi_gpu=(n >= 2 and classification != "unknown"),
+            multi_gpu=(len(active) >= 2 and classification != "unknown"),
             single_node=single_node,
             pcie_attn_dp=pcie_attn_dp,
         )
@@ -469,37 +514,11 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
                 ", ".join(applied),
             )
 
-        # 3) Disable custom all-reduce when the TP group exceeds the largest
-        #    NVLink block, or on PCIe-only machines with tp_size > 2.
-        tp_size = getattr(server_args, "tp_size", 1) or 1
-        largest_block = max(
-            (len(comp) for comp in topology["components"] if len(comp) >= 2),
-            default=0,
-        )
-        explicit = any(
-            arg == "--disable-custom-all-reduce"
-            or arg.startswith("--disable-custom-all-reduce=")
-            for arg in sys.argv
-        )
-        if classification == "pcie_only":
-            should_disable = tp_size > 2
-        else:
-            should_disable = tp_size > largest_block
         if getattr(server_args, "dtype", None) in ("float16", "half"):
             os.environ.setdefault("SGLANG_MAMBA_CONV_DTYPE", "float16")
-
-        if (
-            should_disable
-            and not explicit
-            and not getattr(server_args, "disable_custom_all_reduce", False)
-        ):
-            server_args.disable_custom_all_reduce = True
-            logger.info(
-                "[Tsukinokan-Sglang] Auto-topology: disable_custom_all_reduce=True "
-                "(tp_size=%s, largest NVLink block=%s).",
-                tp_size,
-                largest_block,
-            )
+        # Do not globally disable custom all-reduce. Runtime per-group checks
+        # reject unsupported legacy kernels but permit the SM70 host backend
+        # and other supported implementations. Explicit disable remains intact.
     except Exception as exc:  # never block server startup
         logger.warning(
             "[Tsukinokan-Sglang] Auto-topology: unexpected error (%s); "
@@ -761,6 +780,37 @@ def run_self_test() -> int:
         apply_tsukinokan_topology_tuning(_DummyArgs(tp_size=2, attn_dp_size=2, nnodes=1))
         assert "NCCL_P2P_DISABLE" not in os.environ
         assert "NCCL_CUMEM_ENABLE" not in os.environ
+        # Regression: 3+4 PCIe NUMA split. TP4 must select the four-card socket,
+        # not GPU0..3. An unrelated socket must not force extra NCCL channels
+        # or turn off every custom backend.
+        groups = [0, 0, 0, 1, 1, 1, 1]
+        rows = [
+            ["X" if i == j else ("PHB" if groups[i] == groups[j] else "SYS")
+             for j in range(7)]
+            for i in range(7)
+        ]
+        seven = "\n".join(
+            ["\t" + "\t".join(f"GPU{i}" for i in range(7))
+             + "\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID"]
+            + [
+                f"GPU{i}\t" + "\t".join(row)
+                + f"\t0-17\t{groups[i]}\tN/A"
+                for i, row in enumerate(rows)
+            ]
+        )
+        globals()["_run_nvidia_smi_topo"] = lambda timeout=3.0: seven
+        for key in ("CUDA_VISIBLE_DEVICES", "NCCL_MIN_NCHANNELS",
+                    "NCCL_P2P_LEVEL", "NCCL_P2P_DISABLE", "NCCL_CUMEM_ENABLE"):
+            os.environ.pop(key, None)
+        probe = _DummyArgs(tp_size=4)
+        apply_tsukinokan_topology_tuning(probe)
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "3,4,5,6"
+        assert "NCCL_MIN_NCHANNELS" not in os.environ
+        assert not probe.disable_custom_all_reduce
+        probe.disable_custom_all_reduce = True
+        apply_tsukinokan_topology_tuning(probe)
+        assert probe.disable_custom_all_reduce
+
     finally:
         globals()["_run_nvidia_smi_topo"] = orig_run
         globals()["_cuda_is_initialized"] = orig_init

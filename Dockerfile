@@ -1,57 +1,13 @@
 # syntax=docker/dockerfile:1
-# ============================================================================
-# Tsukinokan-Sglang - v100 branch image (Tesla V100 / SM70 target)
-#
-# CUDA 12.8 toolkit + PyTorch cu126 wheels + TORCH_CUDA_ARCH_LIST=7.0.
-#
-# This branch is intentionally independent from the CUDA 13 upstream base:
-# the image is built from source on a clean CUDA 12.8 toolkit, so it ships
-# no CUDA 13 / cu130 components. The V100 runtime path uses Triton JIT
-# kernels compiled for sm_70 and a float16 code path; the CUDA-13-only
-# Python extras (flashinfer[cu13], humming-kernels[cu13], cutlass-dsl[cu13],
-# nvshmem4py-cu13, cuda-python>=13) are excluded at install time.
-#
-# sglang's pyproject.toml pins a newer CUDA-13 torch stack (torch==2.15.0 /
-# torchaudio==2.11.1 / torchvision==0.29.2), while the download.pytorch.org
-# cu126 index stops at torch==2.14.1+cu126 / torchvision==0.29.1+cu126 /
-# torchaudio==2.11.0+cu126 -- the latest CUDA-12 build that still carries
-# sm_70 (Volta) kernels. The sed step below strips those exact pins before
-# installing sglang so pip keeps the preinstalled cu126 wheels.
-#
-# VERIFICATION: the cu126 wheels pinned below (torch 2.14.1+cu126,
-# torchvision 0.29.1+cu126, torchaudio 2.11.0+cu126) are published on
-# download.pytorch.org/whl/cu126 (checked 2026-12-22); the SM70 hard gate
-# below verifies sm_70 at build time.
-# ============================================================================
-
-ARG CUDA_VERSION=12.8.1
-ARG UV_VERSION=latest
-ARG PYTHON_VERSION=3.12
-
-# PyTorch stack: cu126 local variant of the versions sglang pins.
-ARG TORCH_VERSION=2.14.1+cu126
-ARG TORCHVISION_VERSION=0.29.1+cu126
-ARG TORCHAUDIO_VERSION=2.11.0+cu126
-ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu126
-
-FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
-
-FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu22.04 AS base
-
-ARG PYTHON_VERSION
-ARG TORCH_VERSION
-ARG TORCHVISION_VERSION
-ARG TORCHAUDIO_VERSION
-ARG TORCH_INDEX_URL
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    CUDA_HOME=/usr/local/cuda \
-    TORCH_CUDA_ARCH_LIST="7.0" \
-    PATH="/usr/local/cuda/bin:${PATH}" \
-    LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
+# =====================================================================
+# Build provenance; CI injects the commit under test via --build-arg.
+ARG TSUKINOKAN_BUILD_COMMIT=unknown
+ENV SGLANG_BUILD_COMMIT=${TSUKINOKAN_BUILD_COMMIT} \
+    SGLANG_BUILD_URL="" \
+    SGLANG_IMAGE_TAG=""
 
 LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsukinokan-Sglang" \
-      org.opencontainers.image.description="Tsukinokan-Sglang v100 branch: Tesla V100 (SM70) target on CUDA 12.8 + PyTorch cu128, Triton JIT + float16 runtime." \
+      org.opencontainers.image.description="Tsukinokan-Sglang v100 branch: Tesla V100 (SM70) target on CUDA 12.8 + PyTorch cu126, Triton JIT + float16 runtime." \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.url="https://tsukinokan.com/"
 

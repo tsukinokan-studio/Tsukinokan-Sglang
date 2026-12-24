@@ -197,7 +197,12 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_in_grammar,
     set_request_reasoning_open,
 )
-from sglang.srt.utils.json_response import ORJSONResponse, model_json_response
+from sglang.srt.utils.json_response import (
+    ORJSONResponse,
+    dumps_json,
+    loads_json,
+    model_json_response,
+)
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
 
 if TYPE_CHECKING:
@@ -209,6 +214,7 @@ logger = logging.getLogger(__name__)
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
 _QWEN4_SEGMENT_TOKEN_CACHE_MAX_SIZE = 4096
+_QWEN4_SEGMENT_TOKEN_CACHE_MAX_TOKENS = 1 << 20
 _TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES = 256
 # A 177-tool strict tag with its key takes about 1 MiB.
 _TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES = 64 << 20
@@ -345,8 +351,8 @@ def normalize_tool_content(role: str, content):
 def parse_tool_call_arguments(arguments: str) -> dict[str, Any]:
     """Parse OpenAI tool call arguments for chat templates."""
     try:
-        parsed_arguments = meteorjson.loads(arguments)
-    except meteorjson.JSONDecodeError as exc:
+        parsed_arguments = loads_json(arguments)
+    except json.JSONDecodeError as exc:
         raise ValueError(
             "Assistant tool call function.arguments must be valid JSON."
         ) from exc
@@ -1521,6 +1527,7 @@ class OpenAIServingChat(OpenAIServingBase):
             tuple[Any, int, bool], tuple[int, ...]
         ] = OrderedDict()
         self._qwen4_segment_token_cache_lock = threading.Lock()
+        self._qwen4_segment_token_cache_total_tokens = 0
         self._qwen4_chat_encoder_cls = None
         self._qwen4_encode_kwarg_names: frozenset[str] = frozenset()
         if self.is_qwen4_tokenizer and hasattr(tokenizer, "tokenize_segment"):
@@ -3952,7 +3959,7 @@ class OpenAIServingChat(OpenAIServingBase):
         if use_cache:
             try:
                 # Key order is part of the key: templates render dicts in their given order.
-                cache_key = meteorjson.dumps(
+                cache_key = dumps_json(
                     (
                         getattr(
                             self.tokenizer_manager.tokenizer,
@@ -4098,10 +4105,16 @@ class OpenAIServingChat(OpenAIServingBase):
                     if existing is not None:
                         toks = existing
                         cache.move_to_end(seg_key)
-                    else:
+                    elif len(toks) <= _QWEN4_SEGMENT_TOKEN_CACHE_MAX_TOKENS:
                         cache[seg_key] = toks
-                        if len(cache) > _QWEN4_SEGMENT_TOKEN_CACHE_MAX_SIZE:
-                            cache.popitem(last=False)
+                        self._qwen4_segment_token_cache_total_tokens += len(toks)
+                        while (
+                            len(cache) > _QWEN4_SEGMENT_TOKEN_CACHE_MAX_SIZE
+                            or self._qwen4_segment_token_cache_total_tokens
+                            > _QWEN4_SEGMENT_TOKEN_CACHE_MAX_TOKENS
+                        ):
+                            _, evicted = cache.popitem(last=False)
+                            self._qwen4_segment_token_cache_total_tokens -= len(evicted)
             prompt_ids.extend(toks)
         return prompt_ids
 
@@ -5229,7 +5242,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 finish_reason["type"] = "tool_calls"
                 finish_reason["matched"] = None
             try:
-                tool_call_data = meteorjson.loads(text)
+                tool_call_data = loads_json(text)
                 if isinstance(tool_call_data, dict):
                     tool_call_data = [tool_call_data]
                 if not isinstance(tool_call_data, list):

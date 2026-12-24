@@ -12,7 +12,7 @@ every tensor-parallel all-reduce falls back to NCCL's ring -- roughly
 trades the fabric for host memory instead:
 
 * Every rank opens (or creates) the same ``/dev/shm`` segment, sized for
-  a ``K = 32``-slot ring of ``max_bytes`` (256 KiB default) per rank, and
+  a ``K = 32``-slot ring of ``max_bytes`` (16 KiB default) per rank, and
   registers it with ``cudaHostRegister(Portable | Mapped)`` plus
   ``cudaHostGetDevicePointer``. All ranks map the same physical host
   pages, so no IPC handle exchange, P2P or NVLink is needed.
@@ -71,7 +71,26 @@ _TSUKI_SLOT_COUNT = 32
 _TSUKI_SLOT_MASK = _TSUKI_SLOT_COUNT - 1
 _TSUKI_MAX_WORLD_SIZE = 8
 _TSUKI_SUPPORTED_WORLD_SIZES = (2, 4, 8)
-_TSUKI_DEFAULT_MAX_BYTES = 262144  # 256 KiB per rank per slot
+# Measured crossover on same-NUMA 4x V100: host AR wins through 16 KiB,
+# NCCL wins larger tensors. Allow an override for other PCIe/memory systems.
+_TSUKI_DEFAULT_MAX_BYTES = 16384
+_TSUKI_MAX_CONFIG_BYTES = 262144
+_TSUKI_HOST_AR_MAX_BYTES_ENV = "SGLANG_TSUKI_SM70_HOST_AR_MAX_BYTES"
+
+
+def tsuki_sm70_host_ar_max_bytes() -> int:
+    value = os.environ.get(_TSUKI_HOST_AR_MAX_BYTES_ENV)
+    if value is None:
+        return _TSUKI_DEFAULT_MAX_BYTES
+    try:
+        n = int(value)
+        if 16 <= n <= _TSUKI_MAX_CONFIG_BYTES and n % 16 == 0:
+            return n
+    except ValueError:
+        pass
+    logger.warning("Invalid %s=%r; using %d", _TSUKI_HOST_AR_MAX_BYTES_ENV,
+                   value, _TSUKI_DEFAULT_MAX_BYTES)
+    return _TSUKI_DEFAULT_MAX_BYTES
 
 # The flag region precedes the data region inside the same registered
 # segment: one uint32 per (slot, rank), indexed [slot * 8 + rank].
@@ -932,8 +951,8 @@ def warmup_tsuki_sm70_host_allreduce() -> bool:
 
     Builds the extension once and launches one tiny allreduce (when not
     capturing) so graph capture never hits lazy CUDA module loading or a
-    first JIT kernel launch. Returns whether the extension is available;
-    warmup itself is best-effort.
+    first JIT kernel launch. Failure returns False so the group can
+    decline the backend consistently.
     """
     tsuki_ext = _ext_or_none()
     if tsuki_ext is None:
@@ -944,8 +963,9 @@ def warmup_tsuki_sm70_host_allreduce() -> bool:
         return True
     try:
         _tsuki_warmup_host_allreduce(tsuki_ext)
-    except Exception:
-        pass  # Warmup is best-effort; callers keep their fallback paths.
+    except Exception as exc:
+        logger.warning("[AR] SM70 host allreduce warmup failed: %s", exc)
+        return False
     return True
 
 
