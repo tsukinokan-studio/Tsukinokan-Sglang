@@ -14,6 +14,12 @@ ENV SGLANG_BUILD_COMMIT=${TSUKINOKAN_BUILD_COMMIT} \
 # flashinfer pin that python/pyproject.toml must declare; drift fails the build.
 ENV FLASHINFER_VERSION=0.7.8
 
+# Compatible sgl-nvidia-mega commit paired with our synced sglang tree
+# (uses enable_megakernel, current_platform.is_cuda(), and dynamic RESOLUTION_STEP).
+# Do not pin to docker/mega-release-ref.txt (77360f1f predates upstream #53202).
+ARG SGL_NVIDIA_MEGA_REPO=https://github.com/sgl-project/sgl-nvidia-mega.git
+ARG SGL_NVIDIA_MEGA_COMMIT=f6147569b0d86d9836130bece83beec113d7e440
+
 LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsukinokan-Sglang" \
       org.opencontainers.image.description="Tsukinokan-Sglang optimized for < SM89 (Ampere & legacy NVIDIA GPUs) with FP8 PLE bit-decode, fused QSA decode, and topology auto-tuning." \
       org.opencontainers.image.licenses="Apache-2.0" \
@@ -24,8 +30,19 @@ WORKDIR /sgl-workspace/sglang
 # Drop the base image's stale editable sglang (2e64d25d13) and its source
 # trees first: its RECORD points into the old tree, so uninstalling before
 # COPY can never remove files from the new tree.
+# Replace the base image's stale sgl-nvidia-mega (9a9e6a16, which read removed
+# cfg.enable_nvidia_megakernel after upstream #53202) with a pinned compatible
+# commit so one image supports both < SM89 (inert) and SM103 (--enable-megakernel).
 RUN uv pip uninstall sglang && \
-    rm -rf /sgl-workspace/sglang/python /sgl-workspace/sglang/rust /sgl-workspace/sglang/proto
+    rm -rf /sgl-workspace/sglang/python /sgl-workspace/sglang/rust /sgl-workspace/sglang/proto \
+           /sgl-workspace/sgl-nvidia-mega /sgl-workspace/sgl-nvidia-mega.commit && \
+    mkdir -p /sgl-workspace/sgl-nvidia-mega && \
+    git -C /sgl-workspace/sgl-nvidia-mega init && \
+    git -C /sgl-workspace/sgl-nvidia-mega remote add origin "${SGL_NVIDIA_MEGA_REPO}" && \
+    git -C /sgl-workspace/sgl-nvidia-mega fetch --depth 1 origin "${SGL_NVIDIA_MEGA_COMMIT}" && \
+    git -C /sgl-workspace/sgl-nvidia-mega checkout --detach FETCH_HEAD && \
+    git -C /sgl-workspace/sgl-nvidia-mega rev-parse HEAD > /sgl-workspace/sgl-nvidia-mega.commit && \
+    uv pip install --no-deps -e /sgl-workspace/sgl-nvidia-mega
 
 # Replace the base checkout with the full python/rust/proto trees plus the
 # version helper and the license/readme files the build metadata needs.
@@ -61,9 +78,26 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     # and comes from the flashinfer index.
     uv pip install --no-deps "flashinfer-python[cu13]==${FLASHINFER_VERSION}"; \
     uv pip install --no-deps "flashinfer-cubin==${FLASHINFER_VERSION}" --index-url https://flashinfer.ai/whl; \
-    # jit-cache is CUDA-specific: only align it when the base image ships one.
-    if uv pip show flashinfer-jit-cache >/dev/null 2>&1; then \
-        uv pip install --no-deps "flashinfer-jit-cache==${FLASHINFER_VERSION}" --index-url https://flashinfer.ai/whl/cu134; \
+    # jit-cache is CUDA-specific: align the meta-package and every preinstalled
+    # per-arch flashinfer-jit-cache-sm* provider to FLASHINFER_VERSION so the
+    # runtime loader does not reject mismatched 0.7.7+cu134 wheels.
+    JIT_PKGS=$(python3 -c '
+import os
+from importlib.metadata import distributions
+ver = os.environ["FLASHINFER_VERSION"]
+names = sorted({
+    d.metadata["Name"].lower().replace("_", "-")
+    for d in distributions()
+    if d.metadata["Name"]
+    and (
+        d.metadata["Name"].lower().replace("_", "-") == "flashinfer-jit-cache"
+        or d.metadata["Name"].lower().replace("_", "-").startswith("flashinfer-jit-cache-sm")
+    )
+})
+print(" ".join(f"{n}=={ver}" for n in names))
+'); \
+    if [ -n "${JIT_PKGS}" ]; then \
+        uv pip install --no-deps ${JIT_PKGS} --index-url https://flashinfer.ai/whl/cu134; \
     fi; \
     # foundry-core is an optional dependency; only re-pin when installed.
     if uv pip show foundry-core >/dev/null 2>&1; then \
@@ -89,10 +123,52 @@ assert sglang.__file__ and sglang.__file__.startswith(expected_root + os.sep), (
 )
 print(f"sglang resolves to {sglang.__file__}")
 
+from importlib.metadata import distributions, entry_points
+from unittest.mock import patch
+
+mega_eps = [
+    ep.name
+    for ep in entry_points(group="sglang.srt.plugins")
+    if ep.name == "nvidia_megakernel"
+]
+assert mega_eps, "expected nvidia_megakernel plugin to be registered"
+print(f"nvidia_megakernel plugin registered: {mega_eps}")
+
+from sglang.srt.arg_groups.resolution_hooks import _HOOKS, run_hook
+from sglang.srt.kernel_plugins.nvidia.binding import handle_nvidia_megakernel
+from sglang.srt.platforms import current_platform
+from sglang.srt.plugins import load_plugins
 from sglang.srt.server_args import ServerArgs
+
+load_plugins()
+registered_steps = [
+    step for step in ("handle_nvidia_megakernel", "resolve_megakernel") if _HOOKS.get(step)
+]
+assert registered_steps, (
+    f"sgl-nvidia-mega registered no megakernel resolution hook; _HOOKS keys={sorted(_HOOKS)}"
+)
+print(f"nvidia_megakernel resolution hooks registered: {registered_steps}")
+
 sa = ServerArgs(model_path="dummy", device="cpu")
 sa.resolve_once()
-print(f"ServerArgs resolved: device={getattr(sa, 'device', None)} model_path={getattr(sa, 'model_path', None)}")
+assert hasattr(sa, "enable_megakernel"), "ServerArgs missing enable_megakernel field"
+with patch.object(current_platform, "is_cuda", return_value=True):
+    run_hook(handle_nvidia_megakernel, sa)
+print(f"ServerArgs resolved and CUDA megakernel hook verified: device={getattr(sa, 'device', None)} model_path={getattr(sa, 'model_path', None)}")
+
+expected_fi = os.environ["FLASHINFER_VERSION"]
+mismatched_jit = []
+for dist in distributions():
+    raw_name = dist.metadata["Name"] or ""
+    name = raw_name.lower().replace("_", "-")
+    if name == "flashinfer-jit-cache" or name.startswith("flashinfer-jit-cache-sm"):
+        ver = dist.version
+        if not (ver == expected_fi or ver.startswith(expected_fi + "+")):
+            mismatched_jit.append((name, ver))
+assert not mismatched_jit, (
+    f"flashinfer-jit-cache version drift vs {expected_fi}: {mismatched_jit}"
+)
+print(f"flashinfer-jit-cache packages aligned to {expected_fi}")
 
 # The four modules the overlay image was missing. Three are pure Python and
 # import cleanly on CPU; fp4_compressed_kv pulls in torch/triton, so verify

@@ -547,10 +547,23 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
         )
         indices = indices.to(embeddings.device)
         weights = weights.to(device=embeddings.device, dtype=torch.float32)
-        pos_embeds = (
-            self.position_embedding_table(indices).float() * weights[:, :, None]
-        ).sum(0)
-        return embeddings + pos_embeds.to(embeddings.dtype)
+        num_patches = embeddings.shape[0]
+        num_corners = indices.shape[0]
+        chunk_size = 4096
+        for start in range(0, num_patches, chunk_size):
+            end = min(start + chunk_size, num_patches)
+            chunk_pos = torch.zeros(
+                (end - start, embeddings.shape[1]),
+                dtype=torch.float32,
+                device=embeddings.device,
+            )
+            for corner in range(num_corners):
+                chunk_pos.add_(
+                    self.position_embedding_table(indices[corner, start:end]).float()
+                    * weights[corner, start:end, None]
+                )
+            embeddings[start:end].add_(chunk_pos.to(embeddings.dtype))
+        return embeddings
 
 
 class MuseGlimmerVisionRotaryEmbedding(nn.Module):

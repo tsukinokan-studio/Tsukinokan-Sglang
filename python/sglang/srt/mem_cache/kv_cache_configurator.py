@@ -538,6 +538,8 @@ class KVCacheConfigurator:
     # The mamba state pool is a VA reservation backed after capture, its slot
     # count split from the post-capture budget with the KV pool's.
     post_capture_mamba_active: bool = field(init=False, default=False)
+    _last_mamba_budget_gb: Optional[float] = field(init=False, default=None)
+    _last_mamba_per_req_bytes: Optional[int] = field(init=False, default=None)
 
     @property
     def use_combined_kv_buffer(self) -> bool:
@@ -4114,13 +4116,35 @@ class KVCacheConfigurator:
             max_num_reqs = min(max_num_reqs, mamba_cap)
 
             if max_num_reqs <= 0:
+                budget_gb = getattr(self, "_last_mamba_budget_gb", None)
+                per_req_bytes = getattr(self, "_last_mamba_per_req_bytes", None)
+                spec_draft_tokens = (
+                    max_speculative_num_draft_tokens()
+                    if not self.spec_algorithm.is_none()
+                    else 0
+                )
+                budget_detail = (
+                    f"mamba_budget={budget_gb:.2f} GB, "
+                    if budget_gb is not None
+                    else ""
+                )
+                per_req_detail = (
+                    f"per_req={per_req_bytes / (1 << 20):.2f} MB, "
+                    if per_req_bytes is not None
+                    else ""
+                )
                 raise RuntimeError(
                     f"Hybrid (mamba/linear-attention) state cache is too small to serve "
                     f"any requests. max_mamba_cache_size={get_schedule().max_mamba_cache_size}, "
-                    f"mamba_ratio={ratio}, resulting max_num_reqs={max_num_reqs}. "
-                    f"Try: (1) reduce --max-running-requests, "
-                    f"(2) increase --mem-fraction-static, or "
-                    f"(3) use GPUs with more memory."
+                    f"mamba_ratio={ratio}, resulting max_num_reqs={max_num_reqs} "
+                    f"({budget_detail}{per_req_detail}"
+                    f"mamba_full_memory_ratio={get_schedule().mamba_full_memory_ratio}, "
+                    f"spec_draft_tokens={spec_draft_tokens}). "
+                    f"Try: (1) increase --mamba-full-memory-ratio, "
+                    f"(2) reduce or disable speculative decoding (--speculative-num-draft-tokens), "
+                    f"(3) reduce --max-running-requests, "
+                    f"(4) increase --mem-fraction-static, or "
+                    f"(5) use GPUs with more memory."
                 )
         if (
             requested_per_worker is not None
@@ -4461,6 +4485,8 @@ class KVCacheConfigurator:
             else fused_state_entry
         )
         stage_per_req = int(per_req * pp_layer_scale)
+        self._last_mamba_budget_gb = None
+        self._last_mamba_per_req_bytes = stage_per_req
 
         has_spec_dec = not self.spec_algorithm.is_none()
         # ReplaySSM drops the per-step intermediate_ssm scratch, so its mamba budget
@@ -4661,6 +4687,7 @@ class KVCacheConfigurator:
                 * get_schedule().mamba_full_memory_ratio
                 / (1 + get_schedule().mamba_full_memory_ratio)
             )
+            self._last_mamba_budget_gb = mamba_budget
             mamba_budget_bytes = mamba_budget * (1 << 30)
 
             if reserves_spec_state:
@@ -4683,27 +4710,30 @@ class KVCacheConfigurator:
                     // (per_req * (1 + D / ratio) + extra_per_slot)
                 )
                 if self._linear_lossless_verify_enabled():
-                    # The solve prices each running request's verify scratch as
-                    # D full-state snapshots; the tuple verify needs far less.
-                    # Spend the difference on slots while they still cap the
-                    # running requests (ratio slots each, up to max_reqs) and
-                    # leave the rest to the KV cache, so neither shrinks.
-                    capped_reqs = min(max_reqs, max_mamba_cache_size // ratio)
+                    # The pessimistic solve above prices each running request's
+                    # verify scratch as D full-state snapshots; tuple verify
+                    # needs far less. Solve directly with tuple_row up to
+                    # max_reqs so marginal budgets (e.g. 5..13x per_req for
+                    # D=4, ratio=4) do not falsely collapse to 0 feasible
+                    # requests, while leaving surplus above max_reqs to KV.
                     tuple_row = self._spec_intermediate_bytes(
                         1, per_req, pp_layer_scale
                     )
-                    # Only rows the solve priced above can free budget: the
-                    # guarded pre-allocation rows count here exactly when the
-                    # pools allocate (and the budget now carries) them.
-                    freed = (capped_reqs + spec_pre_alloc_rows + 1) * (
-                        per_req * D - tuple_row
+                    per_slot = per_req + extra_per_slot
+                    usable_budget = (
+                        mamba_budget_bytes
+                        - per_slot
+                        - (spec_pre_alloc_rows + 1) * tuple_row
                     )
-                    extra_reqs = min(
-                        max_reqs - capped_reqs,
-                        freed // (ratio * (per_req + extra_per_slot) + tuple_row),
+                    feasible_reqs = min(
+                        max_reqs,
+                        max(
+                            0,
+                            int(usable_budget // (ratio * per_slot + tuple_row)),
+                        ),
                     )
                     max_mamba_cache_size = max(
-                        max_mamba_cache_size, ratio * (capped_reqs + extra_reqs)
+                        max_mamba_cache_size, ratio * feasible_reqs
                     )
                 get_context().override(
                     "mamba_pool.memory_budget_spec",
@@ -4712,7 +4742,7 @@ class KVCacheConfigurator:
                 # Intermediate memory is included in mamba_budget, subtract it
                 # so the return value only has main_state subtracted from total
                 capped_reqs = min(
-                    max_reqs, get_schedule().max_mamba_cache_size // ratio
+                    max_reqs, max(0, get_schedule().max_mamba_cache_size // ratio)
                 )
                 intermediate_size = self._spec_intermediate_bytes(
                     capped_reqs + spec_pre_alloc_rows + 1,
@@ -4734,15 +4764,27 @@ class KVCacheConfigurator:
         # configuration. Fail fast with actionable advice instead of silently
         # producing garbled output at runtime.
         if get_schedule().max_mamba_cache_size <= 0:
+            spec_draft_tokens = (
+                max_speculative_num_draft_tokens() if has_spec_dec else 0
+            )
+            budget_detail = (
+                f"mamba_budget={self._last_mamba_budget_gb:.2f} GB, "
+                if self._last_mamba_budget_gb is not None
+                else ""
+            )
             raise RuntimeError(
                 f"Not enough GPU memory for hybrid (mamba/linear-attention) state cache. "
                 f"Computed max_mamba_cache_size={get_schedule().max_mamba_cache_size} "
                 f"(total_rest_memory={total_rest_memory:.2f} GB, "
-                f"mamba_cache_per_req={stage_per_req / (1 << 20):.2f} MB). "
-                f"Try: (1) reduce --max-running-requests, "
-                f"(2) increase --mem-fraction-static, "
-                f"(3) reduce --speculative-num-draft-tokens, or "
-                f"(4) use GPUs with more memory."
+                f"{budget_detail}"
+                f"mamba_cache_per_req={stage_per_req / (1 << 20):.2f} MB, "
+                f"mamba_full_memory_ratio={get_schedule().mamba_full_memory_ratio}, "
+                f"spec_draft_tokens={spec_draft_tokens}). "
+                f"Try: (1) adjust --mamba-full-memory-ratio, "
+                f"(2) reduce or disable speculative decoding (--speculative-num-draft-tokens), "
+                f"(3) reduce --max-running-requests, "
+                f"(4) increase --mem-fraction-static, or "
+                f"(5) use GPUs with more memory."
             )
 
         # +1 accounts for each pool's padding slot. On PD decode the pool
