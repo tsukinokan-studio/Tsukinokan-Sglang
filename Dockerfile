@@ -81,21 +81,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     # jit-cache is CUDA-specific: align the meta-package and every preinstalled
     # per-arch flashinfer-jit-cache-sm* provider to FLASHINFER_VERSION so the
     # runtime loader does not reject mismatched 0.7.7+cu134 wheels.
-    JIT_PKGS=$(python3 -c '
-import os
-from importlib.metadata import distributions
-ver = os.environ["FLASHINFER_VERSION"]
-names = sorted({
-    d.metadata["Name"].lower().replace("_", "-")
-    for d in distributions()
-    if d.metadata["Name"]
-    and (
-        d.metadata["Name"].lower().replace("_", "-") == "flashinfer-jit-cache"
-        or d.metadata["Name"].lower().replace("_", "-").startswith("flashinfer-jit-cache-sm")
-    )
-})
-print(" ".join(f"{n}=={ver}" for n in names))
-'); \
+    JIT_PKGS=$(python3 -c 'import os; from importlib.metadata import distributions; ver = os.environ["FLASHINFER_VERSION"]; names = sorted({(d.metadata["Name"] or "").lower().replace("_", "-") for d in distributions()}); print(" ".join(f"{n}=={ver}" for n in names if n == "flashinfer-jit-cache" or n.startswith("flashinfer-jit-cache-sm")))'); \
     if [ -n "${JIT_PKGS}" ]; then \
         uv pip install --no-deps ${JIT_PKGS} --index-url https://flashinfer.ai/whl/cu134; \
     fi; \
