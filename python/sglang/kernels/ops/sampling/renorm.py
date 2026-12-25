@@ -6,7 +6,7 @@ A name is ``None`` where the platform has no kernel for it.
 import importlib.util
 
 from sglang._lazy_import import LazyImport
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_mlu, is_musa, is_npu, is_xpu
 
 if is_cuda():
     if importlib.util.find_spec("flashinfer") is not None:
@@ -37,6 +37,11 @@ elif is_hip():
     )
     from sglang.kernels.ops.sampling.renorm_triton import (
         top_p_renorm_probs_triton as top_p_renorm_prob,
+    )
+elif is_mlu():
+    from sglang.srt.hardware_backend.mlu.sampling.renorm import (
+        top_k_renorm_prob,
+        top_p_renorm_prob,
     )
 elif is_npu():
     try:

@@ -111,6 +111,9 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
     ResponseToolChoiceError,
 )
+from sglang.srt.entrypoints.openai.responses_tools.flat_namespace import (
+    FlatNamespaceToolAdapter,
+)
 from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
 from sglang.srt.entrypoints.openai.serving_base import request_chat_template_error
 from sglang.srt.entrypoints.openai.serving_chat import (
@@ -734,9 +737,19 @@ class OpenAIServingResponses(OpenAIServingChat):
             return self.create_error_response(arguments_error, param="input")
 
         tool_adapter = None
-        if self._tool_adapter_cls is not None:
+        tool_adapter_cls = self._tool_adapter_cls
+        if (
+            tool_adapter_cls is None
+            and not self.use_harmony
+            and self.tool_call_parser in ("qwen", "qwen3_coder", "qwen4")
+            and FlatNamespaceToolAdapter.applies(
+                request, self.msg_store.get(request.previous_response_id, [])
+            )
+        ):
+            tool_adapter_cls = FlatNamespaceToolAdapter
+        if tool_adapter_cls is not None:
             try:
-                request, tool_adapter = self._tool_adapter_cls.from_request(
+                request, tool_adapter = tool_adapter_cls.from_request(
                     request,
                     tool_call_parser=self.tool_call_parser,
                     input_items=self._response_input_history(request),

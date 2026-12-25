@@ -37,6 +37,7 @@ from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
+    ReplicatedParallelGroup,
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -196,14 +197,23 @@ class MuseGlimmerAttention(nn.Module):
 
         # Split q/k/v; one module holds one quant format.
         self.unfused_qkv = quant_config is not None
+        self.kv_head_replicated = (
+            self.unfused_qkv and self.total_num_kv_heads < tp_size
+        )
         if self.unfused_qkv:
-            if self.total_num_kv_heads < tp_size:
-                raise ValueError(
-                    "Muse Glimmer unfused q/k/v needs num_key_value_heads >= tp_size "
-                    f"(got {self.total_num_kv_heads} kv heads, tp_size={tp_size}); "
-                    "the KV-head replication QKVParallelLinear does is not "
-                    "reproduced here."
+            if self.kv_head_replicated:
+                # Replicate KV heads across consecutive ranks via load-time
+                # sharding (same mapping QKVParallelLinear applies), avoiding
+                # duplicated K/V weights, GEMM compute, and forward slicing.
+                self.kv_head_replicas = tp_size // self.total_num_kv_heads
+                self.kv_head_index = get_parallel().tp_rank // self.kv_head_replicas
+                kv_parallel_group = ReplicatedParallelGroup(
+                    "tp", self.kv_head_replicas
                 )
+            else:
+                self.kv_head_replicas = 1
+                self.kv_head_index = None
+                kv_parallel_group = None
             self.q_proj = ColumnParallelLinear(
                 config.hidden_size,
                 self.total_num_heads * self.head_dim,
@@ -217,6 +227,7 @@ class MuseGlimmerAttention(nn.Module):
                 bias=False,
                 quant_config=quant_config,
                 prefix=add_prefix("k_proj", prefix),
+                parallel_group=kv_parallel_group,
             )
             self.v_proj = ColumnParallelLinear(
                 config.hidden_size,
@@ -224,6 +235,7 @@ class MuseGlimmerAttention(nn.Module):
                 bias=False,
                 quant_config=quant_config,
                 prefix=add_prefix("v_proj", prefix),
+                parallel_group=kv_parallel_group,
             )
         else:
             self.qkv_proj = QKVParallelLinear(
@@ -535,10 +547,23 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
         )
         indices = indices.to(embeddings.device)
         weights = weights.to(device=embeddings.device, dtype=torch.float32)
-        pos_embeds = (
-            self.position_embedding_table(indices).float() * weights[:, :, None]
-        ).sum(0)
-        return embeddings + pos_embeds.to(embeddings.dtype)
+        num_patches = embeddings.shape[0]
+        num_corners = indices.shape[0]
+        chunk_size = 4096
+        for start in range(0, num_patches, chunk_size):
+            end = min(start + chunk_size, num_patches)
+            chunk_pos = torch.zeros(
+                (end - start, embeddings.shape[1]),
+                dtype=torch.float32,
+                device=embeddings.device,
+            )
+            for corner in range(num_corners):
+                chunk_pos.add_(
+                    self.position_embedding_table(indices[corner, start:end]).float()
+                    * weights[corner, start:end, None]
+                )
+            embeddings[start:end].add_(chunk_pos.to(embeddings.dtype))
+        return embeddings
 
 
 class MuseGlimmerVisionRotaryEmbedding(nn.Module):

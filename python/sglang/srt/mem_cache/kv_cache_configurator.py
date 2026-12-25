@@ -112,6 +112,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.unified_cache.linker_config import requires_fabric_backend
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import KVPoolKind, reject_out_of_tree_path
@@ -153,7 +154,7 @@ logger = logging.getLogger(__name__)
 def _should_elide_dsa_index_k(
     *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
 ) -> bool:
-    """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
+    """Shared-topk layers get a 0-row index-K buffer; HiCache, PD and the direct linker skip them."""
     memory_config = get_memory()
     # Both PD peers use the same owners even when only decode enables offload.
     if _is_npu and (disagg := get_disagg()).disaggregation_mode != "null":
@@ -175,23 +176,36 @@ def _should_elide_dsa_index_k(
     # The NPU HiCache host pool has no compact index-K layout.
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
+    if is_draft_worker:
+        return False
+    # Mooncake PP lookup expects every stage to expose the same pools. A stage
+    # containing only shared top-k layers would have no indexer entry.
+    if (
+        memory_config.enable_unified_cache_external_linker
+        and get_parallel().pp_size > 1
+    ):
+        return False
+    # Packed draft index-K expects dense target layers 0..n-1.
     return (
-        # HiSparse target shared-topk layers never read index-K. Keep the
-        # speculative path dense until its cache lifecycle is validated too.
-        (not memory_config.enable_hisparse or get_spec().speculative_algorithm is None)
-        and not is_draft_worker
-        and not memory_config.enable_unified_cache_external_linker
+        not (
+            memory_config.enable_hisparse
+            or memory_config.enable_unified_cache_external_linker
+        )
+        or get_spec().speculative_algorithm is None
     )
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # HiSparse copies every latent layer and unified-key HiCache needs every host layer.
+    # HiSparse, unified-key HiCache, and the direct external linker copy every
+    # latent layer, so they keep the consumers' latent buffers even where index
+    # keys are elided.
     memory_config = get_memory()
     disagg = get_disagg()
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not memory_config.enable_hisparse
         and memory_config.hicache_storage_key_scheme != "unified"
+        and not memory_config.enable_unified_cache_external_linker
         and (
             disagg.disaggregation_mode == "null"
             or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
@@ -511,6 +525,7 @@ class KVCacheConfigurator:
     mambaish_config: Optional[Any] = field(init=False)
     hybrid_gdn_config: Optional[Any] = field(init=False)
     hybrid_kda_config: Optional[Any] = field(init=False)
+    use_fabric_backend: bool = field(init=False)
     kv_shard_rank: Optional[int] = field(init=False)
     kv_shard_size: int = field(init=False)
     kv_shard_spec: Optional[PageShardSpec] = field(init=False)
@@ -523,6 +538,8 @@ class KVCacheConfigurator:
     # The mamba state pool is a VA reservation backed after capture, its slot
     # count split from the post-capture budget with the KV pool's.
     post_capture_mamba_active: bool = field(init=False, default=False)
+    _last_mamba_budget_gb: Optional[float] = field(init=False, default=None)
+    _last_mamba_per_req_bytes: Optional[int] = field(init=False, default=None)
 
     @property
     def use_combined_kv_buffer(self) -> bool:
@@ -569,6 +586,7 @@ class KVCacheConfigurator:
         self.mambaish_config = mambaish_config(self.model_config)
         self.hybrid_gdn_config = hybrid_gdn_config(self.model_config)
         self.hybrid_kda_config = hybrid_kda_config(self.model_config)
+        self.use_fabric_backend = requires_fabric_backend(get_memory())
         self._resolve_kv_shard()
         self.draft_owns_its_depth = self.layer_info.draft_owns_its_depth
         self.draft_swa_full_capacity = self.draft_owns_its_depth and bool(
@@ -663,6 +681,16 @@ class KVCacheConfigurator:
 
     def configure(self, *, pre_model_load_memory: int) -> KVCacheConfigResult:
         """Apply a resolved MemoryPoolConfig and initialize pools."""
+        if self.use_fabric_backend:
+            from sglang.srt.mem_cache.storage.supernode import fabric_kv_backend
+
+            fabric_kv_backend.validate_fabric_launch(
+                speculative_enabled=(
+                    not self.spec_algorithm.is_none() or self.is_draft_worker
+                ),
+                kv_sharded=self.kv_shard_rank is not None,
+                post_capture_active=self.post_capture_kv_active,
+            )
         if current_platform.is_cpu() and self.kv_cache_dtype == torch.float8_e4m3fn:
             if self.use_mla_backend:
                 raise ValueError("CPU FP8 KV cache is only supported for MHA.")
@@ -705,6 +733,8 @@ class KVCacheConfigurator:
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             sparse_kv_hbm_sizing=sparse_kv_hbm_sizing,
         )
+        if self.use_fabric_backend:
+            fabric_kv_backend.validate_fabric_pool(pools.token_to_kv_pool)
         state = pools.state
         if state is not None:
             # State reads go through the KV pool's router, which owns the
@@ -739,7 +769,7 @@ class KVCacheConfigurator:
             sampling_params_pool = SamplingParamsPool(
                 num_rows=pools.req_to_token_pool.req_to_token.shape[0],
                 vocab_size=self.model_config.vocab_size,
-                device=pools.req_to_token_pool.device,
+                device=self.device,
             )
 
         return KVCacheConfigResult(
@@ -2840,7 +2870,10 @@ class KVCacheConfigurator:
             kv_capability=kv_capability,
             is_draft_worker=self.is_draft_worker,
             indexer_quant_mode=resolve_indexer_quant_mode(
-                self.server_args.indexer_kv_cache_dtype, self.kv_cache_dtype
+                self.server_args.indexer_kv_cache_dtype,
+                self.kv_cache_dtype,
+                kpool_compressed=get_dsa_index_kpool(self.model_config.hf_config) > 1
+                and get_dsa_index_kpool_compress(self.model_config.hf_config),
             ),
             layer_num=self.layer_info.num_effective_layers,
             device=self.device,
@@ -2922,6 +2955,8 @@ class KVCacheConfigurator:
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
         else:
             PoolCls = dsa_pool_class
+        if self.use_fabric_backend:
+            pool_kwargs["use_fabric_backend"] = True
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
         if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
@@ -3367,6 +3402,8 @@ class KVCacheConfigurator:
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
+            if not self.use_mla_backend:
+                extra_args["v_head_dim"] = self.model_config.v_head_dim
         else:
             pool_class = QSATokenToKVPool
             extra_args.update(
@@ -3551,6 +3588,13 @@ class KVCacheConfigurator:
             pool_kwargs["quant_method"] = quant_method
         else:
             pool_kwargs["post_capture_active"] = self.post_capture_kv_active
+        if self.use_fabric_backend:
+            if pool_cls is not MHATokenToKVPool:
+                raise ValueError(
+                    "FABRIC KV pool requires the built-in "
+                    f"MHATokenToKVPool, got {pool_cls.__name__}"
+                )
+            pool_kwargs["use_fabric_backend"] = True
         if self.kv_shard_rank is not None:
             # The striped pool subclasses the plain per-layer MHA pool; the
             # mxfp8 / NoOp / page-major variants have incompatible buffer
@@ -3803,6 +3847,13 @@ class KVCacheConfigurator:
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
         solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
+        if _is_npu and not (self.is_draft_worker or solo_join):
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                prepare_arch35_workspace,
+            )
+
+            # A resident provider buffer is included in the free-memory probe.
+            prepare_arch35_workspace(self.model, self.device)
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
@@ -4065,13 +4116,35 @@ class KVCacheConfigurator:
             max_num_reqs = min(max_num_reqs, mamba_cap)
 
             if max_num_reqs <= 0:
+                budget_gb = getattr(self, "_last_mamba_budget_gb", None)
+                per_req_bytes = getattr(self, "_last_mamba_per_req_bytes", None)
+                spec_draft_tokens = (
+                    max_speculative_num_draft_tokens()
+                    if not self.spec_algorithm.is_none()
+                    else 0
+                )
+                budget_detail = (
+                    f"mamba_budget={budget_gb:.2f} GB, "
+                    if budget_gb is not None
+                    else ""
+                )
+                per_req_detail = (
+                    f"per_req={per_req_bytes / (1 << 20):.2f} MB, "
+                    if per_req_bytes is not None
+                    else ""
+                )
                 raise RuntimeError(
                     f"Hybrid (mamba/linear-attention) state cache is too small to serve "
                     f"any requests. max_mamba_cache_size={get_schedule().max_mamba_cache_size}, "
-                    f"mamba_ratio={ratio}, resulting max_num_reqs={max_num_reqs}. "
-                    f"Try: (1) reduce --max-running-requests, "
-                    f"(2) increase --mem-fraction-static, or "
-                    f"(3) use GPUs with more memory."
+                    f"mamba_ratio={ratio}, resulting max_num_reqs={max_num_reqs} "
+                    f"({budget_detail}{per_req_detail}"
+                    f"mamba_full_memory_ratio={get_schedule().mamba_full_memory_ratio}, "
+                    f"spec_draft_tokens={spec_draft_tokens}). "
+                    f"Try: (1) increase --mamba-full-memory-ratio, "
+                    f"(2) reduce or disable speculative decoding (--speculative-num-draft-tokens), "
+                    f"(3) reduce --max-running-requests, "
+                    f"(4) increase --mem-fraction-static, or "
+                    f"(5) use GPUs with more memory."
                 )
         if (
             requested_per_worker is not None
@@ -4412,6 +4485,8 @@ class KVCacheConfigurator:
             else fused_state_entry
         )
         stage_per_req = int(per_req * pp_layer_scale)
+        self._last_mamba_budget_gb = None
+        self._last_mamba_per_req_bytes = stage_per_req
 
         has_spec_dec = not self.spec_algorithm.is_none()
         # ReplaySSM drops the per-step intermediate_ssm scratch, so its mamba budget
@@ -4612,6 +4687,7 @@ class KVCacheConfigurator:
                 * get_schedule().mamba_full_memory_ratio
                 / (1 + get_schedule().mamba_full_memory_ratio)
             )
+            self._last_mamba_budget_gb = mamba_budget
             mamba_budget_bytes = mamba_budget * (1 << 30)
 
             if reserves_spec_state:
@@ -4634,27 +4710,30 @@ class KVCacheConfigurator:
                     // (per_req * (1 + D / ratio) + extra_per_slot)
                 )
                 if self._linear_lossless_verify_enabled():
-                    # The solve prices each running request's verify scratch as
-                    # D full-state snapshots; the tuple verify needs far less.
-                    # Spend the difference on slots while they still cap the
-                    # running requests (ratio slots each, up to max_reqs) and
-                    # leave the rest to the KV cache, so neither shrinks.
-                    capped_reqs = min(max_reqs, max_mamba_cache_size // ratio)
+                    # The pessimistic solve above prices each running request's
+                    # verify scratch as D full-state snapshots; tuple verify
+                    # needs far less. Solve directly with tuple_row up to
+                    # max_reqs so marginal budgets (e.g. 5..13x per_req for
+                    # D=4, ratio=4) do not falsely collapse to 0 feasible
+                    # requests, while leaving surplus above max_reqs to KV.
                     tuple_row = self._spec_intermediate_bytes(
                         1, per_req, pp_layer_scale
                     )
-                    # Only rows the solve priced above can free budget: the
-                    # guarded pre-allocation rows count here exactly when the
-                    # pools allocate (and the budget now carries) them.
-                    freed = (capped_reqs + spec_pre_alloc_rows + 1) * (
-                        per_req * D - tuple_row
+                    per_slot = per_req + extra_per_slot
+                    usable_budget = (
+                        mamba_budget_bytes
+                        - per_slot
+                        - (spec_pre_alloc_rows + 1) * tuple_row
                     )
-                    extra_reqs = min(
-                        max_reqs - capped_reqs,
-                        freed // (ratio * (per_req + extra_per_slot) + tuple_row),
+                    feasible_reqs = min(
+                        max_reqs,
+                        max(
+                            0,
+                            int(usable_budget // (ratio * per_slot + tuple_row)),
+                        ),
                     )
                     max_mamba_cache_size = max(
-                        max_mamba_cache_size, ratio * (capped_reqs + extra_reqs)
+                        max_mamba_cache_size, ratio * feasible_reqs
                     )
                 get_context().override(
                     "mamba_pool.memory_budget_spec",
@@ -4663,7 +4742,7 @@ class KVCacheConfigurator:
                 # Intermediate memory is included in mamba_budget, subtract it
                 # so the return value only has main_state subtracted from total
                 capped_reqs = min(
-                    max_reqs, get_schedule().max_mamba_cache_size // ratio
+                    max_reqs, max(0, get_schedule().max_mamba_cache_size // ratio)
                 )
                 intermediate_size = self._spec_intermediate_bytes(
                     capped_reqs + spec_pre_alloc_rows + 1,
@@ -4685,15 +4764,27 @@ class KVCacheConfigurator:
         # configuration. Fail fast with actionable advice instead of silently
         # producing garbled output at runtime.
         if get_schedule().max_mamba_cache_size <= 0:
+            spec_draft_tokens = (
+                max_speculative_num_draft_tokens() if has_spec_dec else 0
+            )
+            budget_detail = (
+                f"mamba_budget={self._last_mamba_budget_gb:.2f} GB, "
+                if self._last_mamba_budget_gb is not None
+                else ""
+            )
             raise RuntimeError(
                 f"Not enough GPU memory for hybrid (mamba/linear-attention) state cache. "
                 f"Computed max_mamba_cache_size={get_schedule().max_mamba_cache_size} "
                 f"(total_rest_memory={total_rest_memory:.2f} GB, "
-                f"mamba_cache_per_req={stage_per_req / (1 << 20):.2f} MB). "
-                f"Try: (1) reduce --max-running-requests, "
-                f"(2) increase --mem-fraction-static, "
-                f"(3) reduce --speculative-num-draft-tokens, or "
-                f"(4) use GPUs with more memory."
+                f"{budget_detail}"
+                f"mamba_cache_per_req={stage_per_req / (1 << 20):.2f} MB, "
+                f"mamba_full_memory_ratio={get_schedule().mamba_full_memory_ratio}, "
+                f"spec_draft_tokens={spec_draft_tokens}). "
+                f"Try: (1) adjust --mamba-full-memory-ratio, "
+                f"(2) reduce or disable speculative decoding (--speculative-num-draft-tokens), "
+                f"(3) reduce --max-running-requests, "
+                f"(4) increase --mem-fraction-static, or "
+                f"(5) use GPUs with more memory."
             )
 
         # +1 accounts for each pool's padding slot. On PD decode the pool

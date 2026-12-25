@@ -355,7 +355,14 @@ class ModelOptQuantConfig(QuantizationConfig):
         packed_modules_mapping: Optional[Dict[str, List[str]]],
     ):
         super().__init__()
-        self.packed_modules_mapping = packed_modules_mapping
+        # Default only when absent: a model may pass an empty dict it fills with
+        # fused shard names during construction (e.g. Dots3's
+        # `packed_modules_mapping = {}` plus `fused_qkv_a_g_proj_with_mqa`), and
+        # `or {}` would swap that reference for a fresh dict the model never
+        # populates.
+        self.packed_modules_mapping = (
+            {} if packed_modules_mapping is None else packed_modules_mapping
+        )
         self.exclude_modules = exclude_modules or []
         self.kv_cache_quant_algo = kv_cache_quant_algo
         self.use_per_token_activation = False
@@ -1230,6 +1237,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return None
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4EmbeddingMethod(self.nvfp4_config)
+            if quant_algo == "W4A16_NVFP4":
+                return ModelOptNvFp4EmbeddingMethod(self.nvfp4a16_config)
             return None
 
         if self.kv_cache_quant_algo and isinstance(layer, RadixAttention):
