@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 """
 Memory-efficient attention for prefill.
 It supports page size = 1 and prefill with KV cache (i.e. extend).
@@ -28,6 +30,11 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
+from sglang.kernels.ops.attention.triton_sm70_fp8_kv import (
+    decode_fp8_e4m3fn_to_dtype,
+    maybe_u8_view,
+    needs_sw_fp8_kv,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
@@ -38,23 +45,6 @@ _is_gfx1250 = _is_hip and is_gfx1250_supported()
 logger = logging.getLogger(__name__)
 
 
-# DFlash draft blocks (Muse Spark DFlash2 at TP8) on gfx950 take the split-KV kernel.
-def _gfx1250_try_gfx95():
-    import os as _os
-
-    if _os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1":
-        return False
-    try:
-        import torch as _t
-
-        return "gfx1250" in _t.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
-
-
-_use_dflash_block_splitkv = (
-    _is_gfx95 or _gfx1250_try_gfx95()
-) and envs.SGLANG_ROCM_MUSE_DFLASH_SPLITKV.get()
 _dflash_block_splitkv_logged: set = set()
 
 try:
@@ -158,8 +148,9 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
         elif arch.is_sm(7, 0):
             # Volta (V100, SM70) has 96KB max shared memory per SM.
             # Keep tiles conservative for head_dim=128/256, and shrink to
-            # (16, 16) for head_dim > 256 (e.g. Gemma 4 global head_dim=512)
-            # where (32, 32) requests 131 KB and exceeds the 98304 B limit.
+            # (16, 16) with 4 warps for head_dim > 256 (e.g. Gemma 4 global
+            # head_dim=512) where (32, 32) exceeds the 98304 B limit and
+            # 8 warps would over-split a 16x16 output tile.
             if Lq <= 128 and Lv <= 128:
                 BLOCK_M, BLOCK_N = (64, 32)
             elif Lq <= 256 and Lv <= 256:
@@ -170,7 +161,11 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
             # Older architectures
             BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)
 
-        num_warps = 4 if Lq <= 64 else 8
+        num_warps = (
+            4
+            if (Lq <= 64 or (arch.is_sm(7, 0) and (Lq > 256 or Lv > 256)))
+            else 8
+        )
 
     return BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps
 
@@ -479,6 +474,8 @@ def _fwd_kernel(
     aux0_stride_t=0,
     aux0_stride_h=0,
     aux0_len=0,
+    FP8_E4M3_SW: tl.constexpr = False,
+    V_FP8_E4M3_SW: tl.constexpr = False,
 ):
     if USE_COMPACT_TILE_GRID:
         output_tile = tl.program_id(0)
@@ -648,8 +645,10 @@ def _fwd_kernel(
             k = tl.load(
                 K_Buffer + offs_buf_k,
                 mask=(mask_n[None, :]) & (mask_d[:, None]),
-                other=0.0,
+                other=0 if FP8_E4M3_SW else 0.0,
             )
+            if FP8_E4M3_SW:
+                k = decode_fp8_e4m3fn_to_dtype(k, q.dtype)
             # gfx1250: triton tl.dot(fp8, fp8) returns garbage (~1e34+) for contraction
             # dim K>=128 (K=64 ok). This prefix read fires when a radix-cache prefix is
             # reused (prefill reads the cached fp8 KV), and the MLA nope dot has K=512,
@@ -658,7 +657,7 @@ def _fwd_kernel(
             # On all other platforms keep the original q.to(k.dtype) downcast, unless
             # BF16_DOT asks for the same upcast so that q and the dots stay BF16.
             # TODO: drop IS_GFX1250 here once the gfx1250 fp8 tl.dot issue is resolved.
-            if IS_GFX1250 or BF16_DOT:
+            if IS_GFX1250 or BF16_DOT or FP8_E4M3_SW:
                 qk = tl.dot(q, k.to(q.dtype))
             else:
                 qk = tl.dot(q.to(k.dtype), k)
@@ -679,9 +678,11 @@ def _fwd_kernel(
                 kpe = tl.load(
                     K_Buffer + offs_kpe,
                     mask=mask_n[None, :],
-                    other=0.0,
+                    other=0 if FP8_E4M3_SW else 0.0,
                 )
-                if IS_GFX1250 or BF16_DOT:
+                if FP8_E4M3_SW:
+                    kpe = decode_fp8_e4m3fn_to_dtype(kpe, qpe.dtype)
+                if IS_GFX1250 or BF16_DOT or FP8_E4M3_SW:
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 else:
                     qk += tl.dot(qpe.to(kpe.dtype), kpe)
@@ -742,8 +743,10 @@ def _fwd_kernel(
             v = tl.load(
                 V_Buffer + offs_buf_v,
                 mask=mask_n[:, None] & mask_dv[None, :],
-                other=0.0,
+                other=0 if V_FP8_E4M3_SW else 0.0,
             )
+            if V_FP8_E4M3_SW:
+                v = decode_fp8_e4m3fn_to_dtype(v, q.dtype)
             if USE_FP8_PREFIX:
                 p_dot = (p * FP8_MAX).to(v.dtype)
                 acc = acc * re_scale[:, None] + tl.dot(p_dot, v) * (v_scale / FP8_MAX)
@@ -775,8 +778,7 @@ def _fwd_kernel(
     extend_end = 0 if SKIP_EXTEND else cur_block_m_end
     # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
     # so no tile under this floor holds an unmasked element -- tight for any
-    # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-    # their cross-wave tl.max.
+    # BLOCK_M/BLOCK_N.
     extend_start = 0
     if SLIDING_WINDOW_SIZE > 0:
         extend_start = (
@@ -838,7 +840,13 @@ def _fwd_kernel(
             final_mask &= window_mask
 
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or USE_BLOCK_MASK or SLIDING_WINDOW_SIZE > 0:
+        # In causal SWA every visited tile intersects the visible range
+        # [max(0, first_q - window), last_q]. No tile-wide reduction is needed.
+        if (
+            USE_CUSTOM_MASK
+            or USE_BLOCK_MASK
+            or (SLIDING_WINDOW_SIZE > 0 and not IS_CAUSAL)
+        ):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -973,6 +981,391 @@ def _fwd_kernel(
         )
 
 
+@triton.jit
+def _sm70_lse_merge_kernel(
+    op_ptr,
+    lsep_ptr,
+    os_ptr,
+    lses_ptr,
+    out_ptr,
+    length,
+    dim: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    stride_oh,
+    stride_ol,
+    stride_osh,
+    stride_osl,
+    stride_lp_h,
+    stride_lp_l,
+    stride_ls_h,
+    stride_ls_l,
+    stride_out_l,
+    stride_out_h,
+):
+    l_offs = tl.program_id(0) * BLOCK_L + tl.arange(0, BLOCK_L)
+    l_mask = l_offs < length
+    h_idx = tl.program_id(1)
+    lp = tl.load(
+        lsep_ptr + h_idx * stride_lp_h + l_offs * stride_lp_l,
+        mask=l_mask,
+        other=0.0,
+    ).to(tl.float32)
+    ls = tl.load(
+        lses_ptr + h_idx * stride_ls_h + l_offs * stride_ls_l,
+        mask=l_mask,
+        other=0.0,
+    ).to(tl.float32)
+    m = tl.maximum(lp, ls)
+    wp = tl.exp(lp - m)
+    ws = tl.exp(ls - m)
+    inv = 1.0 / (wp + ws)
+    cols = tl.arange(0, dim)[None, :]
+    vp = tl.load(
+        op_ptr + h_idx * stride_oh + l_offs[:, None] * stride_ol + cols,
+        mask=l_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    vs = tl.load(
+        os_ptr + h_idx * stride_osh + l_offs[:, None] * stride_osl + cols,
+        mask=l_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    out = (vp * wp[:, None] + vs * ws[:, None]) * inv[:, None]
+    tl.store(
+        out_ptr + l_offs[:, None] * stride_out_l + h_idx * stride_out_h + cols,
+        out.to(out_ptr.dtype.element_ty),
+        mask=l_mask[:, None],
+    )
+
+
+@triton.jit
+def _sm70_lse_merge_rev_kernel(
+    op_ptr,
+    lsep_ptr,
+    os_ptr,
+    lses_ptr,
+    out_ptr,
+    length,
+    dim: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    stride_oh,
+    stride_ol,
+    stride_osh,
+    stride_osl,
+    stride_lp_h,
+    stride_lp_l,
+    stride_ls_h,
+    stride_ls_l,
+    stride_out_l,
+    stride_out_h,
+):
+    l_offs = tl.program_id(0) * BLOCK_L + tl.arange(0, BLOCK_L)
+    l_mask = l_offs < length
+    l_rev = (length - 1) - l_offs
+    h_idx = tl.program_id(1)
+    lp = tl.load(
+        lsep_ptr + h_idx * stride_lp_h + l_rev * stride_lp_l,
+        mask=l_mask,
+        other=0.0,
+    ).to(tl.float32)
+    ls = tl.load(
+        lses_ptr + h_idx * stride_ls_h + l_offs * stride_ls_l,
+        mask=l_mask,
+        other=0.0,
+    ).to(tl.float32)
+    m = tl.maximum(lp, ls)
+    wp = tl.exp(lp - m)
+    ws = tl.exp(ls - m)
+    inv = 1.0 / (wp + ws)
+    cols = tl.arange(0, dim)[None, :]
+    vp = tl.load(
+        op_ptr + h_idx * stride_oh + l_rev[:, None] * stride_ol + cols,
+        mask=l_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    vs = tl.load(
+        os_ptr + h_idx * stride_osh + l_offs[:, None] * stride_osl + cols,
+        mask=l_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    out = (vp * wp[:, None] + vs * ws[:, None]) * inv[:, None]
+    tl.store(
+        out_ptr + l_offs[:, None] * stride_out_l + h_idx * stride_out_h + cols,
+        out.to(out_ptr.dtype.element_ty),
+        mask=l_mask[:, None],
+    )
+
+
+def sm70_mqa_prefill(
+    q, k, v, out, k_buffer, v_buffer, kv_indices, *, scale, sliding_window_size
+):
+    """Attend one FP16 MQA/GQA/MHA chunk on SM70 after storing its KV.
+
+    q and out are [tokens, h_q, d]. k and v are [tokens, h_kv, d] with
+    h_q % h_kv == 0. For GQA (h_q > h_kv), folds h_kv into SDPA's batch dim
+    and broadcasts across the group with stride 0 (zero-copy, avoiding
+    CUTLASS mem_efficient_sdp's missing native enable_gqa support).
+    """
+    length, heads, dim = q.shape
+    kv_heads = k.shape[1]
+    group = heads // kv_heads
+    prefix = kv_indices.numel()
+    if prefix:
+        k_pref = k_buffer.index_select(0, kv_indices)
+        v_pref = v_buffer.index_select(0, kv_indices)
+        if k_pref.dtype != k.dtype:
+            k_pref = k_pref.to(k.dtype)
+        if v_pref.dtype != v.dtype:
+            v_pref = v_pref.to(v.dtype)
+        # Zero-mask split-LSE path for full-attention layers: avoids the
+        # 512-row tile loop and huge FP16 bias mask (1.56-1.66x faster at
+        # 4K-24K prefix on SM70 CUTLASS mem_efficient_sdp).
+        if (
+            sliding_window_size <= 0
+            and length >= 256
+            and dim in (128, 256)
+            and k_pref.dtype == torch.float16
+        ):
+            if group == 1:
+                qp = q.unsqueeze(0).transpose(1, 2)
+                kp = k_pref.unsqueeze(0).transpose(1, 2)
+                vp = v_pref.unsqueeze(0).transpose(1, 2)
+                ks = k.unsqueeze(0).transpose(1, 2)
+                vs = v.unsqueeze(0).transpose(1, 2)
+            else:
+                qp = q.view(length, kv_heads, group, dim).permute(1, 2, 0, 3)
+                kp = k_pref.permute(1, 0, 2).unsqueeze(1).expand(-1, group, -1, -1)
+                vp = v_pref.permute(1, 0, 2).unsqueeze(1).expand(-1, group, -1, -1)
+                ks = k.permute(1, 0, 2).unsqueeze(1).expand(-1, group, -1, -1)
+                vs = v.permute(1, 0, 2).unsqueeze(1).expand(-1, group, -1, -1)
+            op, lsep, *_ = torch.ops.aten._scaled_dot_product_efficient_attention(
+                qp, kp, vp, None, True, 0.0, False, scale=scale
+            )
+            os_, lses, *_ = torch.ops.aten._scaled_dot_product_efficient_attention(
+                qp, ks, vs, None, True, 0.0, True, scale=scale
+            )
+            if kv_heads == 1:
+                _block_l = 16
+                _sm70_lse_merge_kernel[(triton.cdiv(length, _block_l), heads)](
+                    op,
+                    lsep,
+                    os_,
+                    lses,
+                    out,
+                    length,
+                    dim=dim,
+                    BLOCK_L=_block_l,
+                    stride_oh=op.stride(1),
+                    stride_ol=op.stride(2),
+                    stride_osh=os_.stride(1),
+                    stride_osl=os_.stride(2),
+                    stride_lp_h=lsep.stride(1),
+                    stride_lp_l=lsep.stride(2),
+                    stride_ls_h=lses.stride(1),
+                    stride_ls_l=lses.stride(2),
+                    stride_out_l=out.stride(0),
+                    stride_out_h=out.stride(1),
+                    num_warps=4,
+                )
+            else:
+                lp = lsep[:, :, :length]
+                ls = lses[:, :, :length]
+                m = torch.maximum(lp, ls)
+                wp = torch.exp(lp - m).unsqueeze(-1)
+                ws = torch.exp(ls - m).unsqueeze(-1)
+                merged = ((op.float() * wp + os_.float() * ws) / (wp + ws)).to(
+                    out.dtype
+                )
+                out.copy_(
+                    merged.permute(2, 0, 1, 3).reshape(length, heads, dim)
+                )
+            return
+        k = torch.cat((k_pref, k))
+        v = torch.cat((v_pref, v))
+
+    total = prefix + length
+    if group == 1:
+        query = q.unsqueeze(0).transpose(1, 2)
+        key = k.unsqueeze(0).transpose(1, 2)
+        value = v.unsqueeze(0).transpose(1, 2)
+    else:
+        query = q.view(length, kv_heads, group, dim).permute(1, 2, 0, 3)
+        key = k.permute(1, 0, 2).unsqueeze(1).expand(-1, group, -1, -1)
+        value = v.permute(1, 0, 2).unsqueeze(1).expand(-1, group, -1, -1)
+
+    need_mask = bool(
+        prefix or (sliding_window_size > 0 and total > sliding_window_size + 1)
+    )
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    def _copy_out(dst, tile):
+        if group == 1:
+            dst.copy_(tile[0].transpose(0, 1))
+        else:
+            dst.copy_(tile.permute(2, 0, 1, 3).reshape(tile.shape[2], heads, dim))
+
+    with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+        if (
+            need_mask
+            and sliding_window_size > 0
+            and length >= 1024
+            and dim in (128, 256)
+            and kv_heads == 1
+            and q.dtype == torch.float16
+            and k.dtype == torch.float16
+            and v.dtype == torch.float16
+        ):
+            # Zero-mask flipped-causal decomposition for SWA (2.27x faster than
+            # 8x512 masked CUTLASS on SM70, exact ~3e-5 parity, zero bias alloc).
+            sw = int(sliding_window_size)
+            _block_l = 16
+            for start in range(0, length, sw):
+                stop = min(start + sw, length)
+                m = stop - start
+                q_abs_s = prefix + start
+                if m == sw and q_abs_s == 0:
+                    tile, *_ = torch.ops.aten._scaled_dot_product_efficient_attention(
+                        query[:, :, start:stop],
+                        key[:, :, start:stop],
+                        value[:, :, start:stop],
+                        None,
+                        True,
+                        0.0,
+                        True,
+                        scale=scale,
+                    )
+                    _copy_out(out[start:stop], tile)
+                elif m == sw and q_abs_s >= sw:
+                    prev_s = q_abs_s - sw
+                    q_rev = torch.flip(q[start:stop], [0]).unsqueeze(0).transpose(1, 2).contiguous()
+                    kp_rev = (
+                        torch.flip(k[prev_s:q_abs_s], [0])
+                        .permute(1, 0, 2)
+                        .unsqueeze(1)
+                        .contiguous()
+                        .expand(-1, group, -1, -1)
+                    )
+                    vp_rev = (
+                        torch.flip(v[prev_s:q_abs_s], [0])
+                        .permute(1, 0, 2)
+                        .unsqueeze(1)
+                        .contiguous()
+                        .expand(-1, group, -1, -1)
+                    )
+                    op, lsep, *_ = torch.ops.aten._scaled_dot_product_efficient_attention(
+                        q_rev, kp_rev, vp_rev, None, True, 0.0, True, scale=scale
+                    )
+                    os_, lses, *_ = torch.ops.aten._scaled_dot_product_efficient_attention(
+                        query[:, :, start:stop],
+                        key[:, :, q_abs_s : q_abs_s + m],
+                        value[:, :, q_abs_s : q_abs_s + m],
+                        None,
+                        True,
+                        0.0,
+                        True,
+                        scale=scale,
+                    )
+                    _sm70_lse_merge_rev_kernel[(triton.cdiv(m, _block_l), heads)](
+                        op,
+                        lsep,
+                        os_,
+                        lses,
+                        out[start:stop],
+                        m,
+                        dim=dim,
+                        BLOCK_L=_block_l,
+                        stride_oh=op.stride(1),
+                        stride_ol=op.stride(2),
+                        stride_osh=os_.stride(1),
+                        stride_osl=os_.stride(2),
+                        stride_lp_h=lsep.stride(1),
+                        stride_lp_l=lsep.stride(2),
+                        stride_ls_h=lses.stride(1),
+                        stride_ls_l=lses.stride(2),
+                        stride_out_l=out.stride(0),
+                        stride_out_h=out.stride(1),
+                        num_warps=4,
+                    )
+                else:
+                    left = max(0, q_abs_s - sw) // 8 * 8
+                    right = prefix + stop
+                    span = right - left
+                    rows = torch.arange(q_abs_s, right, device=q.device)[:, None]
+                    cols = torch.arange(left, right, device=q.device)[None, :]
+                    tile_mask = q.new_zeros((m, (span + 7) // 8 * 8))[:, :span]
+                    tile_mask.masked_fill_(cols > rows, float("-inf"))
+                    tile_mask.masked_fill_(cols + sw < rows, float("-inf"))
+                    tile = torch.nn.functional.scaled_dot_product_attention(
+                        query[:, :, start:stop],
+                        key[:, :, left:right],
+                        value[:, :, left:right],
+                        attn_mask=tile_mask,
+                        scale=scale,
+                    )
+                    _copy_out(out[start:stop], tile)
+            return
+
+        if need_mask and sliding_window_size > 0 and length >= 1024:
+            # Build a tile-local bias (~2.5 MiB for sw=2047) instead of the
+            # full [length, align8(total)] matrix to stay well inside 16 GB VRAM.
+            for start in range(0, length, 512):
+                stop = min(start + 512, length)
+                left = max(0, prefix + start - sliding_window_size) // 8 * 8
+                right = prefix + stop
+                span = right - left
+                rows = torch.arange(prefix + start, right, device=q.device)[:, None]
+                cols = torch.arange(left, right, device=q.device)[None, :]
+                tile_mask = q.new_zeros((stop - start, (span + 7) // 8 * 8))[:, :span]
+                tile_mask.masked_fill_(cols > rows, float("-inf"))
+                tile_mask.masked_fill_(
+                    cols + sliding_window_size < rows, float("-inf")
+                )
+                tile = torch.nn.functional.scaled_dot_product_attention(
+                    query[:, :, start:stop],
+                    key[:, :, left:right],
+                    value[:, :, left:right],
+                    attn_mask=tile_mask,
+                    scale=scale,
+                )
+                _copy_out(out[start:stop], tile)
+            return
+
+        if need_mask and length * ((total + 7) // 8 * 8) > 8 * 2**20 and length > 512:
+            for start in range(0, length, 512):
+                stop = min(start + 512, length)
+                right = prefix + stop
+                rows = torch.arange(prefix + start, right, device=q.device)[:, None]
+                cols = torch.arange(right, device=q.device)[None, :]
+                tile_mask = q.new_zeros((stop - start, (right + 7) // 8 * 8))[:, :right]
+                tile_mask.masked_fill_(cols > rows, float("-inf"))
+                if sliding_window_size > 0:
+                    tile_mask.masked_fill_(
+                        cols + sliding_window_size < rows, float("-inf")
+                    )
+                tile = torch.nn.functional.scaled_dot_product_attention(
+                    query[:, :, start:stop],
+                    key[:, :, :right],
+                    value[:, :, :right],
+                    attn_mask=tile_mask,
+                    scale=scale,
+                )
+                _copy_out(out[start:stop], tile)
+            return
+
+        mask = None
+        if need_mask:
+            rows = torch.arange(prefix, total, device=q.device)[:, None]
+            cols = torch.arange(total, device=q.device)[None, :]
+            mask = q.new_zeros((length, (total + 7) // 8 * 8))[:, :total]
+            mask.masked_fill_(cols > rows, float("-inf"))
+            if sliding_window_size > 0:
+                mask.masked_fill_(cols + sliding_window_size < rows, float("-inf"))
+        result = torch.nn.functional.scaled_dot_product_attention(
+            query, key, value, attn_mask=mask, is_causal=mask is None, scale=scale
+        )
+        _copy_out(out, result)
+
+
 def extend_attention_fwd(
     q_extend,
     k_extend,
@@ -1042,7 +1435,7 @@ def extend_attention_fwd(
     # 2048-token window at 2 KV heads (TP4): 15.5 / 24.3 / 27.1 / 49.2 us at 8 / 12 / 16 / 32
     # requests with 8 splits vs 87 / 97 / 91 / 192 us generic (16 splits: 17.9 / 24.4 / 30.7 / 55.9).
     if (
-        _use_dflash_block_splitkv
+        (_is_gfx95 or _is_gfx1250)
         and 1 <= batch_size <= 64
         and Lq == Lk == Lv == 128
         and k_extend.shape[1] in (1, 2)
@@ -1187,13 +1580,8 @@ def extend_attention_fwd(
     stride_lse_bs = lse_extend.stride(0) if STORE_LSE else 0
     stride_lse_h = lse_extend.stride(1) if STORE_LSE else 0
 
-    # Compact grid: HIP only (parity with flash-attn's ragged-aware launch);
-    # SGLANG_TRITON_COMPACT_EXTEND_ATTENTION=0 turns it off.
-    use_compact_tile_grid = (
-        _is_hip and envs.SGLANG_TRITON_COMPACT_EXTEND_ATTENTION.get()
-    )
     compact_q_tiles = None
-    if use_compact_tile_grid:
+    if _is_hip:
         compact_q_tiles = _compact_extend_q_tiles_per_head(
             batch_size=batch_size,
             max_len_extend=max_len_extend,
@@ -1226,14 +1614,16 @@ def extend_attention_fwd(
         score_mod, aux_tensors
     )
 
+    k_fp8_sw = needs_sw_fp8_kv(k_buffer)
+    v_fp8_sw = needs_sw_fp8_kv(v_buffer)
     _fwd_kernel[grid](
         q_extend,
         k_extend,
         v_extend,
         o_extend,
         lse_extend,
-        k_buffer,
-        v_buffer,
+        maybe_u8_view(k_buffer, k_fp8_sw),
+        maybe_u8_view(v_buffer, v_fp8_sw),
         qo_indptr,
         kv_indptr,
         kv_indices,
@@ -1299,6 +1689,8 @@ def extend_attention_fwd(
         aux0_stride_t=aux0_stride_t,
         aux0_stride_h=aux0_stride_h,
         aux0_len=aux0_len,
+        FP8_E4M3_SW=k_fp8_sw,
+        V_FP8_E4M3_SW=v_fp8_sw,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,
@@ -1359,6 +1751,8 @@ def _fwd_kernel_unified(
     stride_lse_bs=0,
     stride_lse_h=0,
     STORE_LSE: tl.constexpr = False,
+    FP8_E4M3_SW: tl.constexpr = False,
+    V_FP8_E4M3_SW: tl.constexpr = False,
 ):
     """
     Unified 1-stage kernel for deterministic extend attention.
@@ -1430,12 +1824,23 @@ def _fwd_kernel_unified(
     e_max = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
 
     start_k, end_k = 0, cur_seq_kv_len
-    if IS_CAUSAL and SLIDING_WINDOW_SIZE > 0 and not USE_CUSTOM_MASK:
+    BOUNDED_SWA: tl.constexpr = (
+        IS_CAUSAL and SLIDING_WINDOW_SIZE > 0 and not USE_CUSTOM_MASK
+    )
+    if BOUNDED_SWA:
         first_query = cur_block_m * BLOCK_M
         last_query = tl.minimum(first_query + BLOCK_M, cur_seq_q_len)
-        start_k = tl.maximum(0, cur_seq_prefix_len + first_query - SLIDING_WINDOW_SIZE)
-        start_k = start_k // BLOCK_N * BLOCK_N
+        first_key = tl.maximum(
+            0, cur_seq_prefix_len + first_query - SLIDING_WINDOW_SIZE
+        )
+        start_k = first_key // BLOCK_N * BLOCK_N
         end_k = tl.minimum(cur_seq_kv_len, cur_seq_prefix_len + last_query)
+        # Match the signed range of k_abs_pos + SLIDING_WINDOW_SIZE below.
+        if (cur_window_start + end_k).dtype == tl.int32:
+            limit = 2147483647 - (SLIDING_WINDOW_SIZE - 1) - cur_window_start
+            end_k = tl.minimum(end_k, limit)
+        # Rounding down must not turn an empty visible interval into a KV load.
+        end_k = tl.where(first_key < end_k, end_k, 0)
     for start_n in range(start_k, end_k, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         mask_n = (start_n + offs_n) < cur_seq_kv_len
@@ -1497,9 +1902,9 @@ def _fwd_kernel_unified(
                 window_mask &= k_abs_pos <= (q_abs_pos + SLIDING_WINDOW_SIZE)
             final_mask &= window_mask
 
-        # Check if we can skip this tile
+        # For plain causal SWA, every visited tile intersects the visible key interval.
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0:
+        if not BOUNDED_SWA and (USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -1530,8 +1935,10 @@ def _fwd_kernel_unified(
             k = tl.load(
                 K_Buffer + offs_buf_k,
                 mask=(mask_n[None, :]) & (mask_d[:, None]),
-                other=0.0,
+                other=0 if FP8_E4M3_SW else 0.0,
             )
+            if FP8_E4M3_SW:
+                k = decode_fp8_e4m3fn_to_dtype(k, q.dtype)
 
             # gfx1250: triton tl.dot(fp8, fp8) returns garbage (~1e34+) for contraction
             # dim K>=128 (K=64 ok). This prefix read fires when a radix-cache prefix is
@@ -1540,7 +1947,7 @@ def _fwd_kernel_unified(
             # downcasting q to fp8. No-op for a bf16 cache. (Do NOT revert to q.to(fp8).)
             # On all other platforms keep the original q.to(k.dtype) downcast.
             # TODO: remove this branch once the gfx1250 fp8 tl.dot issue is resolved.
-            if IS_GFX1250:
+            if IS_GFX1250 or FP8_E4M3_SW:
                 qk = tl.dot(q, k.to(q.dtype))
             else:
                 qk = tl.dot(q.to(k.dtype), k)
@@ -1561,9 +1968,11 @@ def _fwd_kernel_unified(
                 kpe = tl.load(
                     K_Buffer + offs_kpe,
                     mask=mask_n[None, :],
-                    other=0.0,
+                    other=0 if FP8_E4M3_SW else 0.0,
                 )
-                if IS_GFX1250:
+                if FP8_E4M3_SW:
+                    kpe = decode_fp8_e4m3fn_to_dtype(kpe, qpe.dtype)
+                if IS_GFX1250 or FP8_E4M3_SW:
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 else:
                     qk += tl.dot(qpe.to(kpe.dtype), kpe)
@@ -1618,8 +2027,10 @@ def _fwd_kernel_unified(
             v = tl.load(
                 V_Buffer + offs_buf_v,
                 mask=mask_n[:, None] & mask_dv[None, :],
-                other=0.0,
+                other=0 if V_FP8_E4M3_SW else 0.0,
             )
+            if V_FP8_E4M3_SW:
+                v = decode_fp8_e4m3fn_to_dtype(v, q.dtype)
             # keep softmax weights p in fp32 for the P·V dot (do not downcast to bf16)
             # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
             # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
@@ -1752,11 +2163,13 @@ def extend_attention_fwd_unified(
         score_mod, aux_tensors
     )
 
+    k_fp8_sw = needs_sw_fp8_kv(k_buffer)
+    v_fp8_sw = needs_sw_fp8_kv(v_buffer)
     _fwd_kernel_unified[grid](
         q,
         o,
-        k_buffer,
-        v_buffer,
+        maybe_u8_view(k_buffer, k_fp8_sw),
+        maybe_u8_view(v_buffer, v_fp8_sw),
         qo_indptr,
         kv_indptr,
         kv_indices,
@@ -1804,6 +2217,8 @@ def extend_attention_fwd_unified(
         stride_lse_bs=lse.stride(0) if lse is not None else 0,
         stride_lse_h=lse.stride(1) if lse is not None else 0,
         STORE_LSE=lse is not None,
+        FP8_E4M3_SW=k_fp8_sw,
+        V_FP8_E4M3_SW=v_fp8_sw,
         num_warps=num_warps,
         num_stages=num_stages,
         **extra_kargs,

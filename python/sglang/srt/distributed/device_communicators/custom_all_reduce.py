@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/device_communicators/custom_all_reduce.py
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 
 import ctypes
 import logging
@@ -72,9 +74,9 @@ class CustomAllreduce:
         self.disabled = True  # This can be modified in-place by context manager in piecewise cuda graph runner
         self.original_disabled = True  # To store the original state
         self.use_amd_deterministic_impl = _use_amd_deterministic_impl()
-        # SM70 pinned-host-memory fallback for PCIe-only groups; None when
-        # the path is unavailable. ``_ptr`` stays 0 whenever the legacy
-        # P2P/NVLink init below did not run.
+        # SM70 direct P2P / pinned-host-memory fallback for PCIe groups; None when
+        # unavailable. ``_ptr`` stays 0 whenever the legacy NVLink init did not run.
+        self._tsuki_p2p_ar = None
         self._tsuki_host_ar = None
         self._ptr = 0
         # Attributes the legacy P2P/NVLink path assigns below. The host-
@@ -99,7 +101,7 @@ class CustomAllreduce:
             # collective initialization.
             legacy_available = self._tsuki_consensus_active(group, legacy_available)
         if not legacy_available:
-            self._tsuki_init_host_ar(group, device)
+            self._tsuki_init_p2p_or_host_ar(group, device)
             return
 
         rank = dist.get_rank(group=group)
@@ -211,6 +213,94 @@ class CustomAllreduce:
         except Exception as e:
             logger.warning("[AR] Tsuki SM70 host allreduce consensus failed: %s", e)
             return False
+
+    def _tsuki_init_p2p_or_host_ar(self, group: ProcessGroup, device) -> None:
+        """Prefer 1-hop direct GPU P2P for TP=2 SM70 pairs; fall back to host AR."""
+        if _is_cuda and not self.use_amd_deterministic_impl:
+            try:
+                world_size = dist.get_world_size(group=group)
+            except Exception:
+                world_size = 1
+            local_p2p_ok = False
+            local_cap = 0
+            if self._tsuki_consensus_active(
+                group,
+                world_size == 2
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability(device) == (7, 0)
+                and torch.cuda.device_count() >= 2,
+            ):
+                from .tsuki_sm70_p2p_allreduce import (
+                    TsukiSm70P2pAllreduce,
+                    tsuki_sm70_p2p_ar_max_bytes,
+                    tsuki_sm70_p2p_dma_max_bytes,
+                    warmup_tsuki_sm70_p2p_allreduce,
+                )
+
+                local_build_ok = warmup_tsuki_sm70_p2p_allreduce()
+                if self._tsuki_consensus_active(group, local_build_ok):
+                    local_idx = (
+                        device.index
+                        if isinstance(device, torch.device) and device.index is not None
+                        else torch.cuda.current_device()
+                    )
+                    idx_t = torch.tensor([local_idx], dtype=torch.int32, device=device)
+                    idx_all = [
+                        torch.zeros(1, dtype=torch.int32, device=device)
+                        for _ in range(2)
+                    ]
+                    try:
+                        dist.all_gather(idx_all, idx_t, group=group)
+                        rank = dist.get_rank(group=group)
+                        peer_idx = int(idx_all[1 - rank].item())
+                        if (
+                            peer_idx != local_idx
+                            and 0 <= peer_idx < torch.cuda.device_count()
+                            and torch.cuda.can_device_access_peer(local_idx, peer_idx)
+                        ):
+                            local_p2p_ok = True
+                            local_cap = tsuki_sm70_p2p_ar_max_bytes()
+                    except Exception as e:
+                        logger.warning("[AR] SM70 P2P peer probe failed: %s", e)
+            if self._tsuki_consensus_active(group, local_p2p_ok):
+                from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+                same_node = False
+                try:
+                    same_node = all(in_the_same_node_as(group, source_rank=0))
+                except Exception:
+                    same_node = False
+                if self._tsuki_consensus_active(group, same_node):
+                    dma_cap = tsuki_sm70_p2p_dma_max_bytes()
+                    limits = torch.tensor([local_cap, dma_cap], dtype=torch.int32)
+                    try:
+                        dist.all_reduce(limits, op=dist.ReduceOp.MIN, group=group)
+                        max_bytes = int(limits[0].item())
+                        dma_max_bytes = int(limits[1].item())
+                        p2p = TsukiSm70P2pAllreduce(
+                            group,
+                            device,
+                            max_bytes=max_bytes,
+                            dma_max_bytes=dma_max_bytes,
+                        )
+                    except Exception as e:
+                        logger.warning("[AR] SM70 P2P allreduce unavailable: %s", e)
+                        p2p = None
+                    if self._tsuki_consensus_active(group, p2p is not None):
+                        self._tsuki_p2p_ar = p2p
+                        self._ptr = 0
+                        self.disabled = False
+                        self.original_disabled = False
+                        log_info_on_rank0(
+                            logger,
+                            f"[AR] Tsuki SM70 direct P2P allreduce enabled "
+                            f"(TP=2 PCIe, SM <= {max_bytes} B, DMA <= {dma_max_bytes} B; "
+                            f"larger tensors use NCCL).",
+                        )
+                        return
+                    if p2p is not None:
+                        p2p.close()
+        self._tsuki_init_host_ar(group, device)
 
     def _tsuki_init_host_ar(self, group: ProcessGroup, device) -> None:
         """Initialize the SM70 host-memory backend by all-rank agreement."""
@@ -401,6 +491,22 @@ class CustomAllreduce:
             ops.register_graph_buffers(self._ptr, handles, offsets)
 
     def should_custom_ar(self, inp: torch.Tensor):
+        if self._tsuki_p2p_ar is not None:
+            if self.disabled:
+                return False
+            ar_limit = (
+                self._tsuki_p2p_ar._max_bytes
+                if torch.cuda.is_current_stream_capturing()
+                else self._tsuki_p2p_ar.max_ar_bytes
+            )
+            return (
+                inp.dtype == torch.float16
+                and inp.is_contiguous()
+                and 0 < inp.numel() * inp.element_size() <= ar_limit
+                and (inp.numel() * inp.element_size()) % 16 == 0
+                and inp.data_ptr() % 16 == 0
+                and inp.device == self._tsuki_p2p_ar._device
+            )
         if self._tsuki_host_ar is not None:
             # Shutdown flips ``disabled``; a later call must not sneak back
             # into the host path and trip the caller's not-None assert.
@@ -499,6 +605,12 @@ class CustomAllreduce:
 
     def custom_all_reduce(self, input: torch.Tensor) -> Optional[torch.Tensor]:
         """The main allreduce API that provides support for cuda graph."""
+        if self._tsuki_p2p_ar is not None and not self.disabled:
+            tsuki_out = self._tsuki_p2p_ar.all_reduce(input)
+            if tsuki_out is not None:
+                return tsuki_out
+            if self._tsuki_host_ar is None and not self._ptr:
+                return None
         if self._tsuki_host_ar is not None and not self.disabled:
             # SM70 pinned-host-memory path: serves eligible fp16 inputs even
             # though the P2P/NVLink custom AR was never initialized. The
@@ -533,6 +645,9 @@ class CustomAllreduce:
             return self._all_reduce_impl(input, registered=False)
 
     def close(self):
+        if self._tsuki_p2p_ar is not None:
+            self._tsuki_p2p_ar.close()
+            self._tsuki_p2p_ar = None
         if self._tsuki_host_ar is not None:
             self._tsuki_host_ar.close()
             self._tsuki_host_ar = None

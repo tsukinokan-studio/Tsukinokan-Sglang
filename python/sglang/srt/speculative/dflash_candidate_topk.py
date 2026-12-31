@@ -21,25 +21,10 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_utils import is_dense_head_weight
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
-_is_gfx95 = is_hip() and is_gfx95_supported()
-
-
-def _gfx1250_try_gfx95():
-    import os as _os
-
-    if _os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1":
-        return False
-    try:
-        import torch as _t
-
-        return "gfx1250" in _t.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
-
-
-muse_gfx95_like = _is_gfx95 or (is_hip() and _gfx1250_try_gfx95())
+_is_gfx1250 = is_gfx1250_supported()
+muse_gfx95_like = is_gfx95_supported() or _is_gfx1250
 if muse_gfx95_like:
     from sglang.kernels.ops.speculative.dflash_candidates import (
         merge_candidates,
@@ -56,7 +41,7 @@ def _project_candidate_logits(
     if not use_quant_head:
         weight = lm_head.weight
         h = hidden.to(weight.dtype)
-        if muse_gfx95_like and not _is_gfx95 and h.dim() == 2:
+        if _is_gfx1250 and h.dim() == 2:
             # gfx1250: hipBLASLt is slow at these widths; the split-K head GEMM
             # (BF16 out) is bandwidth-bound.
             from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
@@ -112,7 +97,7 @@ def _project_candidate_logits(
 def _candidate_ag_ready(group) -> bool:
     # The kernel barriers on k3_ar_fusion's communicator, so only the TP group works.
     return (
-        envs.SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG.get()
+        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
         and k3_ar_fusion.enabled()
         and group is get_parallel().tp_group
         and _candidate_ag_registered()
@@ -246,8 +231,18 @@ def candidate_topk(
     if gathered is not None:
         gathered_vals, gathered_ids = gathered
     else:
-        gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
-        gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
+        ca = lm_head.tp_group.ca_comm
+        p2p = ca._tsuki_p2p_ar if (ca is not None and not ca.disabled) else None
+        p2p_g = (
+            p2p.all_gather_pair(vals.float(), global_ids)
+            if p2p is not None
+            else None
+        )
+        if p2p_g is not None:
+            gathered_vals, gathered_ids = p2p_g
+        else:
+            gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
+            gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
     top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
     if lse is not None:
         lse = torch.logsumexp(

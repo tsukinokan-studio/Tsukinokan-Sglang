@@ -25,6 +25,9 @@ from transformers.vision_utils import (
     get_vision_window_index,
 )
 
+from sglang.media_input.vision_grid import permute_inv
+from sglang.srt.distributed.communication_op import tensor_model_parallel_all_reduce
+from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -62,7 +65,6 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.utils import permute_inv
 from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 from sglang.srt.utils import is_cpu, is_cuda
 
@@ -152,10 +154,11 @@ class MuseGlimmerMLP(nn.Module):
                 f"Muse Glimmer expects hidden_act=silu, got {config.hidden_act}"
             )
         self.act_fn = SiluAndMul()
+        self._tsuki_fused_silu_gate_up = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x = gate_up if self._tsuki_fused_silu_gate_up else self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -247,13 +250,6 @@ class MuseGlimmerAttention(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("qkv_proj", prefix),
             )
-        self.o_proj = RowParallelLinear(
-            self.total_num_heads * self.head_dim,
-            config.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=add_prefix("o_proj", prefix),
-        )
         if self.use_output_gate:
             self.output_gate_proj = ColumnParallelLinear(
                 config.hidden_size,
@@ -262,6 +258,29 @@ class MuseGlimmerAttention(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("output_gate_proj", prefix),
             )
+        self._tsuki_qkvg_w_buf: Optional[torch.Tensor] = None
+        self._tsuki_qkvg_s_buf: Optional[torch.Tensor] = None
+        self._tsuki_qkvg_checked = False
+        self._tsuki_qkvg_weight: Optional[torch.Tensor] = None
+        self._tsuki_qkvg_scale: Optional[torch.Tensor] = None
+        self._tsuki_qkvg_gs: Optional[torch.Tensor] = None
+        self._tsuki_qkvg_fn = None
+        self._tsuki_qkvg_repacked = 0
+        if (
+            _is_cuda
+            and self.unfused_qkv
+            and self.use_output_gate
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (7, 0)
+        ):
+            self._prebind_tsuki_qkvg_storage()
+        self.o_proj = RowParallelLinear(
+            self.total_num_heads * self.head_dim,
+            config.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("o_proj", prefix),
+        )
 
         self.qk_norm = (
             RMSNorm(
@@ -299,13 +318,128 @@ class MuseGlimmerAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
+    def _prebind_tsuki_qkvg_storage(self) -> None:
+        """Back q/k/v/gate NVFP4 weights with one contiguous tensor before o_proj/MLP
+        allocation so post-load fusion performs zero copies and zero fragmentation."""
+        projs = (self.q_proj, self.k_proj, self.v_proj, self.output_gate_proj)
+        if not all(
+            hasattr(p, "weight")
+            and hasattr(p, "weight_scale")
+            and hasattr(p, "quant_config")
+            and p.bias is None
+            and p.weight.is_cuda
+            and p.weight.dtype is torch.uint8
+            and p.weight_scale.dtype is torch.float8_e4m3fn
+            and getattr(p.quant_config, "group_size", None) == 16
+            for p in projs
+        ):
+            return
+        w_cols = projs[0].weight.shape[1]
+        s_cols = projs[0].weight_scale.shape[1]
+        if not all(
+            p.weight.shape[1] == w_cols and p.weight_scale.shape[1] == s_cols
+            for p in projs
+        ):
+            return
+        total_rows = sum(p.weight.shape[0] for p in projs)
+        dev = projs[0].weight.device
+        w_buf = torch.empty((total_rows, w_cols), dtype=torch.uint8, device=dev)
+        s_buf = torch.empty(
+            (total_rows, s_cols), dtype=torch.float8_e4m3fn, device=dev
+        )
+        row = 0
+        for p in projs:
+            n = p.weight.shape[0]
+            p.weight.data = w_buf[row : row + n]
+            p.weight_scale.data = s_buf[row : row + n]
+            row += n
+        self._tsuki_qkvg_w_buf = w_buf
+        self._tsuki_qkvg_s_buf = s_buf
+
+    def _try_fuse_tsuki_qkvg(self) -> None:
+        self._tsuki_qkvg_checked = True
+        if not (self.unfused_qkv and self.use_output_gate and _is_cuda):
+            return
+        projs = (self.q_proj, self.k_proj, self.v_proj, self.output_gate_proj)
+        if not all(
+            getattr(p, "_tsuki_sm70_nvfp4", False)
+            and p.bias is None
+            and p.quant_config.group_size == 16
+            for p in projs
+        ):
+            return
+        gs0 = projs[0].weight_global_scale
+        if not all(torch.equal(gs0, p.weight_global_scale) for p in projs[1:]):
+            return
+        from sglang.kernels.ops.quantization.tsuki_sm70_marlin_gemm import (
+            tsuki_sm70_marlin_nvfp4_gemm,
+            tsuki_sm70_marlin_nvfp4_repack,
+        )
+
+        if self._tsuki_qkvg_w_buf is not None and self._tsuki_qkvg_s_buf is not None:
+            w_u8 = self._tsuki_qkvg_w_buf
+            s_fp8 = self._tsuki_qkvg_s_buf
+        else:
+            w_u8 = torch.cat([p.weight.data for p in projs], dim=0).contiguous()
+            s_fp8 = torch.cat([p.weight_scale.data for p in projs], dim=0).contiguous()
+        self._tsuki_qkvg_repacked = (
+            1 if tsuki_sm70_marlin_nvfp4_repack(w_u8, s_fp8, pair_silu=False) else 0
+        )
+        self._tsuki_qkvg_weight = w_u8.view(torch.int32)
+        self._tsuki_qkvg_scale = s_fp8
+        self._tsuki_qkvg_gs = gs0.detach().contiguous()
+        self._tsuki_qkvg_fn = tsuki_sm70_marlin_nvfp4_gemm
+        for p in projs:
+            p.weight = None
+            p.weight_scale = None
+            p.weight_global_scale = None
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if self.unfused_qkv:
+        gate = None
+        used_fused_qkr = False
+        if self._tsuki_qkvg_fn is not None:
+            x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+            if not x2d.is_contiguous():
+                x2d = x2d.contiguous()
+            qkvg = self._tsuki_qkvg_fn(
+                a=x2d,
+                qweight=self._tsuki_qkvg_weight,
+                scales_fp8=self._tsuki_qkvg_scale,
+                global_scale=self._tsuki_qkvg_gs,
+                group_size=16,
+                repacked=self._tsuki_qkvg_repacked,
+            )
+            q, k, v, gate = qkvg.split(
+                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
+            )
+            if self.qk_norm is not None and self.head_dim == 128:
+                from sglang.kernels.ops.layernorm.tsuki_sm70_muse_fused import (
+                    tsuki_sm70_qknorm_rope_vcopy,
+                )
+
+                use_rope = self.rotary_emb is not None
+                cs = self.rotary_emb.cos_sin_cache if use_rope else None
+                is_neox = bool(self.rotary_emb.is_neox_style) if use_rope else False
+                fused_qkv = tsuki_sm70_qknorm_rope_vcopy(
+                    q,
+                    k,
+                    v,
+                    positions if use_rope else None,
+                    cs,
+                    self.qk_norm.variance_epsilon,
+                    self.head_dim,
+                    use_rope,
+                    is_neox=is_neox,
+                )
+                if fused_qkv is not None:
+                    q, k, v = fused_qkv
+                    used_fused_qkr = True
+        elif self.unfused_qkv:
             q, _ = self.q_proj(hidden_states)
             k, _ = self.k_proj(hidden_states)
             v, _ = self.v_proj(hidden_states)
@@ -313,22 +447,24 @@ class MuseGlimmerAttention(nn.Module):
             qkv, _ = self.qkv_proj(hidden_states)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        if self.qk_norm is not None:
-            q, k = apply_qk_norm(
-                q,
-                k,
-                q_norm=self.qk_norm,
-                k_norm=self.qk_norm,
-                head_dim=self.head_dim,
-            )
+        if not used_fused_qkr:
+            if self.qk_norm is not None:
+                q, k = apply_qk_norm(
+                    q,
+                    k,
+                    q_norm=self.qk_norm,
+                    k_norm=self.qk_norm,
+                    head_dim=self.head_dim,
+                )
 
-        if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
+            if self.rotary_emb is not None:
+                q, k = self.rotary_emb(positions, q, k)
 
         attn_out = self.attn(q, k, v, forward_batch)
 
         if self.use_output_gate:
-            gate, _ = self.output_gate_proj(hidden_states)
+            if gate is None:
+                gate, _ = self.output_gate_proj(hidden_states)
             if _is_cuda or _is_cpu:
                 attn_out = fused_sigmoid_mul(attn_out, gate, inplace=True)
             else:
@@ -362,22 +498,104 @@ class MuseGlimmerDecoderLayer(nn.Module):
             config, quant_config=quant_config, prefix=add_prefix("mlp", prefix)
         )
         self.post_ffn_norm = RMSNorm(config.hidden_size, eps=config.post_norm_eps)
+        self._tsuki_p2p_ca_comm = None
+
+    def _tsuki_ar_sandwich(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        w_post: RMSNorm,
+        w_next: RMSNorm,
+        inplace_res: bool,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        ca = self._tsuki_p2p_ca_comm
+        if ca is not None:
+            p2p = ca._tsuki_p2p_ar
+            if p2p is not None and not ca.disabled:
+                res = p2p.all_reduce_sandwich_norm(
+                    x,
+                    residual,
+                    w_post.weight.data,
+                    w_next.weight.data,
+                    w_post.variance_epsilon,
+                    w_next.variance_epsilon,
+                    inplace_res=inplace_res,
+                )
+                if res is not None:
+                    return res
+            x = tensor_model_parallel_all_reduce(x)
+        if _is_cuda:
+            from sglang.kernels.ops.layernorm.tsuki_sm70_muse_fused import (
+                tsuki_sm70_sandwich_norm,
+            )
+
+            sand = tsuki_sm70_sandwich_norm(
+                x,
+                residual,
+                w_post.weight.data,
+                w_next.weight.data,
+                w_post.variance_epsilon,
+                w_next.variance_epsilon,
+                inplace_res=inplace_res,
+            )
+            if sand is not None:
+                return sand
+        return residual + w_post(x), None
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-    ) -> torch.Tensor:
+        pre_normed: Optional[torch.Tensor] = None,
+        next_norm: Optional[RMSNorm] = None,
+        inplace_res: bool = True,
+    ):
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(positions, hidden_states, forward_batch)
-        hidden_states = residual + self.post_attn_norm(hidden_states)
+        attn_in = (
+            pre_normed if pre_normed is not None else self.input_layernorm(hidden_states)
+        )
+        attn_out = self.self_attn(positions, attn_in, forward_batch)
+        if (
+            self.post_attn_norm.has_weight
+            and self.post_attention_layernorm.has_weight
+            and (_is_cuda or self._tsuki_p2p_ca_comm is not None)
+        ):
+            residual, mlp_in = self._tsuki_ar_sandwich(
+                attn_out,
+                residual,
+                self.post_attn_norm,
+                self.post_attention_layernorm,
+                inplace_res=inplace_res,
+            )
+            if mlp_in is None:
+                mlp_in = self.post_attention_layernorm(residual)
+        else:
+            if self._tsuki_p2p_ca_comm is not None:
+                attn_out = tensor_model_parallel_all_reduce(attn_out)
+            residual = residual + self.post_attn_norm(attn_out)
+            mlp_in = self.post_attention_layernorm(residual)
 
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = residual + self.post_ffn_norm(hidden_states)
+        mlp_out = self.mlp(mlp_in)
+        if (
+            next_norm is not None
+            and self.post_ffn_norm.has_weight
+            and next_norm.has_weight
+            and (_is_cuda or self._tsuki_p2p_ca_comm is not None)
+        ):
+            return self._tsuki_ar_sandwich(
+                mlp_out,
+                residual,
+                self.post_ffn_norm,
+                next_norm,
+                inplace_res=True,
+            )
+
+        if self._tsuki_p2p_ca_comm is not None:
+            mlp_out = tensor_model_parallel_all_reduce(mlp_out)
+        hidden_states = residual + self.post_ffn_norm(mlp_out)
+        if next_norm is not None:
+            return hidden_states, None
         return hidden_states
 
 
@@ -434,12 +652,23 @@ class MuseGlimmerModel(nn.Module):
             hidden_states = self.embed_norm(hidden_states)
 
         aux_hidden_states = []
+        pre_normed = None
+        num_layers = len(self.layers)
         for i, layer in enumerate(self.layers):
-            if i in self.layers_to_capture:
+            is_cap = i in self.layers_to_capture
+            if is_cap:
                 aux_hidden_states.append(hidden_states)
-            hidden_states = layer(positions, hidden_states, forward_batch)
+            next_norm = self.layers[i + 1].input_layernorm if i + 1 < num_layers else self.norm
+            hidden_states, pre_normed = layer(
+                positions,
+                hidden_states,
+                forward_batch,
+                pre_normed=pre_normed,
+                next_norm=next_norm,
+                inplace_res=(not is_cap and i > 0),
+            )
 
-        hidden_states = self.norm(hidden_states)
+        hidden_states = pre_normed if pre_normed is not None else self.norm(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -963,6 +1192,53 @@ class MuseGlimmerForCausalLM(nn.Module):
                 loaded += 1
 
         logger.info("Muse Glimmer: loaded %d weight tensors", loaded)
+
+    def tsuki_fuse_post_load(self) -> None:
+        """Fuse per-layer SM70 NVFP4 q/k/v/gate outside CUDA-graph pools."""
+        fused = 0
+        for layer in self.model.layers:
+            attn = layer.self_attn
+            if not attn._tsuki_qkvg_checked:
+                attn._try_fuse_tsuki_qkvg()
+                if attn._tsuki_qkvg_fn is not None:
+                    fused += 1
+        if fused:
+            torch.cuda.empty_cache()
+            logger.info("Muse Glimmer: fused SM70 NVFP4 q/k/v/gate on %d layers", fused)
+        tp_group = get_tp_group()
+        ca = tp_group.ca_comm
+        p2p = ca._tsuki_p2p_ar if ca is not None else None
+        if (
+            tp_group.world_size == 2
+            and p2p is not None
+            and not ca.disabled
+            and self.model.norm.has_weight
+            and self.config.hidden_size <= 8192
+            and (self.config.hidden_size & 7) == 0
+        ):
+            fused_ar = 0
+            for layer in self.model.layers:
+                o_proj = layer.self_attn.o_proj
+                down_proj = layer.mlp.down_proj
+                if (
+                    layer._tsuki_p2p_ca_comm is None
+                    and o_proj.bias is None
+                    and down_proj.bias is None
+                    and o_proj.reduce_results
+                    and down_proj.reduce_results
+                    and layer.post_attn_norm.has_weight
+                    and layer.post_attention_layernorm.has_weight
+                    and layer.post_ffn_norm.has_weight
+                ):
+                    o_proj.reduce_results = False
+                    down_proj.reduce_results = False
+                    layer._tsuki_p2p_ca_comm = ca
+                    fused_ar += 1
+            if fused_ar:
+                logger.info(
+                    "Muse Glimmer: fused SM70 P2P AR+sandwich_norm on %d layers",
+                    fused_ar,
+                )
 
 
 class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
