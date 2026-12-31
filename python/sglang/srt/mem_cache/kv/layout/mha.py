@@ -1,6 +1,7 @@
 """The MHA layout: per-layer K and V rows in one token-major entry, and the
 typed view that reads and stores them over a band of a `KVArena`."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
@@ -514,6 +515,33 @@ class MHAView(MHAKVView):
 
             store_sf_token_major(k_scale, self.k_scale_buffer[idx], loc)
             store_sf_token_major(v_scale, self.v_scale_buffer[idx], loc)
+        if (
+            cache_k.dtype != self.dtype
+            and self.dtype == torch.float8_e4m3fn
+            and dcp_kv_mask is None
+            and _is_cuda
+            and not _is_hip
+        ):
+            from sglang.kernels.ops.attention.triton_sm70_fp8_kv import (
+                is_pre_sm89_cuda,
+                triton_sm70_set_kv_buffer_fp8,
+            )
+
+            if is_pre_sm89_cuda(cache_k):
+                layer_idx = layer_id - self.start_layer
+                triton_sm70_set_kv_buffer_fp8(
+                    cache_k,
+                    cache_v,
+                    self.k_buffer[layer_idx],
+                    self.v_buffer[layer_idx],
+                    loc,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    size_limit=self.size + self.page_size,
+                    use_hnd=False,
+                    page_size=self.page_size,
+                )
+                return
         if cache_k.dtype != self.dtype:
             if k_scale is not None:
                 cache_k.div_(k_scale)
@@ -759,6 +787,17 @@ class DraftMHAView(MHAView):
     the target's physical token ids in the host sub-pool's space; the host's
     unit moves carry the draft bytes, so the draft has no transfer or copy of
     its own. Its methods take the draft's model layer ids."""
+
+    @property
+    def backing_owner(self):
+        return self._arena
+
+    @property
+    def post_capture_active(self) -> bool:
+        return self._arena.backed_after_capture
+
+    def backed_prefix_view(self, num_tokens: int):
+        return nullcontext()
 
     def __init__(
         self,

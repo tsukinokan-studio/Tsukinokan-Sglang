@@ -1,9 +1,9 @@
 """Registry for pluggable TreeCore implementations.
 
-The unified cache constructs its TreeCore through `create_tree_core`, selected
-by its per-cache override or SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND (default
-"rust"). Rust selections use centralized compatibility fallbacks. To plug in a
-custom implementation, register it via `register_tree_core_backend(name, factory)`.
+The unified cache constructs its TreeCore through `create_tree_core`, always
+defaulting to the Rust backend on the v100 branch (with centralized
+compatibility fallbacks for unsupported features). To plug in a custom
+implementation, register it via `register_tree_core_backend(name, factory)`.
 """
 
 from __future__ import annotations
@@ -93,20 +93,15 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
     device = (
         torch.device(allocator.device) if allocator is not None else torch.device("cpu")
     )
-    if device.type not in ("cpu", "cuda"):
+    if device.type not in ("cpu", "cuda", "xpu"):
         return f"the Rust TreeCore does not support device {device.type}"
-    mode = envs.SGLANG_RUST_BUILD_MODE.get()
-    if sys.modules.get(_RUST_TREE_CORE_MODULE) is not None or mode not in (
-        "auto",
-        "never",
-        "force",
-    ):
-        # Preserve the loader's invalid-mode and force-after-import errors.
-        return None
     workspace = _RUST_TREE_CORE_MANIFEST.parent.parent
-    bundled = importlib.util.find_spec(_RUST_TREE_CORE_MODULE) is not None
     source_checkout = (workspace / "Cargo.toml").is_file()
-    if mode != "force" and (mode == "never" or not source_checkout) and bundled:
+    mode = "auto" if source_checkout else "never"
+    if sys.modules.get(_RUST_TREE_CORE_MODULE) is not None:
+        return None
+    bundled = importlib.util.find_spec(_RUST_TREE_CORE_MODULE) is not None
+    if mode == "never" and bundled:
         return None
     if not _RUST_TREE_CORE_MANIFEST.is_file():
         if bundled:
@@ -136,12 +131,8 @@ def resolve_tree_core_backend(name: str, params: CacheInitParams) -> str:
 
 
 def select_tree_core_backend(params: CacheInitParams) -> str:
-    """Resolve the instance override or default through the shared fallback policy."""
-    name = (
-        params.tree_core_backend
-        if params.tree_core_backend is not None
-        else envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.get()
-    )
+    """Resolve the instance override or unconditional Rust default."""
+    name = params.tree_core_backend if params.tree_core_backend is not None else "rust"
     return resolve_tree_core_backend(name, params)
 
 
@@ -196,7 +187,7 @@ def create_tree_core(
     factory = get_tree_core_factory(name)
     if factory is None:
         raise ValueError(
-            f"SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND={name!r} is not registered. "
+            f"TreeCore backend {name!r} is not registered. "
             f"Registered backends: {registered_tree_core_backends()}. "
             "External backends must call register_tree_core_backend(...) at import time."
         )

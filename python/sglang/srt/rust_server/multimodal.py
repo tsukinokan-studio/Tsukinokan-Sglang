@@ -178,9 +178,6 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
 def _resolve_qwen3_asr_spec(
     *, processor: Any, hf_config: Any
 ) -> Optional[RustMmAudioSpec]:
-    if not envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.get():
-        return None
-
     parallel = get_parallel()
     if (
         parallel.nnodes,
@@ -506,7 +503,7 @@ class RustMmProcessor:
         model_type = getattr(hf_config, "model_type", None)
         family = rust_mm_family_for(mm_processor_cls, model_type)
         if family is None:
-            if envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.get() and any(
+            if any(
                 f.audio_resolver is not None and model_type in f.model_types
                 for f in RUST_MM_FAMILIES
             ):
@@ -786,14 +783,24 @@ class PythonMmFallback:
         if not self._mm_processor.prefer_tokenized_input:
             # The Python frontend hands these processors the prompt text.
             prompt = self._tokenizer.decode(input_ids)
-        coro = self._mm_processor.process_mm_data_async(
-            image_data=request.image_data,
-            audio_data=request.audio_data,
-            input_text=prompt,
-            request_obj=request,
-            max_req_input_len=self._max_req_input_len,
+        from sglang.srt.multimodal.multimodal_processor_mixin import (
+            gpu_mm_request_slot,
         )
-        output = asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+
+        async def _run():
+            # PythonMmFallback runs inside the scheduler process; enforce the
+            # request concurrency bound but leave allocator trimming to the
+            # scheduler's own idle path so active decode blocks are not flushed.
+            async with gpu_mm_request_slot(self._mm_processor, enable_idle_trim=False):
+                return await self._mm_processor.process_mm_data_async(
+                    image_data=request.image_data,
+                    audio_data=request.audio_data,
+                    input_text=prompt,
+                    request_obj=request,
+                    max_req_input_len=self._max_req_input_len,
+                )
+
+        output = asyncio.run_coroutine_threadsafe(_run(), self._loop).result()
         # The drain requires a full identity on every item; hash here, off the scheduler loop.
         self._mm_processor.finalize_cache_identities(output)
         for item in output.mm_items:

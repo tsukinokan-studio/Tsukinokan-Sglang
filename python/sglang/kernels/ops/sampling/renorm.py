@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 """Top-k / top-p probability renormalization, resolved once per platform.
 
 A name is ``None`` where the platform has no kernel for it.
@@ -6,10 +8,10 @@ A name is ``None`` where the platform has no kernel for it.
 import importlib.util
 
 from sglang._lazy_import import LazyImport
-from sglang.srt.utils import is_cuda, is_hip, is_mlu, is_musa, is_npu, is_xpu
+from sglang.srt.utils import get_device_sm, is_cuda, is_hip, is_mlu, is_musa, is_npu, is_xpu
 
 if is_cuda():
-    if importlib.util.find_spec("flashinfer") is not None:
+    if importlib.util.find_spec("flashinfer") is not None and get_device_sm() >= 75:
         # Resolved on first call: CUDA builds with FlashInfer use its sampling ops.
         top_k_renorm_prob = LazyImport("flashinfer.sampling", "top_k_renorm_probs")
         top_p_renorm_prob = LazyImport("flashinfer.sampling", "top_p_renorm_probs")

@@ -22,6 +22,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 )
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
+    HAS_TRITON_SM70_MQA,
     _qsa_decode_padded_heads,
     qsa_logits_width,
     qsa_mqa_decode,
@@ -578,7 +579,7 @@ class QSAIndexer(MultiPlatformOp):
             and max_row_keys is not None
             and max_row_keys > 0
             and q.is_cuda
-            and HAS_TILELANG
+            and (HAS_TILELANG or HAS_TRITON_SM70_MQA)
         )
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,

@@ -19,34 +19,45 @@ def _qwen4_gate_value_kernel(
     HC_COUNT: tl.constexpr,
     HIDDEN_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    IS_BF16: tl.constexpr,
 ):
     token_group = tl.program_id(0)
     token = token_group // HC_COUNT
     hidden = tl.arange(0, BLOCK_SIZE)
     mask = (token < num_tokens) & (hidden < HIDDEN_SIZE)
 
-    # `gate` arrives already rounded to bf16 by the eager multiply/reduce/divide;
-    # every remaining eager bf16 rounding boundary is reproduced below.
+    # On BF16, match every eager bf16 rounding boundary; on FP16 (V100 SM70)
+    # keep full FP32 intermediate math before storing to output_ptr dtype.
     gate = tl.load(gate_ptr + token_group).to(tl.float32)
     magnitude = tl.maximum(tl.abs(gate), 1.0e-6)
-    root = round_bf16_to_fp32(tl.sqrt(magnitude))
+    root = tl.sqrt(magnitude)
+    if IS_BF16:
+        root = round_bf16_to_fp32(root)
     sign = tl.where(gate > 0.0, 1.0, tl.where(gate < 0.0, -1.0, 0.0))
-    transformed = round_bf16_to_fp32(root * sign)
-    activated = round_bf16_to_fp32(tl.sigmoid(transformed))
+    transformed = root * sign
+    if IS_BF16:
+        transformed = round_bf16_to_fp32(transformed)
+    activated = tl.sigmoid(transformed)
+    if IS_BF16:
+        activated = round_bf16_to_fp32(activated)
 
     value = tl.load(value_ptr + token * HIDDEN_SIZE + hidden, mask=mask, other=0.0).to(
         tl.float32
     )
     output_offset = token_group * HIDDEN_SIZE + hidden
-    tl.store(output_ptr + output_offset, activated * value, mask=mask)
+    tl.store(
+        output_ptr + output_offset,
+        (activated * value).to(output_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 def can_fuse_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> bool:
-    """Return whether inputs match Qwen4's fixed BF16 gate/value contract."""
+    """Return whether inputs match Qwen4's BF16/FP16 gate/value contract."""
 
     return (
         gate.is_cuda
-        and gate.dtype == torch.bfloat16
+        and gate.dtype in (torch.bfloat16, torch.float16)
         and gate.dim() == 3
         and gate.shape[1:] == (_QWEN4_HC_COUNT, 1)
         and gate.is_contiguous()
@@ -76,6 +87,7 @@ def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Ten
             HC_COUNT=_QWEN4_HC_COUNT,
             HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
             BLOCK_SIZE=4096,
+            IS_BF16=(gate.dtype == torch.bfloat16),
             num_warps=8,
         )
     return output
@@ -90,6 +102,7 @@ def _qwen4_gate_reduce_kernel(
     HIDDEN_SIZE: tl.constexpr,
     HC_COUNT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    IS_BF16: tl.constexpr,
 ):
     group = tl.program_id(0)
     hidden = tl.arange(0, BLOCK_SIZE)
@@ -98,23 +111,42 @@ def _qwen4_gate_reduce_kernel(
     query = tl.load(query_ptr + group * HIDDEN_SIZE + hidden, mask, other=0).to(
         tl.float32
     )
-    product = round_bf16_to_fp32(key * query)
-    gate = round_bf16_to_fp32(tl.sum(product, 0))
-    gate = round_bf16_to_fp32(gate * (HIDDEN_SIZE**-0.5))
-    magnitude = round_bf16_to_fp32(tl.maximum(tl.abs(gate), 1.0e-6))
-    root = round_bf16_to_fp32(tl.sqrt(magnitude))
+    product = key * query
+    if IS_BF16:
+        product = round_bf16_to_fp32(product)
+    gate = tl.sum(product, 0)
+    if IS_BF16:
+        gate = round_bf16_to_fp32(gate)
+    gate = gate * (HIDDEN_SIZE**-0.5)
+    if IS_BF16:
+        gate = round_bf16_to_fp32(gate)
+    magnitude = tl.maximum(tl.abs(gate), 1.0e-6)
+    if IS_BF16:
+        magnitude = round_bf16_to_fp32(magnitude)
+    root = tl.sqrt(magnitude)
+    if IS_BF16:
+        root = round_bf16_to_fp32(root)
     sign = tl.where(gate > 0, 1.0, tl.where(gate < 0, -1.0, 0.0))
-    activated = round_bf16_to_fp32(tl.sigmoid(round_bf16_to_fp32(root * sign)))
+    z = root * sign
+    if IS_BF16:
+        z = round_bf16_to_fp32(z)
+    activated = tl.sigmoid(z)
+    if IS_BF16:
+        activated = round_bf16_to_fp32(activated)
     value = tl.load(
         value_ptr + (group // HC_COUNT) * HIDDEN_SIZE + hidden, mask, other=0
     ).to(tl.float32)
-    tl.store(output_ptr + group * HIDDEN_SIZE + hidden, activated * value, mask)
+    tl.store(
+        output_ptr + group * HIDDEN_SIZE + hidden,
+        (activated * value).to(output_ptr.dtype.element_ty),
+        mask,
+    )
 
 
 def can_fuse_qwen4_gate_reduce(key, query, value):
     return (
         key.is_cuda
-        and key.dtype == torch.bfloat16
+        and key.dtype in (torch.bfloat16, torch.float16)
         and key.ndim == 3
         and key.shape[1:] == (_QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE)
         and key.is_contiguous()
@@ -142,6 +174,7 @@ def fused_qwen4_gate_reduce(key, query, value):
             HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
             HC_COUNT=_QWEN4_HC_COUNT,
             BLOCK_SIZE=triton.next_power_of_2(_QWEN4_HIDDEN_SIZE),
+            IS_BF16=(key.dtype == torch.bfloat16),
             enable_fp_fusion=False,
         )
     return output

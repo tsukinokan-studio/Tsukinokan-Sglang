@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
+import os
 import time
 from typing import Optional, Tuple, Union
 
@@ -23,12 +26,16 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_ssm_state,
 )
 from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
+from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
+    unified_decode_state_indices,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     MambaAttnBackendBase,
+    _validate_mamba_replay_state_indices,
 )
 from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
     GDNPrefillGraphMetadata,
@@ -96,6 +103,7 @@ if not is_cpu():
 if is_cuda() or is_hip() or is_xpu():
     from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
         can_use_fused_qkvzba_causal_conv1d_update_contiguous,
+        fused_gdn_prefill_prepare,
         fused_qkv_gating_gdn_prefill,
         fused_qkv_split_gdn_prefill,
         fused_qkvzba_causal_conv1d_update_contiguous,
@@ -104,6 +112,27 @@ if is_cuda() or is_hip() or is_xpu():
     )
 
 MAX_FUSED_QKV_SPLIT_DIM = 8192
+
+
+def _use_fused_prefill_prepare(
+    layer, extend_kernel, *, own_prefill_gates: bool, strided_target_verify_qkv: bool
+) -> bool:
+    # HIP-only: Triton folds Q/K norm and gating into the split; CUDA prepares
+    # QKV inside the FlashInfer backend. A backend with its own _prefill_gates
+    # keeps its gate formula, so it must not take the fused path. The gfx950
+    # Gluon prefill (packed state checkpoints) normalizes Q/K itself and only
+    # runs with the in-kernel norm on.
+    return (
+        isinstance(extend_kernel, TritonGDNKernel)
+        and not extend_kernel.uses_state_checkpoints
+        and not own_prefill_gates
+        and not strided_target_verify_qkv
+        and layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM
+        and layer.num_q_heads == layer.num_k_heads
+        and layer.head_q_dim == layer.head_k_dim
+    )
+
+
 _fused_decode_proj_conv_logged = False
 _fused_decode_proj_conv_fallback_logged = False
 _fused_decode_proj_conv_layers_logged: set[int] = set()
@@ -468,6 +497,30 @@ def _tsuki_luna_gdn_gate_inputs(
     return tsuki_g, tsuki_beta
 
 
+# Escape hatch: SGLANG_DISABLE_TSUKI_SM70_GDN_L2NORM=1 forces the Triton
+# fallback for in-kernel q/k L2-norm decode/verify (default: SM70 CUDA path
+# enabled). Read live on each attempt so a clean single-variable A/B needs
+# only this env var, not a code change.
+_TSUKI_SM70_GDN_L2NORM_DISABLE_ENV = "SGLANG_DISABLE_TSUKI_SM70_GDN_L2NORM"
+_tsuki_sm70_gdn_l2norm_disabled_cache: Optional[bool] = None
+_tsuki_sm70_gdn_ops_cache = None
+
+
+def _tsuki_sm70_gdn_l2norm_disabled() -> bool:
+    """True when SGLANG_DISABLE_TSUKI_SM70_GDN_L2NORM forces the fallback."""
+    global _tsuki_sm70_gdn_l2norm_disabled_cache
+    if _tsuki_sm70_gdn_l2norm_disabled_cache is None:
+        _tsuki_sm70_gdn_l2norm_disabled_cache = os.environ.get(
+            _TSUKI_SM70_GDN_L2NORM_DISABLE_ENV, ""
+        ).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+    return _tsuki_sm70_gdn_l2norm_disabled_cache
+
+
 def _tsuki_sm70_gdn_decode_verify_attempt(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -491,26 +544,42 @@ def _tsuki_sm70_gdn_decode_verify_attempt(
     ``tsuki_sm70_gdn_decode_verify_supported``, or a None/False kernel result.
     Callers fall back to the resolved Triton kernel in that case.
 
-    The standalone kernel has no q/k L2-norm step and always reads the
-    committed state, so requests that need in-kernel q/k L2 norm or a zeroed
-    initial state (``has_initial_state=False``) are rejected here and served by
-    the Triton/fallback path instead of producing wrong output.
+    The standalone kernel applies the fp32 q/k L2 norm (before the q scale,
+    eps 1e-6, matching Triton) when ``use_qk_l2norm_in_kernel`` is set, and
+    always reads the committed state. A zeroed initial state
+    (``has_initial_state=False``), or the
+    ``SGLANG_DISABLE_TSUKI_SM70_GDN_L2NORM`` escape hatch, are rejected here
+    and served by the Triton/fallback path instead of producing wrong output.
     """
-    if use_qk_l2norm_in_kernel or not has_initial_state:
+    if not has_initial_state:
+        return None
+    if use_qk_l2norm_in_kernel and _tsuki_sm70_gdn_l2norm_disabled():
         return None
     if not is_cuda() or not q.is_cuda:
         return None
     if not _tsuki_sm70_is_target_device(q.device):
         return None
-    try:
-        from sglang.kernels.ops.linear.tsuki_sm70_gdn_kernels import (
-            tsuki_sm70_gdn_decode_verify,
-            tsuki_sm70_gdn_decode_verify_supported,
-        )
-    except Exception:
+    global _tsuki_sm70_gdn_ops_cache
+    if _tsuki_sm70_gdn_ops_cache is None:
+        try:
+            from sglang.kernels.ops.linear.tsuki_sm70_gdn_kernels import (
+                tsuki_sm70_gdn_decode_verify_raw_gate,
+                tsuki_sm70_gdn_decode_verify_raw_gate_supported,
+            )
+
+            _tsuki_sm70_gdn_ops_cache = (
+                tsuki_sm70_gdn_decode_verify_raw_gate,
+                tsuki_sm70_gdn_decode_verify_raw_gate_supported,
+            )
+        except Exception:
+            _tsuki_sm70_gdn_ops_cache = False
+    if _tsuki_sm70_gdn_ops_cache is False:
         return None
-    # Skip the eager gate math below (and the tensor prep) before doing it,
-    # on any device where the standalone kernel can never serve the call.
+    (
+        tsuki_sm70_gdn_decode_verify_raw_gate,
+        tsuki_sm70_gdn_decode_verify_raw_gate_supported,
+    ) = _tsuki_sm70_gdn_ops_cache
+    # Skip tensor prep on any device where the standalone kernel cannot run.
     if not _tsuki_sm70_gdn_ext_ready(q.device):
         return None
 
@@ -518,29 +587,38 @@ def _tsuki_sm70_gdn_decode_verify_attempt(
     tsuki_q = (q.squeeze(0) if q.dim() == 4 else q).contiguous()
     tsuki_k = (k.squeeze(0) if k.dim() == 4 else k).contiguous()
     tsuki_v = (v.squeeze(0) if v.dim() == 4 else v).contiguous()
-    tsuki_g, tsuki_beta = _tsuki_luna_gdn_gate_inputs(a, b, A_log, dt_bias)
+    tsuki_a = a.reshape(-1, a.shape[-1])
+    tsuki_b = b.reshape(-1, b.shape[-1])
     tsuki_scale = float(scale) if scale is not None else q.shape[-1] ** -0.5
-    if not tsuki_sm70_gdn_decode_verify_supported(
+    if not tsuki_sm70_gdn_decode_verify_raw_gate_supported(
         tsuki_q,
         tsuki_k,
         tsuki_v,
-        tsuki_g,
-        tsuki_beta,
+        tsuki_a,
+        tsuki_b,
+        A_log,
+        dt_bias,
         ssm_states,
         cache_indices,
         query_start_loc,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        has_initial_state=has_initial_state,
     ):
         return None
-    tsuki_out = tsuki_sm70_gdn_decode_verify(
+    tsuki_out = tsuki_sm70_gdn_decode_verify_raw_gate(
         tsuki_q,
         tsuki_k,
         tsuki_v,
-        tsuki_g,
-        tsuki_beta,
+        tsuki_a,
+        tsuki_b,
+        A_log,
+        dt_bias,
         ssm_states,
         cache_indices,
         query_start_loc,
         tsuki_scale,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        has_initial_state=has_initial_state,
     )
     if tsuki_out is None or tsuki_out is False:
         return None
@@ -559,8 +637,9 @@ def _tsuki_sm70_decode_from_mixed_qkv(
     """SM70 decode entry from the packed post-conv QKV tensor.
 
     Splits the packed projection with the layer's head geometry and hands it
-    to the standalone recurrent kernel. Returns None (fall back to the
-    packed/Triton decode path) on any unsupported device, dtype or geometry.
+    to the standalone recurrent kernel with in-kernel q/k L2 norm. Returns
+    None (fall back to the packed/Triton decode path) on any unsupported
+    device, dtype or geometry, or when the L2-norm escape hatch is set.
     """
     if not is_cuda():
         return None
@@ -628,12 +707,25 @@ class GDNKernelDispatcher:
 
             xpu_kernel = XpuGDNKernel()
 
+        cpu_kernel = None
+        if any(
+            backend.is_intel_amx()
+            for backend in (decode_backend, prefill_backend, verify_backend)
+        ):
+            if not is_cpu():
+                raise ValueError("--linear-attn-backend intel_amx requires CPU")
+            from sglang.srt.layers.attention.linear.kernels.gdn_cpu import CpuGDNKernel
+
+            cpu_kernel = CpuGDNKernel()
+
         cutedsl_kernel = None
         flashinfer_kernel = None
         if decode_backend.is_triton():
             self.decode_kernel = triton_kernel
         elif decode_backend.is_intel_xpu():
             self.decode_kernel = xpu_kernel
+        elif decode_backend.is_intel_amx():
+            self.decode_kernel = cpu_kernel
         elif decode_backend.is_cutedsl():
             if not is_cuda():
                 raise ValueError("GDN CuTe DSL backend requires CUDA")
@@ -663,6 +755,8 @@ class GDNKernelDispatcher:
             self.extend_kernel = triton_kernel
         elif prefill_backend.is_intel_xpu():
             self.extend_kernel = xpu_kernel
+        elif prefill_backend.is_intel_amx():
+            self.extend_kernel = cpu_kernel
         elif prefill_backend.is_cutedsl():
             if not is_cuda():
                 raise ValueError("GDN CuTe DSL backend requires CUDA")
@@ -712,6 +806,10 @@ class GDNKernelDispatcher:
         elif verify_backend.is_intel_xpu():
             self.verify_kernel = xpu_kernel
             self.tree_verify_kernel = xpu_kernel
+            self.verify_kernel_is_flashinfer = False
+        elif verify_backend.is_intel_amx():
+            self.verify_kernel = cpu_kernel
+            self.tree_verify_kernel = cpu_kernel
             self.verify_kernel_is_flashinfer = False
         elif verify_backend.is_aiter():
             if not use_aiter():
@@ -875,6 +973,13 @@ class GDNKernelDispatcher:
         ):
             from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
 
+            # Captured prefill must reuse the static chunk tables on replay.
+            graph_table_args = {}
+            if kwargs.get("chunk_indices") is not None:
+                graph_table_args = {
+                    "chunk_indices": kwargs["chunk_indices"],
+                    "chunk_offsets": kwargs["chunk_offsets"],
+                }
             return chunk_gated_delta_rule(
                 q=q,
                 k=k,
@@ -888,6 +993,7 @@ class GDNKernelDispatcher:
                 use_qk_l2norm_in_kernel=kwargs.get("use_qk_l2norm_in_kernel", True),
                 inplace_update=kwargs.get("inplace_update", True),
                 needs_h=True,
+                **graph_table_args,
             )
         return self.extend_kernel.extend(
             q,
@@ -1020,10 +1126,33 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return metadata.arena_verify_indices.layer(state.view_layer_id)
 
+    def _capture_decode_state(self, forward_batch: ForwardBatch) -> bool:
+        return (
+            forward_batch.forward_mode.is_decode()
+            and forward_batch.spec_info is None
+            and self._fused_state_indices_ok
+            and self._state_ids.read_v2p is not None
+            and self.replayssm_write_pos_list is None
+            and not self.request_rows_list
+            and not self.request_units_list
+            and not _validate_mamba_replay_state_indices
+        )
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # Warmup and capture share one metadata object: drop the previous run's
         # build so the capture records its own.
         super().init_forward_metadata_in_graph(forward_batch)
+        if self._capture_decode_state(forward_batch):
+            metadata = self.forward_metadata
+            unified_decode_state_indices(
+                req_pool_indices=forward_batch.req_pool_indices,
+                mamba_index_mapping=self.req_to_token_pool.req_index_to_mamba_index_mapping,
+                v2p=self._state_ids.read_v2p,
+                track_indices=forward_batch.mamba_track_indices,
+                out_state_indices=metadata.mamba_cache_indices,
+                out_track_indices=metadata.mamba_track_indices,
+                query_start_loc=metadata.query_start_loc,
+            )
         if self.forward_metadata is not None:
             self.forward_metadata.arena_verify_indices = None
 
@@ -1331,7 +1460,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         # Graph replay must not reuse an eager batch's schedule.
         self.kernel_prefill_metadata = None
-        super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+        if self._capture_decode_state(forward_batch):
+            # Bind the same buffers at capture and replay. The in-graph node
+            # refreshes their contents before any recurrent layer reads them.
+            bs = forward_batch.batch_size
+            self.forward_metadata = ForwardMetadata(
+                query_start_loc=self.query_start_loc_list[bs - 1],
+                mamba_cache_indices=self.state_indices_list[bs - 1],
+                mamba_track_indices=self.mamba_track_indices_buf[:bs]
+                if forward_batch.mamba_track_indices is not None
+                else None,
+            )
+        else:
+            super().init_forward_metadata_out_graph(
+                forward_batch, in_capture=in_capture
+            )
         if not in_capture:
             self._fold_decode_ring_before_extend(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
@@ -1376,6 +1519,27 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     self.forward_metadata.mamba_track_mask_indices
                 ]
             )
+            # Pin GDN head dims before advertising packed checkpoints so
+            # unsupported geometries keep FLA's per-chunk plan. Kernel unit
+            # tests build this backend with __new__ or on a mock runner that
+            # has no model; leave the dims unpinned so the test's checkpoint
+            # override decides.
+            extend_kernel = self.kernel_dispatcher.extend_kernel
+            model = getattr(getattr(self, "_model_runner", None), "model", None)
+            if (
+                model is not None
+                and isinstance(extend_kernel, TritonGDNKernel)
+                and getattr(extend_kernel, "_opt_gdn_head_k", None) is None
+            ):
+                from sglang.srt.layers.radix_linear_attention import (
+                    RadixLinearAttention,
+                )
+
+                for module in model.modules():
+                    if isinstance(module, RadixLinearAttention):
+                        extend_kernel._opt_gdn_head_k = int(module.head_k_dim)
+                        extend_kernel._opt_gdn_head_v = int(module.head_v_dim)
+                        break
             if self.kernel_dispatcher.extend_uses_state_checkpoints:
                 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
                     maybe_build_flashinfer_checkpoint_plan,
@@ -1718,6 +1882,39 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_state_indices=cache_indices,
             )
 
+        # SM70 fast path before packed Triton: only when no ReplaySSM ring
+        # or force-flush state is in play (the standalone kernel folds
+        # directly into ssm_states and cannot record the (d, k, g) ring),
+        # on an SM70 device with the L2-norm escape hatch unset. Falls
+        # through to packed_decode whenever the attempt returns None, and
+        # tracks conv/SSM state exactly like the packed and split paths.
+        if (
+            self.kernel_dispatcher.supports_packed_decode
+            and replayssm_d is None
+            and replayssm_k is None
+            and replayssm_g is None
+            and replayssm_write_pos is None
+            and replayssm_force_flush is None
+            and not _tsuki_sm70_gdn_l2norm_disabled()
+            and _tsuki_sm70_is_target_device(mixed_qkv.device)
+        ):
+            tsuki_decode_out = _tsuki_sm70_decode_from_mixed_qkv(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+            )
+            if tsuki_decode_out is not None:
+                # Match the packed/split decode contract: [1, T, HV, V].
+                tsuki_decode_out = tsuki_decode_out.unsqueeze(0)
+                self.track_mamba_state_decode(
+                    forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
+                )
+                return (tsuki_decode_out, z) if return_z else tsuki_decode_out
+
         # Skip split + reshape + separate gating kernel by consuming
         # the packed mixed_qkv directly in a single fused Triton kernel.
         if self.kernel_dispatcher.supports_packed_decode:
@@ -1743,24 +1940,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
             return (core_attn_out, z) if return_z else core_attn_out
 
-        # Wave 3 SM70 recurrent kernel fallback when packed Triton is disabled.
-        tsuki_decode_out = None
-        if replayssm_d is None and replayssm_k is None and replayssm_g is None:
-            tsuki_decode_out = _tsuki_sm70_decode_from_mixed_qkv(
-                layer,
-                mixed_qkv,
-                a,
-                b,
-                ssm_states,
-                cache_indices,
-                query_start_loc,
-            )
-        if tsuki_decode_out is not None:
-            self._track_mamba_state_decode(
-                forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
-            )
-            return (tsuki_decode_out, z) if return_z else tsuki_decode_out
-
+        # Decode requires Q/K L2 normalization. Keep split views here since
+        # the standalone SM70 recurrent kernel cannot perform that step.
         query, key, value = torch.split(
             mixed_qkv,
             [layer.q_dim, layer.k_dim, layer.v_dim],
@@ -1875,6 +2056,39 @@ class GDNAttnBackend(MambaAttnBackendBase):
             value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
+    def _fused_prefill_prepare(
+        self,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        strided_target_verify_qkv: bool,
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """HIP only: (normalized q, normalized k, v, g, beta) from one launch, or None where
+        the separate kernels run. Captured and eager extend must both take it: its Q/K
+        norm sums in another order than l2norm_fwd, so mixing them changes the output."""
+        if not _use_fused_prefill_prepare(
+            layer,
+            self.kernel_dispatcher.extend_kernel,
+            own_prefill_gates=(
+                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
+            ),
+            strided_target_verify_qkv=strided_target_verify_qkv,
+        ):
+            return None
+        return fused_gdn_prefill_prepare(
+            mixed_qkv,
+            layer.A_log,
+            a,
+            b,
+            layer.dt_bias,
+            layer.num_k_heads,
+            layer.num_v_heads,
+            layer.head_k_dim,
+            layer.head_v_dim,
+        )
+
     def _forward_extend_in_graph(
         self,
         *,
@@ -1914,8 +2128,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             activation=layer.activation,
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
-        g, beta = self._prefill_gates(layer, a, b)
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer, mixed_qkv, a, b, strided_target_verify_qkv=False
+            )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
+        else:
+            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
         h_track = None
@@ -1938,6 +2160,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
+            use_qk_l2norm_in_kernel=prepared is None,
             track_state=h_track,
             needs_track_state=meta.track and h_track is None,
             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
@@ -1983,11 +2206,23 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
-        query, key, value = self._split_eager_qkv(layer, mixed_qkv)
-        if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
-            g = beta = None
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                strided_target_verify_qkv=self._use_strided_target_verify_qkv,
+            )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
         else:
-            g, beta = self._prefill_gates(layer, a, b)
+            query, key, value = self._split_eager_qkv(layer, mixed_qkv)
+            if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+                g = beta = None
+            else:
+                g, beta = self._prefill_gates(layer, a, b)
         needs_track_state = (
             forward_metadata.has_mamba_track_mask
             and forward_metadata.track_ssm_h_src is not None
@@ -2027,6 +2262,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             output=kwargs.get("linear_attn_output"),
+            use_qk_l2norm_in_kernel=prepared is None,
             prefill_metadata=self.kernel_prefill_metadata,
             layer_id=layer.layer_id,
             extend_prefix_lens=forward_batch.extend_prefix_lens,

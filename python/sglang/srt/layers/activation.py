@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 """Fused operators for activation layers."""
 
 import logging
@@ -137,6 +139,26 @@ def _is_sm70_or_older() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability() < (7, 5)
 
 
+_triton_sm70_act_fns = None
+
+
+def _get_triton_sm70_act_fns():
+    global _triton_sm70_act_fns
+    if _triton_sm70_act_fns is None:
+        from sglang.kernels.ops.activation.triton_sm70_silu import (
+            triton_gelu_and_mul,
+            triton_relu2,
+            triton_silu_and_mul,
+        )
+
+        _triton_sm70_act_fns = (
+            triton_silu_and_mul,
+            triton_gelu_and_mul,
+            triton_relu2,
+        )
+    return _triton_sm70_act_fns
+
+
 class SiluAndMul(BaseFusedOp):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -158,10 +180,7 @@ class SiluAndMul(BaseFusedOp):
             # use a single fused Triton kernel (one launch, CUDA Graph safe)
             # instead of the multi-kernel pure-PyTorch fallback.
             if x.is_cuda:
-                from sglang.kernels.ops.activation.triton_sm70_silu import (
-                    triton_silu_and_mul,
-                )
-
+                triton_silu_and_mul, _, _ = _get_triton_sm70_act_fns()
                 return triton_silu_and_mul(x)
             return self.forward_native(x)
         d = x.shape[-1] // 2
@@ -299,6 +318,13 @@ class GeluAndMul(BaseFusedOp):
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         if _is_sm70_or_older():
+            if (
+                x.is_cuda
+                and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and self.approximate in ("tanh", "none")
+            ):
+                _, triton_gelu_and_mul, _ = _get_triton_sm70_act_fns()
+                return triton_gelu_and_mul(x, approximate=self.approximate)
             return self.forward_native(x)
         return self._forward_impl(x)
 
@@ -372,6 +398,9 @@ class ReLU2(BaseFusedOp):
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         if _is_sm70_or_older():
+            if x.is_cuda and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+                _, _, triton_relu2 = _get_triton_sm70_act_fns()
+                return triton_relu2(x)
             return self.forward_native(x)
         return relu2(x)
 

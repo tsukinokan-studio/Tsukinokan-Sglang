@@ -196,12 +196,15 @@ def tsuki_sm70_qsa_indexer_prefill_cublas(
             moon_tile = logits[row_begin:row_end]
             moon_tile.zero_()
             luna_q_chunk = luna_q[row_begin:row_end]
+            # The final chunk may be shorter. Keep the backing allocation
+            # intact and give matmul an exactly sized output view.
+            scratch = luna_scratch[: row_end - row_begin]
             for head in range(heads):
                 # cuBLAS HGEMM: [chunk_rows, head_dim] x [head_dim, keys].
-                torch.matmul(luna_q_chunk[:, head, :], moon_k_t, out=luna_scratch)
-                luna_scratch.relu_()
+                torch.matmul(luna_q_chunk[:, head, :], moon_k_t, out=scratch)
+                scratch.relu_()
                 # fp32 += fp16 (type promotion to the self dtype).
-                moon_tile.add_(luna_scratch)
+                moon_tile.add_(scratch)
             moon_tile.div_(moon_divisor)
             # Mask the window exactly like the Triton kernel: -inf outside
             # [row_starts, row_ends).

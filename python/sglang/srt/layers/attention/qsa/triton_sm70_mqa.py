@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Tsukinokan Studio (https://tsukinokan-sglang.tsukinokan.com/)
+# Author: Tsukinokan <213638032+Tsukinokan@users.noreply.github.com>
+# Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE at repo root).
 """Weight-free MQA scoring for pre-SM75 CUDA devices.
 
 TileLang's JIT path is only built and validated on SM75+, so on Volta the shared
@@ -73,6 +77,7 @@ def _sm70_mqa_decode_kernel(
     logits_ptr,
     scale,
     scored_tokens,
+    min_scored_len,
     num_pages,
     q_row: tl.constexpr,
     q_head: tl.constexpr,
@@ -90,50 +95,52 @@ def _sm70_mqa_decode_kernel(
     page_size: tl.constexpr,
     block_n: tl.constexpr,
 ):
-    """Score ``block_n`` consecutive compressed blocks of one decode row."""
+    """Score a disjoint, grid-strided set of compressed tiles per row."""
     row = tl.program_id(0)
     first = tl.program_id(1) * block_n
-    # The scored window is what the grid covers: the shorter of the row's context
-    # and the blocks the page table can address. A block at or past it has nothing
-    # left to write (the logits start out -inf) and its CTA does no work at all.
-    limit = tl.minimum(tl.load(context_lens_ptr + row), scored_tokens)
+    length = tl.load(context_lens_ptr + row)
+    # Ragged top-k takes every block in short rows without reading logits.
+    # Keep the comparison on-device so a graph replay can change row lengths.
+    limit = tl.where(length > min_scored_len, tl.minimum(length, scored_tokens), 0)
     if first < limit:
-        tokens = first + tl.arange(0, block_n)
         dims = tl.arange(0, pad_dim)
         head = tl.arange(0, pad_heads)
-        scored = tokens < limit
-        # A compressed page is one table column, so the block's column is its
-        # token index divided by the compressed page size.
-        page = tl.load(
-            page_table_ptr + row * table_row + (tokens // page_size) * table_page,
-            scored,
-            0,
-        )
-        # Clamp to the cache rather than trusting the table: a stale entry must
-        # not read past its end. In-range tables keep the page they asked for,
-        # and a negative one reads page zero exactly as the reference's
-        # clamp_min(0) gather does.
-        page = tl.minimum(tl.maximum(page, 0), num_pages - 1).to(tl.int64)
         # One head-major query tile per row stays in registers for the whole CTA.
         q = tl.load(
             q_ptr + row * q_row + head[:, None] * q_head + dims[None, :] * q_dim,
             (head[:, None] < heads) & (dims[None, :] < head_dim),
             0.0,
         ).to(tl.float16)
-        keys = tl.load(
-            k_cache_ptr
-            + page[:, None] * cache_page
-            + (tokens % page_size)[:, None] * cache_offset
-            + dims[None, :] * cache_dim,
-            scored[:, None] & (dims[None, :] < head_dim),
-            0.0,
-        ).to(tl.float16)
-        scores = tl.maximum(tl.dot(q, tl.trans(keys)), 0.0)
-        tl.store(
-            logits_ptr + row * logits_row + tokens,
-            tl.sum(scores, axis=0) / scale,
-            scored,
-        )
+        while first < limit:
+            tokens = first + tl.arange(0, block_n)
+            scored = tokens < limit
+            # A compressed page is one table column, so the block's column is its
+            # token index divided by the compressed page size.
+            page = tl.load(
+                page_table_ptr + row * table_row + (tokens // page_size) * table_page,
+                scored,
+                0,
+            )
+            # Clamp to the cache rather than trusting the table: a stale entry must
+            # not read past its end. In-range tables keep the page they asked for,
+            # and a negative one reads page zero exactly as the reference's
+            # clamp_min(0) gather does.
+            page = tl.minimum(tl.maximum(page, 0), num_pages - 1).to(tl.int64)
+            keys = tl.load(
+                k_cache_ptr
+                + page[:, None] * cache_page
+                + (tokens % page_size)[:, None] * cache_offset
+                + dims[None, :] * cache_dim,
+                scored[:, None] & (dims[None, :] < head_dim),
+                0.0,
+            ).to(tl.float16)
+            scores = tl.maximum(tl.dot(q, tl.trans(keys)), 0.0)
+            tl.store(
+                logits_ptr + row * logits_row + tokens,
+                tl.sum(scores, axis=0) / scale,
+                scored,
+            )
+            first += tl.num_programs(1) * block_n
 
 
 def triton_qsa_mqa_decode(
@@ -172,7 +179,11 @@ def triton_qsa_mqa_decode(
     # tensors actually passed: an int64 page table becomes a contiguous copy here.
     table = page_table.to(device=q.device, dtype=torch.int32).contiguous()
     lengths = context_lens.to(device=q.device, dtype=torch.int32).contiguous()
-    _sm70_mqa_decode_kernel[(batch, triton.cdiv(max_scored_tokens, BLOCK_N))](
+    # The captured width can exceed 260k compressed tokens even for a short
+    # prompt. Bound idle CTAs but keep enough parallel tiles for one long row.
+    block_n = 32 if head_dim == 128 and heads <= 4 else BLOCK_N
+    tiles = min(triton.cdiv(max_scored_tokens, block_n), max(256, 1024 // batch))
+    _sm70_mqa_decode_kernel[(batch, tiles)](
         q,
         k_cache,
         table,
@@ -180,6 +191,7 @@ def triton_qsa_mqa_decode(
         logits,
         _score_divisor(head_dim, score_scale),
         max_scored_tokens,
+        min_scored_len,
         k_cache.shape[0],
         q_row=q.stride(0),
         q_head=q.stride(1),
@@ -195,7 +207,7 @@ def triton_qsa_mqa_decode(
         pad_heads=_mma_width(heads),
         pad_dim=_mma_width(head_dim),
         page_size=page_size,
-        block_n=BLOCK_N,
+        block_n=block_n,
         num_warps=_NUM_WARPS,
     )
     return logits

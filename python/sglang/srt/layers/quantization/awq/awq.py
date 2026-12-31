@@ -199,13 +199,20 @@ class AWQConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        # The AWQ kernel only supports Turing or newer GPUs.
+        # SM70 (Tesla V100): AWQLinearKernel repacks to the standalone tsuki
+        # SM70 W4A16 kernel when available; otherwise require Turing+.
         if _is_npu:
             raise NotImplementedError(
                 'NPU hardware does not support "get_min_capability" feature.'
             )
-        else:
-            return 75
+        if _is_cuda:
+            from sglang.srt.layers.quantization.marlin_utils import (
+                tsuki_sm70_marlin_gemm_available,
+            )
+
+            if tsuki_sm70_marlin_gemm_available():
+                return 70
+        return 75
 
     @staticmethod
     def get_config_filenames() -> List[str]:

@@ -172,6 +172,26 @@ def gemma4_fused_routing(
     if T == 0:
         return topk_weights, topk_ids
 
+    if (
+        gating_output.is_cuda
+        and E <= 512
+        and 1 <= topk <= 16
+        and gating_output.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        and per_expert_scale.dtype in (torch.float16, torch.float32, torch.bfloat16)
+    ):
+        try:
+            from sglang.kernels.ops.moe.tsuki_sm70_fused_router import (
+                tsuki_sm70_gemma4_fused_routing,
+            )
+
+            if tsuki_sm70_gemma4_fused_routing(
+                gating_output, per_expert_scale, topk_weights, topk_ids
+            ):
+                return topk_weights, topk_ids
+        except Exception:
+            pass
+
+    num_warps = 1 if BLOCK_E <= 128 else (2 if BLOCK_E <= 256 else 4)
     _gemma4_routing_kernel[(T,)](
         gating_output,
         per_expert_scale,
@@ -181,6 +201,6 @@ def gemma4_fused_routing(
         E,
         topk,
         BLOCK_E,
-        num_warps=1,
+        num_warps=num_warps,
     )
     return topk_weights, topk_ids

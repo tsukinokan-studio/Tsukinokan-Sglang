@@ -39,11 +39,7 @@ def _tokenizer_consumers_share_its_node() -> bool:
         return False
     if parallel.nnodes <= parallel.pp_size:
         return True
-    return (
-        envs.SGLANG_RUST_SERVER.get()
-        and parallel.attn_dp_enabled
-        and _attn_dp_groups_fit_on_nodes()
-    )
+    return parallel.attn_dp_enabled and _attn_dp_groups_fit_on_nodes()
 
 
 def _attn_dp_groups_fit_on_nodes() -> bool:

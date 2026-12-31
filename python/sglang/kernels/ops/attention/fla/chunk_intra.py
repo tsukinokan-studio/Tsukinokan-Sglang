@@ -1,5 +1,7 @@
 # Adapted from flash-linear-attention project.
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 
 import torch
 import triton

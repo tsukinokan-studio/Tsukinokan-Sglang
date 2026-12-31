@@ -56,7 +56,7 @@ TREE_CORE_TEST_BACKEND: Optional[str] = "python"
 
 
 def selected_tree_core_test_backend() -> str:
-    return TREE_CORE_TEST_BACKEND or envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.get()
+    return TREE_CORE_TEST_BACKEND or "rust"
 
 
 def drop_hicache_atexit_pin(cache):
@@ -134,6 +134,7 @@ def build_fixture(
         page_size=cfg.page_size,
         enable_int8_mamba_checkpoint=cfg.enable_int8_mamba_checkpoint,
         hybrid_cache_checkpoints_level=cfg.hybrid_cache_checkpoints_level,
+        hybrid_cache_checkpoint_policy=cfg.hybrid_cache_checkpoint_policy,
     )
     # The dummy HF config cannot supply mamba_cache_chunk_size, so preset
     # FLA_CHUNK_SIZE.
@@ -280,6 +281,7 @@ def build_fixture(
         component_registry_override=component_registry_override,
     )
     requested_backend = tree_core_backend or selected_tree_core_test_backend()
+    cache_init_params.tree_core_backend = requested_backend
     selected_backend = resolve_tree_core_backend(requested_backend, cache_init_params)
 
     def python_inspector_factory(params, components):
@@ -292,12 +294,9 @@ def build_fixture(
 
         return RustUnifiedTreeCoreInspector(params)
 
-    with (
-        envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override(requested_backend),
-        mock.patch.dict(
-            _TREE_CORE_REGISTRY,
-            {"python": python_inspector_factory, "rust": rust_inspector_factory},
-        ),
+    with mock.patch.dict(
+        _TREE_CORE_REGISTRY,
+        {"python": python_inspector_factory, "rust": rust_inspector_factory},
     ):
         cache = UnifiedRadixCache(params=cache_init_params)
     assert cache._tree_core_backend == selected_backend

@@ -36,8 +36,9 @@ def can_argmax(logits: torch.Tensor) -> bool:
     cuda_arch = current_arch().cuda
     if (
         cuda_arch is None
-        or not cuda_arch.is_sm_at_least(7, 5)
+        or not cuda_arch.is_sm_at_least(7, 0)
         or logits.dtype not in _SUPPORTED_DTYPES
+        or (logits.dtype == torch.bfloat16 and not cuda_arch.is_sm_at_least(8, 0))
         or logits.ndim != 2
     ):
         return False

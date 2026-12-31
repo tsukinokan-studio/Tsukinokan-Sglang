@@ -27,10 +27,17 @@ import torch
 import triton
 import triton.language as tl
 
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.score_mod import (
     relative_bias_score_mod,
     unpack_aux_tensors,
+)
+from sglang.kernels.ops.attention.triton_sm70_fp8_kv import (
+    decode_fp8_e4m3fn_to_dtype,
+    maybe_u8_view,
+    needs_sw_fp8_kv,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
@@ -305,6 +312,8 @@ def _fwd_kernel_stage1(
     aux0_len=0,
     uneven_batch=None,
     ROTATE_BATCH: tl.constexpr = False,
+    FP8_E4M3_SW: tl.constexpr = False,
+    V_FP8_E4M3_SW: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -353,7 +362,7 @@ def _fwd_kernel_stage1(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=offs_n < split_kv_end,
                 other=0,
-            )
+            ).to(tl.int64)
             # Page-aware KV address math. At PAGE_SIZE==1 (legacy
             # / non-shared / shared-at-ps=1), Triton specializes the
             # else-branch away and the SASS is byte-identical to today.
@@ -375,8 +384,10 @@ def _fwd_kernel_stage1(
             k = tl.load(
                 K_Buffer + offs_buf_k,
                 mask=(offs_n[:, None] < split_kv_end) & (mask_d[None, :]),
-                other=0.0,
+                other=0 if FP8_E4M3_SW else 0.0,
             )
+            if FP8_E4M3_SW:
+                k = decode_fp8_e4m3fn_to_dtype(k, q.dtype)
             # Reduce in fp32; a bf16 tl.sum rounds each partial sum in compiler order.
             # Cast the product, not q and k, to avoid a fp32 [BLOCK_N, D] tile.
             qk = tl.sum((q[None, :] * k).to(tl.float32), 1)
@@ -420,8 +431,10 @@ def _fwd_kernel_stage1(
             v = tl.load(
                 V_Buffer + offs_buf_v,
                 mask=(offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
-                other=0.0,
+                other=0 if V_FP8_E4M3_SW else 0.0,
             )
+            if V_FP8_E4M3_SW:
+                v = decode_fp8_e4m3fn_to_dtype(v, q.dtype)
 
             n_e_max = tl.maximum(tl.max(qk, 0), e_max)
             re_scale = tl.exp(e_max - n_e_max)
@@ -482,6 +495,11 @@ def _decode_att_m_fwd(
     MAX_KV_SPLITS = max_kv_splits
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
+    num_stages = 2
+    if current_arch().is_sm(7, 0) and (Lk >= 512 or Lv >= 512):
+        # Keep V100 shared memory within 96 KiB for head_dim >= 512 (e.g. Gemma 4 / MLA).
+        BLOCK = 16
+        num_stages = 1
 
     kv_head_num = k_buffer.shape[-2]
 
@@ -511,10 +529,12 @@ def _decode_att_m_fwd(
         score_mod, aux_tensors
     )
 
+    k_fp8_sw = needs_sw_fp8_kv(k_buffer)
+    v_fp8_sw = needs_sw_fp8_kv(v_buffer)
     _fwd_kernel_stage1[grid](
         q,
-        k_buffer,
-        v_buffer,
+        maybe_u8_view(k_buffer, k_fp8_sw),
+        maybe_u8_view(v_buffer, v_fp8_sw),
         sm_scale_withk,
         kv_indptr,
         kv_indices,
@@ -542,7 +562,7 @@ def _decode_att_m_fwd(
         logit_cap=logit_cap,
         xai_temperature_len=xai_temperature_len,
         num_warps=num_warps,
-        num_stages=2,
+        num_stages=num_stages,
         Lk=Lk,
         Lv=Lv,
         PAGE_SIZE=page_size,
@@ -553,6 +573,8 @@ def _decode_att_m_fwd(
         aux0_len=aux0_len,
         uneven_batch=uneven_batch,
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
+        FP8_E4M3_SW=k_fp8_sw,
+        V_FP8_E4M3_SW=v_fp8_sw,
     )
 
 
@@ -609,6 +631,8 @@ def _fwd_grouped_kernel_stage1(
     ROTATE_BATCH: tl.constexpr = False,
     SPLIT_STRIDE: tl.constexpr = 0,
     V_TOKENS_LAST: tl.constexpr = False,
+    FP8_E4M3_SW: tl.constexpr = False,
+    V_FP8_E4M3_SW: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
@@ -722,7 +746,7 @@ def _fwd_grouped_kernel_stage1(
             # bf16 cache. (Do NOT "optimize" this back to q.to(fp8) on gfx1250.)
             # On all other platforms keep the original downcast of q to the KV dtype.
             # TODO: remove this branch once the gfx1250 fp8 tl.dot issue is resolved.
-            if IS_GFX1250:
+            if IS_GFX1250 or FP8_E4M3_SW:
                 q_k = q
             else:
                 q_k = q.to(K_Buffer.dtype.element_ty)
@@ -736,7 +760,7 @@ def _fwd_grouped_kernel_stage1(
                     kv_indices + cur_batch_kv_start_idx + offs_n,
                     mask=offs_n < split_kv_end,
                     other=0,
-                )
+                ).to(tl.int64)
                 # Page-aware KV address math (see _fwd_kernel_stage1).
                 if PAGE_SIZE == 1:
                     offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
@@ -751,9 +775,11 @@ def _fwd_grouped_kernel_stage1(
                 k = tl.load(
                     K_Buffer + offs_buf_k,
                     mask=(offs_n[None, :] < split_kv_end) & (mask_d[:, None]),
-                    other=0.0,
+                    other=0 if FP8_E4M3_SW else 0.0,
                 )
-                if IS_GFX1250:
+                if FP8_E4M3_SW:
+                    k = decode_fp8_e4m3fn_to_dtype(k, q_k.dtype)
+                if IS_GFX1250 or FP8_E4M3_SW:
                     qk = tl.dot(q_k, k.to(q_k.dtype))
                 else:
                     qk = tl.dot(q_k, k)
@@ -769,8 +795,10 @@ def _fwd_grouped_kernel_stage1(
                     kpe = tl.load(
                         K_Buffer + offs_buf_kpe,
                         mask=(offs_n[None, :] < split_kv_end) & (mask_dpe[:, None]),
-                        other=0.0,
+                        other=0 if FP8_E4M3_SW else 0.0,
                     )
+                    if FP8_E4M3_SW:
+                        kpe = decode_fp8_e4m3fn_to_dtype(kpe, qpe.dtype)
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 qk *= sm_scale_withk
 
@@ -818,9 +846,11 @@ def _fwd_grouped_kernel_stage1(
                         tl.load(
                             V_Buffer + offs_buf_v,
                             mask=(offs_n[None, :] < split_kv_end) & (mask_dv[:, None]),
-                            other=0.0,
+                            other=0 if V_FP8_E4M3_SW else 0.0,
                         )
                     )
+                    if V_FP8_E4M3_SW:
+                        v = decode_fp8_e4m3fn_to_dtype(v, q.dtype)
                 else:
                     if PAGE_SIZE == 1:
                         offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
@@ -833,8 +863,10 @@ def _fwd_grouped_kernel_stage1(
                     v = tl.load(
                         V_Buffer + offs_buf_v,
                         mask=(offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
-                        other=0.0,
+                        other=0 if V_FP8_E4M3_SW else 0.0,
                     )
+                    if V_FP8_E4M3_SW:
+                        v = decode_fp8_e4m3fn_to_dtype(v, q.dtype)
 
                 n_e_max = tl.maximum(tl.max(qk, 1), e_max)
                 re_scale = tl.exp(e_max - n_e_max)
@@ -907,9 +939,10 @@ def _decode_grouped_att_m_fwd(
     BLOCK = 32
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
+    is_sm70 = current_arch().is_sm(7, 0)
 
     # [TODO] work around shmem limit on MI3xx
-    if _is_hip and Lk >= 576:
+    if (_is_hip and Lk >= 576) or (is_sm70 and (Lk >= 512 or Lv >= 512)):
         BLOCK = 16
 
     if Lk == 576:
@@ -941,6 +974,13 @@ def _decode_grouped_att_m_fwd(
         # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
         num_stages = 1
+    elif is_sm70 and (Lk >= 512 or Lv >= 512):
+        # 32 * 512 * 2B * 2 * 2 = 128 KiB exceeds V100's 96 KiB limit.
+        num_stages = 1
+    if is_sm70 and (Lk == 256 or Lv == 256):
+        # V100 diag: W=4 spills severely (2754 us FP16 / 370 us FP8_SW);
+        # W=8 hits 252.8 us FP16 (10.9x) and 277.2 us FP8_SW (1.34x).
+        num_warps = 8
 
     if tune_mla:
         # num_warps reorders the fp32 accumulation, so whoever declined the batch-wide
@@ -974,10 +1014,12 @@ def _decode_grouped_att_m_fwd(
         score_mod, aux_tensors
     )
 
+    k_fp8_sw = needs_sw_fp8_kv(k_buffer)
+    v_fp8_sw = needs_sw_fp8_kv(v_buffer)
     _fwd_grouped_kernel_stage1[grid](
         q,
-        k_buffer,
-        v_buffer,
+        maybe_u8_view(k_buffer, k_fp8_sw),
+        maybe_u8_view(v_buffer, v_fp8_sw),
         sm_scale_withk,
         kv_indptr,
         kv_indices,
@@ -1029,6 +1071,8 @@ def _decode_grouped_att_m_fwd(
         # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
         V_TOKENS_LAST=not has_mla
         and _v_tokens_last(batch=batch, kv_dtype=v_buffer.dtype, head_dim=Lv),
+        FP8_E4M3_SW=k_fp8_sw,
+        V_FP8_E4M3_SW=v_fp8_sw,
         **extra_kargs,
     )
 
@@ -1440,9 +1484,11 @@ def decode_attention_fwd(
     # capture in a CUDA graph. Whether Lean pays off for a given shape is decided cheaply by
     # the backend's host-side seqlen gate (lean_decode_seqlen_gate) before we get here.
     # Lean handles both page sizes: the kernel does page-aware address math.
-    # ROCm/AMD only: Lean is validated on MI300X/MI355X; CUDA/NVIDIA uses the standard kernel.
+    # ROCm/AMD CDNA3/CDNA4 only: Lean is tuned and validated on MI300X/MI355X (gfx94x/gfx95x);
+    # RDNA (wave32/WMMA, 64 KiB LDS, no 8-XCD) and other GPUs use the standard kernel.
     if (
-        _is_hip
+        enable_lean
+        and _lean_arch_ok()
         and _lean_head_dim_ok(k_buffer.shape[-1], v_buffer.shape[-1])
         and _should_use_lean_decode(
             enable_lean, logit_cap, sinks, xai_temperature_len, score_mod
@@ -1537,6 +1583,21 @@ def decode_attention_fwd(
 _LEAN_BLOCK_M = 16
 
 _NUM_CU = None
+
+
+@functools.lru_cache(maxsize=1)
+def _lean_arch_ok() -> bool:
+    """Whether the current GPU architecture supports the Lean decode kernel.
+
+    Lean decode is tuned and validated for AMD CDNA3/CDNA4 (gfx94x/gfx95x) with
+    8-XCD topology and wave64 MFMA tiling. RDNA architectures (wave32/WMMA,
+    64 KiB LDS, no 8-XCD) and other GPUs are unsupported and fall back to the
+    standard SplitK kernel.
+    """
+    if not _is_hip:
+        return False
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch.startswith(("gfx94", "gfx95"))
 
 
 def _lean_head_dim_ok(qk_head_dim: int, v_head_dim: int) -> bool:
@@ -1676,6 +1737,8 @@ def _lean_attention_decode_kernel(
     xcd_programs: tl.constexpr,
     Lk: tl.constexpr,
     Lv: tl.constexpr,
+    FP8_E4M3_SW: tl.constexpr = False,
+    V_FP8_E4M3_SW: tl.constexpr = False,
 ):
     """Lean Attention decode kernel - persistent CTA with work stealing.
 
@@ -1786,7 +1849,7 @@ def _lean_attention_decode_kernel(
         # Cast q to the K buffer dtype so the main dot is a same-dtype MMA. For fp8 KV this
         # makes it dot(fp8, fp8) (triton rejects a bf16xfp8 mix); k_scale is folded into
         # sm_scale to dequantize. For bf16/fp16 KV this is a no-op. Mirrors the standard kernel.
-        q_k = q.to(K_Buffer.dtype.element_ty)
+        q_k = q if FP8_E4M3_SW else q.to(K_Buffer.dtype.element_ty)
 
         # MLA rope split: the positional-encoding dims live in [BLOCK_DMODEL, Lk).
         if BLOCK_DPE > 0:
@@ -1818,7 +1881,7 @@ def _lean_attention_decode_kernel(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=offs_n < tok_end,
                 other=0,
-            )
+            ).to(tl.int64)
 
             # Load K transposed: [BLOCK_DMODEL, BLOCK_N] so qk = q @ k directly.
             # Page-aware KV address math (mirrors the standard grouped kernel): at
@@ -1842,8 +1905,10 @@ def _lean_attention_decode_kernel(
             k = tl.load(
                 K_Buffer + offs_buf_k,
                 mask=(offs_n[None, :] < tok_end) & (mask_d[:, None]),
-                other=0.0,
+                other=0 if FP8_E4M3_SW else 0.0,
             )
+            if FP8_E4M3_SW:
+                k = decode_fp8_e4m3fn_to_dtype(k, q_k.dtype)
 
             qk = tl.dot(q_k, k)  # [BLOCK_M, BLOCK_N]
             if BLOCK_DPE > 0:
@@ -1863,8 +1928,10 @@ def _lean_attention_decode_kernel(
                 kpe = tl.load(
                     K_Buffer + offs_buf_kpe,
                     mask=(offs_n[None, :] < tok_end) & (mask_dpe[:, None]),
-                    other=0.0,
+                    other=0 if FP8_E4M3_SW else 0.0,
                 )
+                if FP8_E4M3_SW:
+                    kpe = decode_fp8_e4m3fn_to_dtype(kpe, qpe.dtype)
                 # Dequantize the rope-split K to q's dtype for this small dot (matches standard).
                 qk += tl.dot(qpe, kpe.to(qpe.dtype))
             qk *= sm_scale  # sm_scale carries k_scale (folded by the caller)
@@ -1894,8 +1961,10 @@ def _lean_attention_decode_kernel(
             v = tl.load(
                 V_Buffer + offs_buf_v,
                 mask=(offs_n[:, None] < tok_end) & (mask_dv[None, :]),
-                other=0.0,
+                other=0 if V_FP8_E4M3_SW else 0.0,
             )
+            if V_FP8_E4M3_SW:
+                v = decode_fp8_e4m3fn_to_dtype(v, q.dtype)
 
             acc *= re_scale[:, None]
             acc += tl.dot(p.to(v.dtype), v)  # [BLOCK_M, BLOCK_DV]
@@ -2251,10 +2320,12 @@ def _decode_lean_attention_fwd(
     k_bs, k_h, k_page, k_tok = _extract_kv_strides(k_buffer, page_size)
     v_bs, v_h, v_page, v_tok = _extract_kv_strides(v_buffer, page_size)
 
+    k_fp8_sw = needs_sw_fp8_kv(k_buffer)
+    v_fp8_sw = needs_sw_fp8_kv(v_buffer)
     _lean_attention_decode_kernel[(total_programs,)](
         q,
-        k_buffer,
-        v_buffer,
+        maybe_u8_view(k_buffer, k_fp8_sw),
+        maybe_u8_view(v_buffer, v_fp8_sw),
         Mp,
         Lp,
         Op,
@@ -2295,6 +2366,8 @@ def _decode_lean_attention_fwd(
         xcd_programs=xcd_programs,
         Lk=Lk,
         Lv=Lv,
+        FP8_E4M3_SW=k_fp8_sw,
+        V_FP8_E4M3_SW=v_fp8_sw,
         num_warps=4,
         num_stages=2,
     )

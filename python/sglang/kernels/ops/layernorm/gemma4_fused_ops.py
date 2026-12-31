@@ -10,7 +10,12 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.utils import is_sm100_supported
+
+
+def _gemma_num_warps(n_cols: int) -> int:
+    return max(min(triton.next_power_of_2(triton.cdiv(n_cols, 256)), 32), 4)
 
 
 @triton.jit
@@ -32,25 +37,31 @@ def _gemma_rmsnorm_residual_kernel(
 
     When HAS_SCALAR is True, also multiplies by a scalar loaded from Scalar_ptr.
     """
-    row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK_SIZE)
-    mask = cols < N
-
-    x = tl.load(X_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-    w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    r = tl.load(Residual_ptr + row * stride_r + cols, mask=mask, other=0.0).to(
-        tl.float32
-    )
-
-    var = tl.sum(x * x, axis=0) / N
-    rrms = tl.rsqrt(var + eps)
-    out = x * rrms * w + r
-
-    if HAS_SCALAR:
-        scalar = tl.load(Scalar_ptr).to(tl.float32)
-        out = out * scalar
-
-    tl.store(Out_ptr + row * stride_o + cols, out.to(x.dtype), mask=mask)
+    row = tl.program_id(0).to(tl.int64)
+    tsuki_sum_sq = 0.0
+    for start in range(0, N, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < N
+        x = tl.load(X_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        tsuki_sum_sq += tl.sum(x * x, axis=0)
+    rrms = tl.rsqrt(tsuki_sum_sq / N + eps)
+    scalar = tl.load(Scalar_ptr).to(tl.float32) if HAS_SCALAR else 1.0
+    for start in range(0, N, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < N
+        x = tl.load(X_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        r = tl.load(Residual_ptr + row * stride_r + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        out = x * rrms * w + r
+        if HAS_SCALAR:
+            out = out * scalar
+        tl.store(
+            Out_ptr + row * stride_o + cols,
+            out.to(Out_ptr.dtype.element_ty),
+            mask=mask,
+        )
 
 
 def gemma_rmsnorm_residual_scalar(
@@ -63,7 +74,8 @@ def gemma_rmsnorm_residual_scalar(
     """Fused (rmsnorm(x) + residual) * scalar."""
     assert x.dim() == 2 and x.stride(-1) == 1, "Expected contiguous 2D input"
     M, N = x.shape
-    BLOCK_SIZE = triton.next_power_of_2(N)
+    max_block = 4096 if current_arch().is_sm(7, 0) else 8192
+    BLOCK_SIZE = min(triton.next_power_of_2(N), max_block)
     out = torch.empty_like(x)
 
     _gemma_rmsnorm_residual_kernel[(M,)](
@@ -79,6 +91,7 @@ def gemma_rmsnorm_residual_scalar(
         eps,
         HAS_SCALAR=True,
         BLOCK_SIZE=BLOCK_SIZE,
+        num_warps=_gemma_num_warps(BLOCK_SIZE),
     )
     return out
 
@@ -104,34 +117,62 @@ def _gemma_dual_rmsnorm_residual_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Fused: out = (rmsnorm(rmsnorm(x1,w1) + rmsnorm(x2,w2), w3) + residual) * scalar"""
-    row = tl.program_id(0)
-    cols = tl.arange(0, BLOCK_SIZE)
-    mask = cols < N
+    row = tl.program_id(0).to(tl.int64)
+    sum_sq1 = 0.0
+    sum_sq2 = 0.0
+    for start in range(0, N, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < N
+        x1 = tl.load(X1_ptr + row * stride_x1 + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        x2 = tl.load(X2_ptr + row * stride_x2 + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        sum_sq1 += tl.sum(x1 * x1, axis=0)
+        sum_sq2 += tl.sum(x2 * x2, axis=0)
+    rrms1 = tl.rsqrt(sum_sq1 / N + eps1)
+    rrms2 = tl.rsqrt(sum_sq2 / N + eps2)
 
-    x1 = tl.load(X1_ptr + row * stride_x1 + cols, mask=mask, other=0.0).to(tl.float32)
-    w1 = tl.load(W1_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    x2 = tl.load(X2_ptr + row * stride_x2 + cols, mask=mask, other=0.0).to(tl.float32)
-    w2 = tl.load(W2_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    w3 = tl.load(W3_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    r = tl.load(Residual_ptr + row * stride_r + cols, mask=mask, other=0.0).to(
-        tl.float32
-    )
-
-    var1 = tl.sum(x1 * x1, axis=0) / N
-    norm1 = x1 * tl.rsqrt(var1 + eps1) * w1
-
-    var2 = tl.sum(x2 * x2, axis=0) / N
-    norm2 = x2 * tl.rsqrt(var2 + eps2) * w2
-
-    combined = norm1 + norm2
-
-    var3 = tl.sum(combined * combined, axis=0) / N
-    norm3 = combined * tl.rsqrt(var3 + eps3) * w3
-
+    sum_sq3 = 0.0
+    for start in range(0, N, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < N
+        x1 = tl.load(X1_ptr + row * stride_x1 + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        w1 = tl.load(W1_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(X2_ptr + row * stride_x2 + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        w2 = tl.load(W2_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        combined = x1 * rrms1 * w1 + x2 * rrms2 * w2
+        sum_sq3 += tl.sum(combined * combined, axis=0)
+    rrms3 = tl.rsqrt(sum_sq3 / N + eps3)
     scalar = tl.load(Scalar_ptr).to(tl.float32)
-    out = (norm3 + r) * scalar
 
-    tl.store(Out_ptr + row * stride_o + cols, out.to(x1.dtype), mask=mask)
+    for start in range(0, N, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < N
+        x1 = tl.load(X1_ptr + row * stride_x1 + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        w1 = tl.load(W1_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(X2_ptr + row * stride_x2 + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        w2 = tl.load(W2_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        w3 = tl.load(W3_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        r = tl.load(Residual_ptr + row * stride_r + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        combined = x1 * rrms1 * w1 + x2 * rrms2 * w2
+        out = (combined * rrms3 * w3 + r) * scalar
+        tl.store(
+            Out_ptr + row * stride_o + cols,
+            out.to(Out_ptr.dtype.element_ty),
+            mask=mask,
+        )
 
 
 @triton.jit
@@ -147,7 +188,7 @@ def _gemma_qkv_rmsnorm_store(
     eps,
     HAS_WEIGHT: tl.constexpr,
 ):
-    off = m * stride_m + h * HEAD_DIM + cols
+    off = m.to(tl.int64) * stride_m + h * HEAD_DIM + cols
     x = tl.load(X_ptr + off, mask=mask, other=0.0).to(tl.float32)
     rrms = tl.rsqrt(tl.sum(x * x, axis=0) / HEAD_DIM + eps)
     out = x * rrms
@@ -279,13 +320,16 @@ def gemma_qkv_rmsnorm(
         assert k.stride(-1) == 1 and v.stride(-1) == 1
         assert k_weight is not None and k_weight.shape[-1] == head_dim
 
-    if M <= 256 or (M == 512 and is_sm100_supported()):
+    is_sm70 = current_arch().is_sm(7, 0)
+    if is_sm70 or M <= 256 or (M == 512 and is_sm100_supported()):
         total_heads = num_q_heads + (2 * num_kv_heads if has_kv else 0)
         grid = (M, total_heads)
         by_head = True
+        num_warps = 2 if BLOCK <= 128 else 4
     else:
         grid = (M,)
         by_head = False
+        num_warps = 4
 
     _gemma_qkv_rmsnorm_kernel[grid](
         q,
@@ -303,6 +347,7 @@ def gemma_qkv_rmsnorm(
         HAS_KV=has_kv,
         BY_HEAD=by_head,
         BLOCK=BLOCK,
+        num_warps=num_warps,
     )
 
 
@@ -321,7 +366,8 @@ def gemma_dual_rmsnorm_residual_scalar(
     """Fused (rmsnorm(rmsnorm(x1,w1) + rmsnorm(x2,w2), w3) + residual) * scalar."""
     assert x1.dim() == 2 and x1.stride(-1) == 1
     M, N = x1.shape
-    BLOCK_SIZE = triton.next_power_of_2(N)
+    max_block = 2048 if current_arch().is_sm(7, 0) else 8192
+    BLOCK_SIZE = min(triton.next_power_of_2(N), max_block)
     out = torch.empty_like(x1)
 
     _gemma_dual_rmsnorm_residual_kernel[(M,)](
@@ -342,5 +388,6 @@ def gemma_dual_rmsnorm_residual_scalar(
         eps2,
         eps3,
         BLOCK_SIZE=BLOCK_SIZE,
+        num_warps=_gemma_num_warps(BLOCK_SIZE),
     )
     return out

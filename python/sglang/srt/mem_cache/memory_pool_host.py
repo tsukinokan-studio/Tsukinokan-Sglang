@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 from __future__ import annotations
 
 import logging
@@ -10,6 +12,7 @@ import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
     can_use_write_back_jit_kernel,
+    transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
 )
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer_mla_staged_lf_pf as jit_transfer_hicache_all_layer_mla_staged_lf_pf,
@@ -88,6 +91,50 @@ from sglang.srt.mem_cache.pool_host.common import (
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
+
+def _load_page_rows_to_device(
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    src_indices: torch.Tensor,
+    dst_indices: torch.Tensor,
+    layer_id: int,
+    item_size: int,
+    src_layout_dim: int,
+) -> None:
+    """Copy one layer's page rows host->device for the V4 paged/state pools.
+
+    Uses the AOT per-layer MLA pf/lf op, except on CUDA SM70 (V100) builds
+    whose sgl_kernel lacks that op: those move the same uint8 page rows with
+    the JIT HiCache one-layer kernel. The layer slice of the page-major host
+    buffer keeps its page-row stride, which the JIT kernel reads from the
+    view. Every other platform, build or dtype keeps the AOT op.
+    """
+    if (
+        dst.is_cuda
+        and torch.version.hip is None
+        and dst.dtype == src.dtype == torch.uint8
+        and not hasattr(torch.ops.sgl_kernel, "transfer_kv_per_layer_mla_pf_lf")
+        and torch.cuda.get_device_capability(dst.device) == (7, 0)
+    ):
+        jit_transfer_hicache_one_layer_mla(
+            page_size=1,
+            cache_src=src[:, layer_id],
+            cache_dst=dst,
+            indices_src=src_indices,
+            indices_dst=dst_indices,
+            element_dim=item_size,
+        )
+    else:
+        transfer_kv_per_layer_mla_pf_lf(
+            src=src,
+            dst=dst,
+            src_indices=src_indices,
+            dst_indices=dst_indices,
+            layer_id=layer_id,
+            item_size=item_size,
+            src_layout_dim=src_layout_dim,
+        )
+
 
 # ---- V4 Compressed KV Host Pools ----
 
@@ -757,7 +804,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 item_size=self.item_bytes,
             )
         elif io_backend == "kernel" and self.layout in ("page_first", "page_unified"):
-            transfer_kv_per_layer_mla_pf_lf(
+            _load_page_rows_to_device(
                 src=self.kv_buffer,
                 dst=self.device_buffers[layer_id],
                 src_indices=host_rows,
@@ -1219,7 +1266,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
                 item_size=self.state_page_bytes,
             )
         elif io_backend == "kernel" and self.layout in ("page_first", "page_unified"):
-            transfer_kv_per_layer_mla_pf_lf(
+            _load_page_rows_to_device(
                 src=self.kv_buffer,
                 dst=self.device_page_views[layer_id],
                 src_indices=host_rows,

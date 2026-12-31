@@ -981,14 +981,15 @@ pub trait ChildKeyType:
     }
 
     /// a lookup view; ordinary keys retain their existing conversion path
+    // Modified by Tsukinokan Studio (2026): accept &[i64] so raw PyBuffer slices match zero-copy.
     fn query_key<'a>(
-        token_ids: &'a Vec<i64>,
+        token_ids: &'a [i64],
         boundaries: &'a [(usize, [u8; 32])],
     ) -> impl KeyQuery<Self> + 'a
     where
         Self: 'a,
     {
-        Self::key_with_media(Cow::Borrowed(token_ids), boundaries)
+        Self::owned_key_with_media(token_ids, boundaries)
     }
 
     /// raw tokens and full identities in one radix atom, including both bigram endpoints
@@ -1184,6 +1185,75 @@ impl<K: ChildKeyType> KeyQuery<K> for MediaKeyQuery<'_> {
     }
 }
 
+// Modified by Tsukinokan Studio (2026): zero-copy slice queries for non-media trees.
+struct SliceKeyQuery<'a>(&'a [i64]);
+
+impl KeyQuery<Vec<i64>> for SliceKeyQuery<'_> {
+    fn query_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn query_page(&self, start: usize, page_size: usize) -> Cow<'_, [i64]> {
+        Cow::Borrowed(&self.0[start..start + page_size])
+    }
+
+    fn common_prefix_len(&self, start: usize, other: &Vec<i64>, page_size: usize) -> usize {
+        let common = self.0[start..]
+            .iter()
+            .zip(other.as_slice())
+            .take_while(|(a, b)| a == b)
+            .count();
+        common / page_size * page_size
+    }
+
+    fn owned_prefix(&self, length: usize) -> Vec<i64> {
+        self.0[..length].to_vec()
+    }
+}
+
+struct BigramSliceKeyQuery<'a>(&'a [i64]);
+
+impl KeyQuery<Vec<(i64, i64)>> for BigramSliceKeyQuery<'_> {
+    fn query_len(&self) -> usize {
+        self.0.len().saturating_sub(1)
+    }
+
+    fn query_page(&self, start: usize, page_size: usize) -> Cow<'_, [(i64, i64)]> {
+        let page = self.0[start..start + page_size + 1]
+            .windows(2)
+            .map(|w| (w[0], w[1]))
+            .collect();
+        Cow::Owned(page)
+    }
+
+    fn common_prefix_len(
+        &self,
+        start: usize,
+        other: &Vec<(i64, i64)>,
+        page_size: usize,
+    ) -> usize {
+        let remaining = self.0.len().saturating_sub(1) - start;
+        let common = other
+            .iter()
+            .take(remaining)
+            .enumerate()
+            .take_while(|(i, atom)| (self.0[start + i], self.0[start + i + 1]) == **atom)
+            .count();
+        common / page_size * page_size
+    }
+
+    fn owned_prefix(&self, length: usize) -> Vec<(i64, i64)> {
+        if length == 0 {
+            Vec::new()
+        } else {
+            self.0[..length + 1]
+                .windows(2)
+                .map(|w| (w[0], w[1]))
+                .collect()
+        }
+    }
+}
+
 /// Wide multimodal sentinels use the same non-negative int64 domain as tree keys.
 fn hash_word(token_id: i64) -> u64 {
     u64::try_from(token_id).expect("token id must be a non-negative int64")
@@ -1192,6 +1262,20 @@ fn hash_word(token_id: i64) -> u64 {
 impl ChildKeyType for Vec<i64> {
     type Atom = i64;
     const IS_BIGRAM: bool = false;
+
+    fn query_key<'a>(
+        token_ids: &'a [i64],
+        boundaries: &'a [(usize, [u8; 32])],
+    ) -> impl KeyQuery<Self> + 'a
+    where
+        Self: 'a,
+    {
+        assert!(
+            boundaries.is_empty(),
+            "this tree does not accept media identities"
+        );
+        SliceKeyQuery(token_ids)
+    }
 
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self> {
         token_ids
@@ -1213,6 +1297,20 @@ impl ChildKeyType for Vec<i64> {
 impl ChildKeyType for Vec<(i64, i64)> {
     type Atom = (i64, i64);
     const IS_BIGRAM: bool = true;
+
+    fn query_key<'a>(
+        token_ids: &'a [i64],
+        boundaries: &'a [(usize, [u8; 32])],
+    ) -> impl KeyQuery<Self> + 'a
+    where
+        Self: 'a,
+    {
+        assert!(
+            boundaries.is_empty(),
+            "this tree does not accept media identities"
+        );
+        BigramSliceKeyQuery(token_ids)
+    }
 
     /// N+1 raw token ids become N overlapping (t_i, t_{i+1}) bigram atoms.
     fn key_from(token_ids: Cow<'_, Vec<i64>>) -> Cow<'_, Self> {
@@ -1315,7 +1413,7 @@ impl ChildKeyType for Vec<MediaToken> {
     const IS_BIGRAM: bool = false;
 
     fn query_key<'a>(
-        token_ids: &'a Vec<i64>,
+        token_ids: &'a [i64],
         boundaries: &'a [(usize, [u8; 32])],
     ) -> impl KeyQuery<Self> + 'a
     where
@@ -1364,7 +1462,7 @@ impl ChildKeyType for Vec<(MediaToken, MediaToken)> {
     const IS_BIGRAM: bool = true;
 
     fn query_key<'a>(
-        token_ids: &'a Vec<i64>,
+        token_ids: &'a [i64],
         boundaries: &'a [(usize, [u8; 32])],
     ) -> impl KeyQuery<Self> + 'a
     where
@@ -1559,6 +1657,15 @@ pub fn split_node_hash_value(
 
 // Node arena storage.
 
+/// Observer of a tree's issued access ticks and Full device evictions.
+pub trait AccessEvents: Send {
+    /// A tick range starting at `first_tick` was issued; ticks restart at 1 when the tree resets.
+    fn issued(&mut self, first_tick: i64);
+    /// A node last accessed at tick `last_access` was evicted from the device (demoted or deleted), freeing `tokens`
+    /// Full device tokens (the driver's reclaimable length); replacements, duplicates and reset are not reported.
+    fn full_device_release(&mut self, last_access: i64, tokens: usize);
+}
+
 /// Owns every `Node`; parent/children/LRU hold `NodeIdx_`s into it, with a freelist
 /// and a single root; child edges are keyed by (namespace, page key).
 pub struct NodeArena<K: ChildKeyType> {
@@ -1575,6 +1682,8 @@ pub struct NodeArena<K: ChildKeyType> {
     root: NodeIdx_,
     /// Monotonic counter stamped into `Node::last_access_counter`.
     access_counter: i64,
+    /// Optional observer of issued ticks and Full device evictions; kept across `reset`.
+    pub(crate) access_events: Option<Box<dyn AccessEvents>>,
     /// The component types this tree runs (every root is locked for each).
     component_types: Vec<ComponentType>,
     /// Atoms per radix page; children are keyed by their key's first page.
@@ -1591,6 +1700,7 @@ impl<K: ChildKeyType> NodeArena<K> {
             next_id: 0,
             root: NodeIdx_(0),
             access_counter: 0,
+            access_events: None,
             component_types,
             page_size,
         };
@@ -1606,6 +1716,20 @@ impl<K: ChildKeyType> NodeArena<K> {
         self.id_map.clear();
         self.access_counter = 0;
         self.root = self.alloc_root();
+    }
+
+    /// Attach `events` to an untouched, unobserved tree, reporting the root's tick 1 to it first.
+    pub(crate) fn set_access_events(&mut self, mut events: Box<dyn AccessEvents>) {
+        assert!(
+            self.access_events.is_none(),
+            "set_access_events: an observer is already attached"
+        );
+        assert_eq!(
+            self.access_counter, 1,
+            "set_access_events: the tree must be untouched"
+        );
+        events.issued(1);
+        self.access_events = Some(events);
     }
 
     /// The live slot for an external handle.
@@ -2067,14 +2191,16 @@ impl<K: ChildKeyType> NodeArena<K> {
             delta > 0,
             "get_and_batch_bump_access_counter: delta {delta} must be positive"
         );
+        if let Some(events) = &mut self.access_events {
+            events.issued(self.access_counter + 1);
+        }
         self.access_counter += delta;
         self.access_counter
     }
 
     /// Bump the access counter and return the new tick (for stamping `last_access_counter`).
     pub fn get_and_bump_access_counter(&mut self) -> i64 {
-        self.access_counter += 1;
-        self.access_counter
+        self.get_and_batch_bump_access_counter(1)
     }
 }
 

@@ -60,3 +60,64 @@ def fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
     scaled = (blocks / scale).clamp(-FP4_MAX, FP4_MAX)
     deq = round_fp4(scaled) * scale
     return deq.flatten(-2).to(x.dtype)
+
+
+_tsuki_luna_fq_comp_kv_kernel = None
+
+
+def _get_tsuki_fq_comp_kv_kernel():
+    global _tsuki_luna_fq_comp_kv_kernel
+    if _tsuki_luna_fq_comp_kv_kernel is not None:
+        return _tsuki_luna_fq_comp_kv_kernel
+    import triton
+    import triton.language as tl
+
+    from sglang.kernels.ops.attention.triton_sm70_fp8_kv import (
+        decode_fp8_e4m3fn_to_dtype,
+        encode_fp32_to_fp8_e4m3fn,
+    )
+
+    @triton.jit
+    def _kernel(x_ptr, out_ptr, num_blk, BLOCK_B: tl.constexpr):
+        pid = tl.program_id(0).to(tl.int64)
+        b_idx = pid * BLOCK_B + tl.arange(0, BLOCK_B)[:, None]
+        lane = tl.arange(0, 16)[None, :]
+        mask = b_idx < num_blk
+        offs = b_idx * 16 + lane
+        vals = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(vals), axis=1)[:, None]
+        raw_sc = tl.minimum(tl.maximum(amax * (1.0 / 6.0), 1.0 / 512.0), 448.0)
+        sc_u8 = encode_fp32_to_fp8_e4m3fn(raw_sc)
+        sc = decode_fp8_e4m3fn_to_dtype(sc_u8, tl.float32)
+        scaled = tl.minimum(tl.maximum(tl.div_rn(vals, sc), -6.0), 6.0)
+        mag = tl.abs(scaled)
+        step = tl.where(mag < 2.0, 0.5, tl.where(mag < 4.0, 1.0, 2.0))
+        q_int = (tl.div_rn(mag, step) + 12582912.0).to(tl.uint32, bitcast=True) - 0x4B400000
+        q_abs = q_int.to(tl.float32) * step
+        deq = tl.where(scaled >= 0.0, q_abs, -q_abs) * sc
+        tl.store(out_ptr + offs, deq.to(out_ptr.dtype.element_ty), mask=mask)
+
+    _tsuki_luna_fq_comp_kv_kernel = _kernel
+    return _kernel
+
+
+def triton_sm70_fake_quant_compressed_kv(x: torch.Tensor) -> torch.Tensor:
+    """Single-launch SM70 Triton FP4 round-trip (per-16 E4M3FN scale).
+
+    Replaces the 21-kernel eager PyTorch fallback on Tesla V100 / pre-SM89 GPUs
+    using exact IEEE FP8 E4M3FN RNE encode/decode + E2M1 magic-bias RNE rounding
+    entirely in registers.
+    """
+    if x.numel() == 0:
+        return x.clone()
+    x_c = x.contiguous()
+    orig_shape = x_c.shape
+    num_blocks = x_c.numel() // 16
+    assert num_blocks * 16 == x_c.numel(), "Last dim must be divisible by 16"
+    out = torch.empty_like(x_c)
+    block_b = 64
+    kernel = _get_tsuki_fq_comp_kv_kernel()
+    kernel[((num_blocks + block_b - 1) // block_b,)](
+        x_c, out, num_blocks, BLOCK_B=block_b, num_warps=4
+    )
+    return out.view(orig_shape)

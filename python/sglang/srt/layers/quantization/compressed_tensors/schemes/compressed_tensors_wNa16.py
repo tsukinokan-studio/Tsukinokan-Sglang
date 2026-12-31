@@ -1,5 +1,7 @@
 # Adapted from https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/layers/quantization/compressed_tensors
 # SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
@@ -93,17 +95,30 @@ def _tsuki_convert_packing_to_exllama(packed: torch.Tensor) -> torch.Tensor:
     a one-time load-time conversion; the kernel then streams the words with no
     per-call repack.
     """
+    from sglang.srt.model_loader.rust_loader import rust_repack_ct_to_sm70_exllama
+
+    rust_out = rust_repack_ct_to_sm70_exllama(packed)
+    if rust_out is not None:
+        return rust_out
+
     tsuki_shifts = torch.tensor(
         [0, 4, 8, 12, 16, 20, 24, 28], dtype=torch.int32, device=packed.device
     )
-    tsuki_nibbles = (packed.unsqueeze(-1) >> tsuki_shifts) & 0xF
     tsuki_perm = torch.tensor(
         [0, 2, 4, 6, 1, 3, 5, 7], dtype=torch.long, device=packed.device
     )
-    tsuki_out_nibbles = tsuki_nibbles[..., tsuki_perm]
-    return (tsuki_out_nibbles << tsuki_shifts.unsqueeze(0)).sum(
-        dim=-1, dtype=torch.int32
-    )
+    # Chunk along rows to cap temporary VRAM at ~16 MB on 16GB V100.
+    rows = packed.shape[0]
+    row_chunk = max(1, (2 * 1024 * 1024) // max(1, packed.shape[1] * 8))
+    out = torch.empty_like(packed, memory_format=torch.contiguous_format)
+    for r0 in range(0, rows, row_chunk):
+        r1 = min(rows, r0 + row_chunk)
+        tsuki_nibbles = (packed[r0:r1].unsqueeze(-1) >> tsuki_shifts) & 0xF
+        tsuki_out_nibbles = tsuki_nibbles[..., tsuki_perm]
+        out[r0:r1] = (tsuki_out_nibbles << tsuki_shifts.unsqueeze(0)).sum(
+            dim=-1, dtype=torch.int32
+        )
+    return out
 
 
 def _check_marlin_supports_padded_shape(
@@ -141,6 +156,9 @@ def _pad_marlin_n(t: torch.Tensor, size_n: int) -> torch.Tensor:
         (*t.shape[:-1], size_n - t.shape[-1]), dtype=t.dtype, device=t.device
     )
     return torch.cat((t, pad), dim=-1)
+
+
+_tsuki_sm70_marlin_gemm_fn = None
 
 
 class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
@@ -348,35 +366,50 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
         order to the ExLlama order the kernel reads, keep the FP16 group scales,
         and store no Marlin workspace.
         """
-        if not self.symmetric:
-            raise NotImplementedError(
-                "compressed-tensors W4A16 on SM70 (tsuki standalone kernel) "
-                "supports symmetric 4-bit quantization only; this checkpoint "
-                "carries a weight zero-point."
-            )
         tsuki_weight = layer.weight_packed.data
         if tsuki_weight.dtype is not torch.int32:
             raise RuntimeError(
                 "The tsuki SM70 W4A16 fast path expects int32 packed weights."
             )
-        layer.weight_packed.data = _tsuki_convert_packing_to_exllama(
-            tsuki_weight
-        ).contiguous()
         tsuki_scales = layer.weight_scale.data
         if tsuki_scales.dtype is not torch.float16:
             raise RuntimeError(
                 "The tsuki SM70 W4A16 fast path expects FP16 group scales; "
                 f"got {tsuki_scales.dtype}."
             )
+        if not self.symmetric:
+            tsuki_zp = layer.weight_zero_point.data
+            if tsuki_zp.dtype is not torch.int32:
+                raise RuntimeError(
+                    "The tsuki SM70 asymmetric W4A16 fast path expects int32 "
+                    f"weight_zero_point; got {tsuki_zp.dtype}."
+                )
+            n_out = c.partition_weight_shape[1]
+            if tsuki_zp.shape[0] != (n_out + 7) // 8:
+                raise NotImplementedError(
+                    "compressed-tensors asymmetric W4A16 on SM70 requires "
+                    f"weight_zero_point rows == ceil(N/8)={(n_out + 7) // 8}, "
+                    f"got {tsuki_zp.shape[0]}."
+                )
+            layer.weight_zero_point.data = tsuki_zp.contiguous()
+        layer.weight_packed.data = _tsuki_convert_packing_to_exllama(
+            tsuki_weight
+        ).contiguous()
+        layer.weight_scale.data = tsuki_scales.contiguous()
         layer._tsuki_sm70_w4a16 = True
 
     def _apply_w4a16_tsuki_sm70(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor]
     ) -> torch.Tensor:
         """SM70 fast path: dense W4A16 via the standalone tsuki kernel."""
-        from sglang.kernels.ops.quantization.tsuki_sm70_marlin_gemm import (
-            tsuki_sm70_marlin_gemm,
-        )
+        global _tsuki_sm70_marlin_gemm_fn
+        if _tsuki_sm70_marlin_gemm_fn is None:
+            from sglang.kernels.ops.quantization.tsuki_sm70_marlin_gemm import (
+                tsuki_sm70_marlin_gemm,
+            )
+
+            _tsuki_sm70_marlin_gemm_fn = tsuki_sm70_marlin_gemm
+        tsuki_sm70_marlin_gemm = _tsuki_sm70_marlin_gemm_fn
 
         c = self.kernel_config
         tsuki_x = x.reshape(-1, x.shape[-1])
@@ -395,8 +428,9 @@ class CompressedTensorsWNA16(CompressedTensorsLinearScheme):
             qweight=layer.weight_packed.data,
             scales=layer.weight_scale.data,
             group_size=tsuki_group_size,
-            qzeros=None,
-            zp_bias=8,
+            qzeros=None if self.symmetric else layer.weight_zero_point.data,
+            zp_bias=8 if self.symmetric else 0,
+            qzeros_add1=False,
         )
         if tsuki_out.shape != (tsuki_x.shape[0], c.partition_weight_shape[1]):
             raise RuntimeError(

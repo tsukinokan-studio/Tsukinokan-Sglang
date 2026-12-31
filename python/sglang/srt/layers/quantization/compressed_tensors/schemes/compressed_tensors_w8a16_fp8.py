@@ -40,6 +40,13 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsLinearScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
+        if not _is_cpu and torch.cuda.is_available():
+            from sglang.kernels.ops.quantization.tsuki_sm70_fp8_w8a16 import (
+                tsuki_sm70_fp8_w8a16_available,
+            )
+
+            if tsuki_sm70_fp8_w8a16_available():
+                return 70
         # ampere and up
         return 80
 
@@ -92,6 +99,23 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsLinearScheme):
             _amx_process_weight_after_loading(layer, ["weight"])
             return
 
+        if not _is_cpu:
+            from sglang.kernels.ops.quantization.tsuki_sm70_fp8_w8a16 import (
+                tsuki_sm70_fp8_w8a16_available,
+            )
+
+            if tsuki_sm70_fp8_w8a16_available():
+                layer.weight = torch.nn.Parameter(
+                    layer.weight.data.contiguous(), requires_grad=False
+                )
+                layer.weight_scale = torch.nn.Parameter(
+                    layer.weight_scale.data.to(torch.float32).contiguous(),
+                    requires_grad=False,
+                )
+                layer._tsuki_sm70_fp8_w8a16 = True
+                return
+
+        layer._tsuki_sm70_fp8_w8a16 = False
         # Weights must be transposed for marlin
         layer.weight = torch.nn.Parameter(layer.weight.t(), requires_grad=False)
         prepare_fp8_layer_for_marlin(layer, size_k_first=True)
@@ -187,6 +211,18 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsLinearScheme):
                 use_intel_amx_backend(layer),  # is_vnni
             )
             return output.reshape(*batch_shape, output.shape[-1])
+        if getattr(layer, "_tsuki_sm70_fp8_w8a16", False):
+            from sglang.kernels.ops.quantization.tsuki_sm70_fp8_w8a16 import (
+                tsuki_sm70_fp8_w8a16_linear,
+            )
+
+            return tsuki_sm70_fp8_w8a16_linear(
+                x,
+                layer.weight,
+                layer.weight_scale,
+                bias=bias,
+                block_size=None,
+            )
         return apply_fp8_marlin_linear(
             input=x,
             weight=layer.weight,

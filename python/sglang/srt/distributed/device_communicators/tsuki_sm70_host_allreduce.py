@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Tsukinokan Studio (https://tsukinokan-sglang.tsukinokan.com/)
 # Author: Tsukinokan <213638032+Tsukinokan@users.noreply.github.com>
+# Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE at repo root).
 """Pinned-host-memory FP16 AllReduce for PCIe-only SM70 (Tesla V100) groups.
 
 Target file: python/sglang/srt/distributed/device_communicators/tsuki_sm70_host_allreduce.py

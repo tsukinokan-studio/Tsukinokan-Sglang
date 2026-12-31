@@ -24,7 +24,8 @@ use crate::message::config::RuntimeConfig;
 use crate::message::detok::DetokMsg;
 
 use super::threads::{
-    ThreadPanics, frontend_cpu_set, join_all_with_timeout, pin_current, spawn_pool,
+    ThreadPanics, detect_effective_cpus, frontend_cpu_set, join_all_with_timeout, pin_current,
+    resolve_worker_counts, spawn_pool,
 };
 use crate::tokenizer_manager::channel::{
     FromSchedulerRx, FromSchedulerTx, ToSchedulerRx, ToSchedulerTx, from_scheduler, to_scheduler,
@@ -129,6 +130,19 @@ impl Runtime {
     /// The crash dump's requests (`None` without `--crash-dump-folder`).
     pub fn crash_dump_snapshot(&self) -> Option<Vec<u8>> {
         self.core.crash_dump_snapshot()
+    }
+
+    /// Block until a request dump is due, or until the runtime shuts down and
+    /// none is left to write (`None`).
+    pub(crate) fn wait_request_dump(&self) -> Option<crate::api_server::core::RequestDump> {
+        let waiting = self.core.waiting_request_dumps()?;
+        if let Ok(dump) = waiting.try_recv() {
+            return Some(dump);
+        }
+        flume::Selector::new()
+            .recv(waiting, |dump| dump.ok())
+            .recv(&self.shutdown_rx, |_| None)
+            .wait()
     }
 
     /// Build the family context from `spec` and spawn `workers`
@@ -414,6 +428,24 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         Some(fatal_failure_tx.clone()),
     ));
     let cpus = frontend_cpu_set(&cfg);
+    // Modified by Tsukinokan Studio (2026): opt-in cgroup-aware worker sizing.
+    let workers = resolve_worker_counts(
+        &cfg.server_args,
+        cfg.rust_server_args.http_api_worker_num,
+        cpus.as_ref().map(|set| set.count() as usize),
+        detect_effective_cpus(),
+    );
+    if cfg.server_args.tsukinokan_sglang_rust_server_auto_workers
+        || cfg.server_args.tsukinokan_sglang_rust_server_http_workers > 0
+    {
+        tracing::info!(
+            http_workers = workers.http_api_worker_num,
+            tokenizer_workers = workers.tokenizer_worker_num,
+            detokenizer_workers = workers.detokenizer_worker_num,
+            auto = cfg.server_args.tsukinokan_sglang_rust_server_auto_workers,
+            "configured Rust frontend worker pools"
+        );
+    }
     // Validated before anything is spawned, so a bad bucket list fails startup
     // cleanly.
     let metrics = match &cfg.server_args.metrics {
@@ -445,7 +477,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         cfg.server_args
             .mm_queue_capacity_or(cfg.rust_server_args.stage_channel_cap),
     );
-    let detokenizer_worker_num = cfg.server_args.detokenizer_worker_num;
+    let detokenizer_worker_num = workers.detokenizer_worker_num;
     let mut detokenizer_tx = Vec::with_capacity(detokenizer_worker_num);
     let mut detokenizer_rx = Vec::with_capacity(detokenizer_worker_num);
     for _ in 0..detokenizer_worker_num {
@@ -522,6 +554,28 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         ),
         None => None,
     };
+    let tls_listener = match (cfg.rust_server_args.tls_addr, &cfg.server_args.tls) {
+        (Some(addr), Some(tls)) => {
+            let extractor = cfg
+                .client_identity_extractor
+                .clone()
+                .unwrap_or_else(|| Arc::new(api_server::http::tls::UriSanIdentities));
+            let config = api_server::http::tls::server_config(
+                tls,
+                cfg.server_args.http2.is_some(),
+                extractor,
+            )?;
+            let listener = bind_tcp_listener(addr)
+                .map_err(|e| format!("binding TLS listener on {addr} failed: {e}"))?;
+            Some((listener, config))
+        }
+        (None, None) => None,
+        (addr, _) => {
+            return Err(format!(
+                "the TLS listener address ({addr:?}) and server_args.tls disagree"
+            ));
+        }
+    };
 
     // --- Detokenizer shards (pinned, CPU bound) ---
     {
@@ -551,7 +605,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         spawn_pool(
             tokenizer::TOKENIZER_POOL,
             cpus,
-            cfg.server_args.tokenizer_worker_num,
+            workers.tokenizer_worker_num,
             &panics,
             &mut threads,
             |_i| {
@@ -644,7 +698,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             metadata: crate::api_server::handlers::CoreMetadata::from(cfg.server_args.as_ref())
                 .with_server_info_state_keys(cfg.server_info_state_keys.clone()),
             metrics,
-            request_log: crate::api_server::core::RequestLog::from_server_args(&cfg.server_args)?,
+            request_log: Some(
+                crate::api_server::core::RequestLogControl::from_server_args(&cfg.server_args)?,
+            ),
             generate_validator: cfg.generate_validator.clone(),
             abort_hook: cfg.abort_hook.clone(),
         },
@@ -659,7 +715,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     // Built here, so the MM pool can run offload futures on it; its worker
     // and blocking threads pin on start.
     let api_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(cfg.rust_server_args.http_api_worker_num)
+        .worker_threads(workers.http_api_worker_num)
         .enable_all()
         .on_thread_start(move || pin_current(cpus.as_ref()))
         .build()
@@ -690,7 +746,13 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 cfg.server_args.clone(),
                 hicache_manager.clone(),
             );
-            (listener, service)
+            let node_peer_ranks = listener.local_addr().ok().and_then(|addr| {
+                api_server::grpc::health::node_peer_ranks(
+                    &cfg.server_args.deployment_info,
+                    addr.port(),
+                )
+            });
+            (listener, service, node_peer_ranks)
         });
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
@@ -701,6 +763,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 rt.block_on(async move {
                     let http = api_server::http::app::serve(
                         http_listener,
+                        tls_listener,
                         core.clone(),
                         cfg.server_args.clone(),
                         cfg.rust_server_args.metrics_listener,
@@ -713,7 +776,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         hicache_manager,
                         tokenizer.clone(),
                     );
-                    if let Some((listener, service)) = grpc_server {
+                    if let Some((listener, service, node_peer_ranks)) = grpc_server {
                         let kv_event_relay = cfg
                             .server_args
                             .deployment_info
@@ -727,6 +790,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                             api_server::grpc::app::serve(
                                 listener,
                                 service,
+                                node_peer_ranks,
                                 kv_event_relay,
                                 core,
                                 shutdown_rx
@@ -759,7 +823,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 if core_for_close.is_draining() {
                     // The scheduler stops at once rather than at its next idle
                     // wake-up, and the launching process learns the drain ended.
-                    let _ = waker.send(());
+                    waker.wake();
                     if let Some(name) = drain_notify.get() {
                         notify_drained(name);
                     }
@@ -831,6 +895,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         }
     }
 
@@ -1428,6 +1493,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         // Bind is synchronous in `start`, so the port is already accepting.
         let rt = start(cfg, None).expect("start runtime");
@@ -1581,6 +1647,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1765,6 +1832,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -2490,6 +2558,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let err = match start(cfg, None) {
             Ok(_) => panic!("bind conflict must fail startup, got Ok"),
@@ -2901,6 +2970,7 @@ mod tests {
             vec![crate::message::config::RustServerEndpoint {
                 dp_rank: 0,
                 endpoint: format!("http://{http_addr}"),
+                tls_endpoint: None,
                 peer_token: Some("own-token".into()),
             }];
         let cfg = RuntimeConfig {

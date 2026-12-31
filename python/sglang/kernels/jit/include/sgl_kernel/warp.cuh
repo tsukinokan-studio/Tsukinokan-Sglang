@@ -36,6 +36,7 @@ using ::sglang::device::get_lane_id;
 // cuda::ptx has no elect_sync in CUDA 13.0. Use this to gate a single-thread
 // TMA issue instead of a lane-index predicate.
 SGL_DEVICE bool elect_one_lane() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
   uint32_t pred;
   asm volatile(
       "{\n"
@@ -46,6 +47,9 @@ SGL_DEVICE bool elect_one_lane() {
       "}\n"
       : "=r"(pred));
   return pred != 0;
+#else
+  return get_lane_id() == 0;
+#endif
 }
 
 /**

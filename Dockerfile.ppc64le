@@ -1,0 +1,144 @@
+# syntax=docker/dockerfile:1
+# =====================================================================
+# Tsukinokan-Sglang v100-ppc64le (IBM POWER9 AC922 + Tesla V100 SM70)
+# Target: linux/ppc64le, CUDA 12.4, Python 3.11 (cp311)
+#
+# Strategy to stay well under GitHub Actions' 6h per-job limit under QEMU:
+# 1. PyTorch & Triton: use prebuilt community ppc64le CUDA 12.4 wheels
+#    (`RomanMoz/power-torch-cuda124` & `power-triton-cuda124`, cp311).
+# 2. Heavy C/C++/scientific deps missing from PyPI ppc64le: install via
+#    conda-forge (`micromamba`, `linux-ppc64le`) prebuilt binaries first.
+# 3. Remaining pure-Python + small PyPI wheels install via pip normally.
+# 4. AC922 V100 SXM2 has native NVLink 2.0: keep `host_ar` disabled and
+#    let NCCL handle TP AllReduce.
+#
+# Note: NVIDIA deprecated official `nvidia/cuda-ppc64le` images before 12.4,
+# so we start from `ubuntu:22.04` (ppc64le) and install CUDA 12.4 via
+# `CUDA_RUNFILE_URL` when supplied (or expect it preinstalled at CUDA_HOME).
+# =====================================================================
+
+ARG BASE_OS_IMAGE=ubuntu:22.04
+FROM ${BASE_OS_IMAGE}
+
+ARG TSUKINOKAN_BUILD_COMMIT=unknown
+ARG PYTHON_VERSION=3.11
+ARG CUDA_HOME=/usr/local/cuda-12.4
+ARG CUDA_RUNFILE_URL=""
+ARG POWER_TORCH_WHEEL_URL="https://github.com/RomanMoz/power-torch-cuda124/releases/download/v2.12.0a1/power_torch_cuda124-2.12.0a1-cp311-cp311-linux_ppc64le.whl"
+ARG POWER_TRITON_WHEEL_URL="https://github.com/RomanMoz/power-triton-cuda124/releases/download/v1.0.1/power_triton_cuda124-3.6.0-cp311-cp311-linux_ppc64le.whl"
+ARG INSTALL_RUST=1
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=${CUDA_HOME} \
+    MAMBA_ROOT_PREFIX=/opt/conda \
+    VIRTUAL_ENV=/opt/sglang \
+    PATH="/opt/sglang/bin:${CUDA_HOME}/bin:/root/.cargo/bin:${PATH}" \
+    LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}" \
+    SGLANG_BUILD_COMMIT=${TSUKINOKAN_BUILD_COMMIT} \
+    SGLANG_BUILD_RUST_EXTS=none \
+    SGLANG_IMAGE_TAG="v100-ppc64le"
+
+LABEL org.opencontainers.image.source="https://github.com/tsukinokan-studio/Tsukinokan-Sglang" \
+      org.opencontainers.image.description="Tsukinokan-Sglang v100-ppc64le: IBM POWER9 AC922 + Tesla V100 (SM70) on CUDA 12.4 + Python 3.11." \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.url="https://tsukinokan.com/"
+
+# --- System dependencies + compilers ---
+RUN --mount=type=cache,target=/var/cache/apt,id=v100-ppc64le-apt \
+    apt-get update \
+    && apt-get install -y --no-install-recommends \
+       build-essential cmake ninja-build pkg-config git curl wget ca-certificates bzip2 \
+       clang llvm-dev libffi-dev libssl-dev libzmq3-dev zlib1g-dev libjpeg-dev \
+       protobuf-compiler libprotobuf-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# --- Optional Rust toolchain (for any source-built Rust deps like tiktoken/llguidance) ---
+RUN if [ "${INSTALL_RUST}" = "1" ]; then \
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal \
+      && rustc --version && cargo --version; \
+    fi
+
+# --- CUDA 12.4 toolkit (ppc64le) ---
+RUN set -eu; \
+    if [ -n "${CUDA_RUNFILE_URL}" ]; then \
+      curl -fsSL "${CUDA_RUNFILE_URL}" -o /tmp/cuda_12.4_ppc64le.run; \
+      sh /tmp/cuda_12.4_ppc64le.run --silent --toolkit --installpath="${CUDA_HOME}"; \
+      rm -f /tmp/cuda_12.4_ppc64le.run; \
+    elif [ ! -x "${CUDA_HOME}/bin/nvcc" ]; then \
+      echo "WARN: CUDA_RUNFILE_URL not set and ${CUDA_HOME}/bin/nvcc missing; install CUDA 12.4 in base image or pass CUDA_RUNFILE_URL"; \
+    fi
+
+# --- Micromamba (linux-ppc64le) + Python 3.11 + prebuilt conda-forge heavy deps ---
+RUN set -eu; \
+    curl -fsSL "https://micro.mamba.pm/api/micromamba/linux-ppc64le/latest" \
+      | tar -xvj -C /usr/local/bin --strip-components=1 bin/micromamba; \
+    micromamba create -y -p /opt/sglang -c conda-forge \
+      "python=${PYTHON_VERSION}" \
+      pip setuptools wheel "setuptools-scm>=8" ninja cmake \
+      "numpy>=2,<3" scipy pillow psutil pyzmq msgspec grpcio uvloop sentencepiece numba llvmlite; \
+    micromamba clean --all -y; \
+    /opt/sglang/bin/python -VV
+
+# --- Prebuilt community PyTorch 2.12.0a1 + Triton 3.6.0 (ppc64le CUDA 12.4 cp311) ---
+RUN set -eu; \
+    /opt/sglang/bin/python -m pip install --no-cache-dir --no-deps \
+      "${POWER_TORCH_WHEEL_URL}" \
+      "${POWER_TRITON_WHEEL_URL}"; \
+    /opt/sglang/bin/python -c "import torch, triton; print('torch:', torch.__version__, 'triton:', triton.__version__)"
+
+# --- Install sglang from the v100 source tree (strip CUDA-13 / Hopper-only / optional deps) ---
+COPY LICENSE NOTICE /usr/share/doc/tsukinokan-sglang/
+COPY python/ /tmp/sglang_src/
+RUN set -eu; \
+    /opt/sglang/bin/python -m pip freeze \
+      | grep -E '^(torch|torchvision|torchaudio|triton|numpy|scipy|pillow|psutil|pyzmq|msgspec|grpcio|uvloop|sentencepiece|numba|llvmlite)==' \
+      > /tmp/v100_ppc64le_constraints.txt; \
+    cat /tmp/v100_ppc64le_constraints.txt; \
+    sed -i \
+      -e '/cuda-python>=13\.0/d' \
+      -e '/flashinfer_python\[cu13\]/d' \
+      -e '/humming-kernels\[cu13\]/d' \
+      -e '/nvidia-cutlass-dsl\[cu13\]/d' \
+      -e '/nvshmem4py-cu13/d' \
+      -e '/"torch==/d' \
+      -e '/"torchaudio==/d' \
+      -e '/"torchvision==/d' \
+      -e '/"torchcodec==/d' \
+      -e '/"sgl-fa3==/d' \
+      -e '/"sgl-flash-mla==/d' \
+      -e '/"sgl-deep-ep==/d' \
+      -e '/"sgl-deep-gemm==/d' \
+      -e '/"sglang-kernel==/d' \
+      -e '/"av==/d' \
+      -e '/"decord2==/d' \
+      -e '/"py-spy==/d' \
+      -e '/"tilelang==/d' \
+      -e '/"sgl-deepseek-recipe==/d' \
+      -e '/"tml-renderers==/d' \
+      /tmp/sglang_src/pyproject.toml; \
+    SGLANG_BUILD_RUST_EXTS=none \
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.7.post70 \
+      /opt/sglang/bin/python -m pip install --no-build-isolation \
+        -c /tmp/v100_ppc64le_constraints.txt \
+        --extra-index-url https://pypi.org/simple \
+        /tmp/sglang_src; \
+    rm -rf /tmp/sglang_src /tmp/v100_ppc64le_constraints.txt
+
+# --- Verify SM70 arch list + no CUDA-13 sonames (check nvcc 12.4 when installed) ---
+RUN set -eu; \
+    if [ -x "${CUDA_HOME}/bin/nvcc" ]; then \
+      "${CUDA_HOME}/bin/nvcc" --version; \
+      "${CUDA_HOME}/bin/nvcc" --version | grep -q "release 12.4" || { echo "ERROR: expected nvcc CUDA 12.4"; exit 1; }; \
+    fi; \
+    /opt/sglang/bin/python -c "import torch; a = torch.cuda.get_arch_list(); print('torch arch list:', a); assert 'sm_70' in a, 'sm_70 missing: ' + str(a)"; \
+    if find /opt/sglang/lib -type f \( -name '*.so' -o -name '*.so.*' \) \
+         -exec readelf -d {} + 2>/dev/null \
+       | grep -E '\.so\.13\]|\[libcufft\.so\.12\]'; then \
+      echo "ERROR: CUDA 13 soname dependency found"; exit 1; \
+    fi; \
+    echo "ppc64le SM70 gate passed"
+
+WORKDIR /sgl-workspace
+COPY scripts/preflight_check.py /usr/local/bin/tsukinokan-preflight
+RUN chmod +x /usr/local/bin/tsukinokan-preflight

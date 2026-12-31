@@ -74,7 +74,7 @@ jobs:
           export SETUPTOOLS_SCM_PRETEND_VERSION="${{ steps.meta.outputs.pkg_ver }}"
           mkdir -p dist_whl
           python -m pip wheel --no-build-isolation --no-deps --wheel-dir dist_whl python/
-          ls -lh dist_whl/sglang-*.whl
+          python scripts/check_tsukinokan_attribution.py dist_whl/sglang-*.whl
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

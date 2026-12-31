@@ -32,6 +32,12 @@ def radix_topk(
         return _flashinfer_top_k(
             scores.contiguous(), k, sorted=sorted, deterministic=True
         )
+    if scores.is_cuda and 1 <= k <= 64 and scores.ndim == 2 and scores.shape[1] >= 2048:
+        from sglang.kernels.ops.sampling.tsuki_sm70_topk import tsuki_sm70_radix_topk
+
+        res = tsuki_sm70_radix_topk(scores, k)
+        if res is not None:
+            return res
     return torch.topk(scores, k, dim=-1, sorted=sorted)
 
 

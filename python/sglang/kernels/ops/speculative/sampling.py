@@ -1,13 +1,21 @@
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 from __future__ import annotations
 
 import importlib.util
 import math
 from typing import TYPE_CHECKING
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 
-_HAS_FLASHINFER = importlib.util.find_spec("flashinfer") is not None
+_cuda_arch = current_arch().cuda
+_HAS_FLASHINFER = (
+    importlib.util.find_spec("flashinfer") is not None
+    and _cuda_arch is not None
+    and _cuda_arch.is_sm_at_least(7, 5)
+)
 
 if TYPE_CHECKING:
     import torch

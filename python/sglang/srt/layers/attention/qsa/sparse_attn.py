@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
 from typing import Optional
@@ -8,6 +10,13 @@ import triton.language as tl
 
 from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
+)
+# Modified by Tsukinokan Studio (2026): reuse shared < SM89 FP8 E4M3FN bitwise helper.
+from sglang.kernels.ops.quantization.fp8_e4m3fn_sw import (
+    decode_fp8_e4m3fn as _decode_fp8_e4m3fn,
+)
+from sglang.kernels.ops.quantization.fp8_e4m3fn_sw import (
+    needs_sw_fp8_e4m3 as _needs_sw_fp8_e4m3,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
@@ -26,34 +35,14 @@ _L20_CONFIGS = [
 ]
 
 
-def _needs_sw_fp8_e4m3(t: torch.Tensor) -> bool:
-    """Return True on pre-Ada GPUs (< SM89) where Triton lacks native fp8e4nv."""
-    if t.dtype != torch.float8_e4m3fn or not t.is_cuda:
-        return False
-    major, minor = torch.cuda.get_device_capability(t.device)
-    return (major, minor) < (8, 9)
-
-
-@triton.jit
-def _decode_fp8_e4m3fn(raw_u8):
-    """Exact IEEE 754 FP8 E4M3FN -> fp32 bitcast decode (< SM89 without fp8e4nv)."""
-    raw = raw_u8.to(tl.int32)
-    sign = (raw >> 7) & 1
-    exp = (raw >> 3) & 0xF
-    mant = raw & 0x7
-    sub_abs = mant.to(tl.float32) * (1.0 / 512.0)
-    sub_val = tl.where(sign != 0, -sub_abs, sub_abs)
-    norm_bits = (sign << 31) | ((exp + 120) << 23) | (mant << 20)
-    norm_val = norm_bits.to(tl.float32, bitcast=True)
-    val = tl.where(exp == 0, sub_val, norm_val)
-    return tl.where((exp == 15) & (mant == 7), float("nan"), val)
+def _config_table():
+    return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
 
 
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
-    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
-    return next(cfg for limit, cfg in table if total_q <= limit)
+    return next(cfg for limit, cfg in _config_table() if total_q <= limit)
 
 
 @triton.jit
@@ -151,14 +140,15 @@ def _sparse_gqa_prefill(
             )
         scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.math.exp2(scores - next_max[:, None])
+        safe_next_max = tl.where(next_max > -float("inf"), next_max, 0.0)
+        alpha = tl.math.exp2(max_value - safe_next_max)
+        probabilities = tl.math.exp2(scores - safe_next_max[:, None])
         accumulator = tl.dot(
             probabilities.to(values.dtype), values, accumulator * alpha[:, None]
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
-    output = accumulator / normalizer[:, None]
+    output = accumulator / tl.where(normalizer > 0.0, normalizer, 1.0)[:, None]
     tl.store(
         out
         + query * so_m
@@ -270,7 +260,7 @@ def _sparse_gqa_chunk_prefill(
         k_start = tl.load(cu_k + batch).to(tl.int64)
     kv_len = tl.load(kv_lens + batch).to(tl.int64)
     visible = query_relative + kv_len - (q_end - q_start) + 1
-    row_topk = tl.minimum(topk, visible)
+    row_topk = tl.maximum(0, tl.minimum(topk, visible))
     row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
     offs_h = tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
@@ -329,14 +319,15 @@ def _sparse_gqa_chunk_prefill(
             values = values.to(q_values.dtype)
         scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
-        alpha = tl.math.exp2(max_value - next_max)
-        probabilities = tl.math.exp2(scores - next_max[:, None])
+        safe_next_max = tl.where(next_max > -float("inf"), next_max, 0.0)
+        alpha = tl.math.exp2(max_value - safe_next_max)
+        probabilities = tl.math.exp2(scores - safe_next_max[:, None])
         accumulator = tl.dot(
             probabilities.to(values.dtype), values, accumulator * alpha[:, None]
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
-    output = accumulator / normalizer[:, None]
+    output = accumulator / tl.where(normalizer > 0.0, normalizer, 1.0)[:, None]
     tl.store(
         out
         + query * so_m
@@ -453,13 +444,14 @@ def pack_qsa_prefill_kv(
         assert output_dtype is not None
         assert k_scales.is_contiguous() and v_scales.is_contiguous()
         dim *= 2
-    # SW fp8 decode produces fp32 values; store them in bf16 on SM80+, but
-    # pre-Ampere has no bf16, so the scratch follows the fp16 source keys.
-    out_dtype = output_dtype or (
-        torch.bfloat16
-        if fp8_sw and torch.cuda.get_device_capability(k.device)[0] >= 8
-        else k.dtype
-    )
+    # Keep software-decoded KV out of native FP8 stores on pre-Ada GPUs.
+    out_dtype = output_dtype or k.dtype
+    if output_dtype is None and fp8_sw:
+        out_dtype = (
+            torch.bfloat16
+            if torch.cuda.get_device_capability(k.device)[0] >= 8
+            else torch.float16
+        )
     packed_k = torch.empty((total_k, heads, dim), dtype=out_dtype, device=k.device)
     packed_v = torch.empty((total_k, heads, dim), dtype=out_dtype, device=v.device)
     batch_size = req_indices.numel()
@@ -640,6 +632,8 @@ def _sparse_gqa_decode_split(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     SPLIT_LEN: tl.constexpr,
+    K_FP8_SW: tl.constexpr,
+    V_FP8_SW: tl.constexpr,
 ):
     """One query row x one KV head group over one split of its selected tokens.
 
@@ -679,13 +673,19 @@ def _sparse_gqa_decode_split(
         keys = tl.load(
             k_base + slot[None, :] * sk_n + offs_d[:, None],
             mask=valid[None, :],
-            other=0.0,
-        ).to(q_values.dtype)
+            other=0,
+        )
         values = tl.load(
             v_base + slot[:, None] * sv_n + offs_d[None, :],
             mask=valid[:, None],
-            other=0.0,
-        ).to(q_values.dtype)
+            other=0,
+        )
+        if K_FP8_SW:
+            keys = _decode_fp8_e4m3fn(keys)
+        if V_FP8_SW:
+            values = _decode_fp8_e4m3fn(values)
+        keys = keys.to(q_values.dtype)
+        values = values.to(q_values.dtype)
         scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
         # A split can start with no visible token; keep exp2 away from -inf - -inf.
@@ -862,10 +862,12 @@ def sparse_gqa_decode_splitk_triton(
     part_lse = torch.empty(
         (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
     )
+    k_fp8_sw = _needs_sw_fp8_e4m3(k_cache)
+    v_fp8_sw = _needs_sw_fp8_e4m3(v_cache)
     _sparse_gqa_decode_split[(rows, num_kv_heads, num_splits)](
         q,
-        k_cache,
-        v_cache,
+        k_cache.view(torch.uint8) if k_fp8_sw else k_cache,
+        v_cache.view(torch.uint8) if v_fp8_sw else v_cache,
         req_to_token,
         row_req_pool_indices,
         indices,
@@ -892,6 +894,8 @@ def sparse_gqa_decode_splitk_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SPLIT_LEN=tiles_per_split * block_n,
+        K_FP8_SW=k_fp8_sw,
+        V_FP8_SW=v_fp8_sw,
         num_warps=4,
         num_stages=1,
     )
@@ -914,7 +918,8 @@ def sparse_gqa_decode_splitk_triton(
     return out
 
 
-@triton.jit
+# slot_rows and st_m vary per batch; do not recompile on them.
+@triton.jit(do_not_specialize=["slot_rows", "st_m"])
 def _resolve_prefill_slots(
     indices,
     slots,
@@ -1379,6 +1384,27 @@ def tsuki_luna_resolve_qsa_prefill_slots_int64(
         num_warps=4,
     )
     return tsuki_luna_slots
+
+
+def precompile_sparse_gqa_paged_prefill(
+    k_cache, v_cache, num_q_heads: int, head_dim: int, topk: int, q_dtype, offsets_dtype
+) -> None:
+    """Run every tile config of ``_get_best_config`` once, on rows that select nothing."""
+    device = k_cache.device
+    kv_lens = torch.zeros(1, dtype=torch.int32, device=device)
+    slot_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    for total_q in [1] + [limit + 1 for limit, _ in _config_table()[:-1]]:
+        sparse_gqa_paged_prefill_triton(
+            torch.zeros((total_q, num_q_heads, head_dim), dtype=q_dtype, device=device),
+            k_cache,
+            v_cache,
+            slot_table,
+            torch.full((total_q, topk), -1, dtype=torch.int32, device=device),
+            torch.tensor([0, total_q], dtype=offsets_dtype, device=device),
+            kv_lens,
+            1.0,
+            max_q=total_q,
+        )
 
 
 @triton.jit

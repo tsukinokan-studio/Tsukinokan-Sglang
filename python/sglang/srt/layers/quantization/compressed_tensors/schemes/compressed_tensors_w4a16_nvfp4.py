@@ -133,6 +133,13 @@ class CompressedTensorsW4A16Fp4(CompressedTensorsLinearScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
+        # SM70 (Tesla V100): standalone tsuki NVFP4A16 kernel replaces Marlin.
+        from sglang.srt.layers.quantization.marlin_utils import (
+            tsuki_sm70_marlin_gemm_available,
+        )
+
+        if tsuki_sm70_marlin_gemm_available():
+            return 70
         # FP4 Marlin is a weight-only kernel and needs no FP4 tensor cores.
         return 80
 
@@ -243,6 +250,28 @@ class CompressedTensorsW4A16Fp4(CompressedTensorsLinearScheme):
         copy_or_rebind_param(layer, "weight", layer.weight_packed.data)
         del layer.weight_packed
 
+        from sglang.srt.layers.quantization.marlin_utils import (
+            _tsuki_sm70_capability,
+            tsuki_sm70_marlin_gemm_available,
+        )
+
+        if _tsuki_sm70_capability() and tsuki_sm70_marlin_gemm_available():
+            # Keep the inverted FP32 global scale (1 / checkpoint divisor).
+            copy_or_rebind_param(
+                layer, "weight", layer.weight.data.contiguous()
+            )
+            copy_or_rebind_param(
+                layer, "weight_scale", layer.weight_scale.data.contiguous()
+            )
+            copy_or_rebind_param(
+                layer, "weight_global_scale", weight_scale_2.reshape(1).contiguous()
+            )
+            layer.workspace = None
+            layer._tsuki_sm70_nvfp4 = True
+            layer.use_flashinfer_bf16_fp4 = False
+            return
+
+        layer._tsuki_sm70_nvfp4 = False
         prepare_nvfp4_layer_for_marlin(layer)
 
     def apply_weights(
@@ -265,6 +294,31 @@ class CompressedTensorsW4A16Fp4(CompressedTensorsLinearScheme):
             if bias is not None:
                 out = out + bias
             return out.view(*x.shape[:-1], layer.output_size_per_partition)
+
+        if getattr(layer, "_tsuki_sm70_nvfp4", False):
+            from sglang.kernels.ops.quantization.tsuki_sm70_marlin_gemm import (
+                tsuki_sm70_marlin_nvfp4_gemm,
+            )
+
+            tsuki_x = x.reshape(-1, x.shape[-1])
+            if not tsuki_x.is_contiguous():
+                tsuki_x = tsuki_x.contiguous()
+            if tsuki_x.dtype is not torch.float16:
+                raise RuntimeError(
+                    "compressed-tensors NVFP4 on SM70 requires FP16 activations "
+                    "(V100 has no BF16 tensor cores)."
+                )
+            out = tsuki_sm70_marlin_nvfp4_gemm(
+                a=tsuki_x,
+                qweight=layer.weight.view(torch.int32),
+                scales_fp8=layer.weight_scale,
+                global_scale=layer.weight_global_scale,
+                group_size=self.group_size,
+            )
+            out = out.reshape(*x.shape[:-1], out.shape[-1])
+            if bias is not None:
+                out = out + bias
+            return out
 
         return apply_fp4_marlin_linear(
             input=x,

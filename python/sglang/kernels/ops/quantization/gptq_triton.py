@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vLLM
 # vllm/model_executor/kernels/linear/mixed_precision/rdna_hybrid_w4a16.py.
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 """Triton W4A16 kernels for GPTQ checkpoints on ROCm.
 
 GPTQ checkpoints pack weights along K as [K/8, N]. They are repacked once at
@@ -585,6 +587,30 @@ def gptq_w4a16_skinny_gemm(
     # takes the split-K and SM70 dequant+cuBLAS paths; ROCm keeps its tuned tiles.
     is_cuda = input.device.type == "cuda" and torch.version.hip is None
     is_sm70 = _is_sm70_cuda(input.device)
+
+    # Measured on V100 SM70 (N=4096/14336, K=4096): tsuki_sm70_marlin_gemm beats
+    # sm70_w4a16_exllama_gemv at M=1..8 (1.2x-3.6x), beats exllama_matmul at
+    # M=16..64 (1.7x-3.7x with -32/-112 MB temp VRAM), and matches within <1%
+    # for M>=128; keep sm70_w4a16_cuda below as fallback.
+    if is_cuda and is_sm70 and m >= 1 and k >= 512 and input.dtype == torch.float16:
+        from sglang.kernels.ops.quantization.tsuki_sm70_marlin_gemm import (
+            can_use_tsuki_sm70_marlin,
+            tsuki_sm70_marlin_gemm,
+        )
+
+        if can_use_tsuki_sm70_marlin(
+            input, qweight, scales, effective_group_size, qzeros
+        ):
+            # gptq_triton_kernels already normalized qzeros (no "+1" offset).
+            return tsuki_sm70_marlin_gemm(
+                input,
+                qweight,
+                scales,
+                group_size=effective_group_size,
+                qzeros=qzeros,
+                zp_bias=zp_bias,
+                qzeros_add1=False,
+            )
 
     if is_cuda and is_sm70 and 1 <= m <= 8 and k >= 512:
         from sglang.kernels.ops.quantization.sm70_w4a16_cuda import (

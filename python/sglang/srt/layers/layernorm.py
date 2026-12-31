@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 """Fused operators for normalization layers."""
 
 import logging
@@ -146,8 +148,12 @@ if _is_hip:
 # kernel launches per norm. Import is guarded: triton is absent on CPU-only
 # installs.
 try:
-    from sglang.kernels.ops.layernorm.triton_sm70_rmsnorm import triton_rmsnorm
+    from sglang.kernels.ops.layernorm.triton_sm70_rmsnorm import (
+        triton_layernorm,
+        triton_rmsnorm,
+    )
 except ImportError:
+    triton_layernorm = None
     triton_rmsnorm = None
 
 if _is_cuda:
@@ -1240,6 +1246,15 @@ class LayerNorm(BaseFusedOp):
         x: torch.Tensor,
     ) -> torch.Tensor:
         if _is_sm70_or_older():
+            if (
+                triton_layernorm is not None
+                and x.is_cuda
+                and x.shape[-1] != 0
+                and x.numel() != 0
+            ):
+                weight = self.weight if self.elementwise_affine else None
+                bias = self.bias if self.use_bias else None
+                return triton_layernorm(x, weight, bias, self.variance_epsilon)
             return self.forward_native(x)
         if (
             _flashinfer_layernorm_available
@@ -1657,6 +1672,19 @@ class Gemma3RMSNorm(BaseFusedOp):
 
     def forward_cuda(self, x, residual: Optional[torch.Tensor] = None):
         if _is_sm70_or_older():
+            if (
+                triton_rmsnorm is not None
+                and x.is_cuda
+                and x.shape[-1] != 0
+                and x.numel() != 0
+            ):
+                return triton_rmsnorm(
+                    x,
+                    self.weight.data,
+                    self.eps,
+                    residual=residual,
+                    weight_offset=1.0,
+                )
             return self.forward_native(x, residual)
         if residual is not None:
             # The decoder residual is token-major and contiguous. The fused
@@ -1800,6 +1828,18 @@ class Gemma4RMSNorm(BaseFusedOp):
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         if _is_sm70_or_older():
+            if (
+                triton_rmsnorm is not None
+                and x.is_cuda
+                and x.shape[-1] != 0
+                and x.numel() != 0
+            ):
+                return triton_rmsnorm(
+                    x,
+                    self.weight.data,
+                    self.eps,
+                    weight_offset=(self.scale_shift if self.with_scale else 0.0),
+                )
             return self.forward_native(x)
         if x.numel() == 0:
             return x

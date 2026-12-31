@@ -137,6 +137,49 @@ def test_hc_combine_3d_input():
     torch.testing.assert_close(out, expected, **_TOLERANCES[dtype])
 
 
+@pytest.mark.skipif(
+    torch.version.hip is not None
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (7, 0),
+    reason="Requires CUDA SM70",
+)
+@pytest.mark.parametrize("num_tokens", [8, 9, 20, 40, 64, 65])
+@pytest.mark.parametrize("alias_norm", [False, True])
+def test_sm70_hc_projection(num_tokens, alias_norm):
+    hc, hs = 4, 2048
+    y, r, norm, weight = _make_inputs(num_tokens, torch.float16, hc, hs)
+    # All branches read the same norm row. The fallback must finish the
+    # projection before writing the first branch if norm aliases the output.
+    out = norm if alias_norm else torch.empty_like(norm)
+    logits = F.linear(norm.float(), weight.float()).half().float()
+    gates = 2 * torch.sigmoid(logits / hc)
+    expected = r.float().view(-1, hc, hs) + gates[..., None] * y.float()[:, None, :]
+
+    result = hc_combine(y, r, norm, weight, hc, hs, out=out)
+    assert result.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(result, expected.flatten(1).half(), rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 9, 32, 33])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_hc_combine_hidden_2048(dtype, num_tokens):
+    inputs = _make_inputs(num_tokens, dtype, hs=2048)
+    expected = _reference_hc_combine(
+        *inputs, HC_COUNT, 2048, compute_dtype=torch.float64
+    ).to(dtype)
+    result = hc_combine(*inputs, HC_COUNT, 2048)
+    torch.testing.assert_close(result, expected, **_TOLERANCES[dtype])
+
+    out = torch.full_like(inputs[1], float("nan"))
+    actual = hc_combine(*inputs, HC_COUNT, 2048, out=out)
+    assert actual.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(actual, result, rtol=0, atol=0)
+
+    # Every gate needs the entire normalized row before any branch overwrites it.
+    aliased = hc_combine(*inputs, HC_COUNT, 2048, out=inputs[2])
+    torch.testing.assert_close(aliased, result, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     import sys
 

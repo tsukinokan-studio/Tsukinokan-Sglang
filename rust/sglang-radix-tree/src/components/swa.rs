@@ -386,6 +386,10 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         }
     }
 
+    fn sliding_window_size(&self) -> Option<usize> {
+        Some(self.sliding_window_size)
+    }
+
     fn create_match_validator(
         &self,
         _tree_core: &UnifiedTreeCore<K>,

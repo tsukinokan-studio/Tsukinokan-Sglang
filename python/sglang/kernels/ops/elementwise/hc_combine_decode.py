@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 """Separate HC gate preparation and combine, with optional next-branch norm.
 
 The decode specialization accepts four branches of 2560 BF16 values. Gate

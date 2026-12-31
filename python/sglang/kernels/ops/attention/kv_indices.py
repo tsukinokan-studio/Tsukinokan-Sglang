@@ -134,7 +134,11 @@ def create_flashinfer_kv_indices_triton(
             data = entry.to(tl.int64) * ENTRY_PAGE_SIZE + pos % ENTRY_PAGE_SIZE
         if token_mapping is not None:
             data = tl.load(token_mapping + data, mask=mask & (data >= 0), other=-1)
-        tl.store(kv_indices_ptr + kv_indices_offset + offset, data, mask=mask)
+        tl.store(
+            kv_indices_ptr + kv_indices_offset + offset,
+            data.to(kv_indices_ptr.dtype.element_ty),
+            mask=mask,
+        )
 
 
 @triton.jit

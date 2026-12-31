@@ -64,10 +64,22 @@ _MADV_RANDOM = 1
 _MADV_DONTNEED = 4
 _MADV_HUGEPAGE = 14
 _PAGE_SHIFT = 12
-# The huge-page table is used only with 64 KiB base pages (the hosts it was measured on),
-# where a PMD huge page is 512 MiB; the mapping starts aligned to it.
-_HUGEPAGE_BASE_PAGE = 64 << 10
-_HUGEPAGE_ALIGN = 512 << 20
+# Huge-page alignment by OS base page size:
+# - 64 KiB base pages (ARM64 Grace): 512 MiB PMD huge pages.
+# - 4 KiB base pages (x86_64 Xeon E5): 2 MiB THP huge pages (512x fewer PTEs
+#   on 20-48 GiB pinned FP8 PLE tables read over PCIe).
+_HUGEPAGE_ALIGN_BY_PAGE = {
+    64 << 10: 512 << 20,
+    4 << 10: 2 << 20,
+}
+
+
+def _hugepage_align_for_host() -> Optional[int]:
+    try:
+        page_size = os.sysconf("SC_PAGESIZE")
+    except (ValueError, OSError, AttributeError):
+        return None
+    return _HUGEPAGE_ALIGN_BY_PAGE.get(page_size)
 # Below this share of the table on huge pages the gather is translation-bound again.
 _MIN_HUGEPAGE_COVERAGE = 0.9
 # One MADV_DONTNEED call takes mmap_lock for its whole range; over the full
@@ -257,8 +269,9 @@ def allocate_ple_host_table(
         )
     if backend == "pinned":
         if torch.version.cuda is not None:
-            if os.sysconf("SC_PAGESIZE") == _HUGEPAGE_BASE_PAGE:
-                table = _pinned_hugepage_table(shape, dtype)
+            hugepage_align = _hugepage_align_for_host()
+            if hugepage_align is not None:
+                table = _pinned_hugepage_table(shape, dtype, align=hugepage_align)
                 if table is not None:
                     return table
             return _alloc_cuda_host_table(tuple(shape), dtype)
@@ -518,7 +531,7 @@ def _alloc_cuda_host_table(shape: tuple, dtype: torch.dtype) -> torch.Tensor:
 
 
 def _pinned_hugepage_table(
-    shape: Sequence[int], dtype: torch.dtype
+    shape: Sequence[int], dtype: torch.dtype, align: int = 512 << 20
 ) -> Optional[torch.Tensor]:
     """A page-locked, huge-page-backed host tensor of ``shape``/``dtype``; None (with a warning)
     when the mapping, the advice or the registration fails, so the caller takes cudaHostAlloc."""
@@ -530,11 +543,11 @@ def _pinned_hugepage_table(
     nbytes = numel * torch.empty(0, dtype=dtype).element_size()
     try:
         mapping = mmap.mmap(
-            -1, nbytes + _HUGEPAGE_ALIGN, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+            -1, nbytes + align, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
         )
-        raw = (ctypes.c_char * (nbytes + _HUGEPAGE_ALIGN)).from_buffer(mapping)
+        raw = (ctypes.c_char * (nbytes + align)).from_buffer(mapping)
         base = ctypes.addressof(raw)
-        offset = -base % _HUGEPAGE_ALIGN
+        offset = -base % align
         if not _madvise(base + offset, nbytes, _MADV_HUGEPAGE):
             raise OSError("madvise(MADV_HUGEPAGE) failed")
         storage = torch.frombuffer(raw, dtype=torch.uint8, count=nbytes, offset=offset)
@@ -556,7 +569,7 @@ def _pinned_hugepage_table(
     weakref.finalize(raw, cudart.cudaHostUnregister, base + offset).atexit = False
     covered = _huge_page_bytes(base + offset, nbytes)
     # only whole huge pages fit: the tail past the last one stays on base pages
-    coverable = nbytes // _HUGEPAGE_ALIGN * _HUGEPAGE_ALIGN
+    coverable = nbytes // align * align
     if covered is not None and covered < _MIN_HUGEPAGE_COVERAGE * coverable:
         logger.warning(
             "PLE table: only %.0f%% of the %.1f GiB table is on transparent huge pages, "

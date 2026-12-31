@@ -1,0 +1,27 @@
+[package]
+name = "sglang-tsuki-l3"
+description = "Pure Rust industrial L3 KV cache storage engine for Tsukinokan-Sglang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.sglang]
+python-module = "sglang.srt.mem_cache.storage.tsuki_l3._core"
+debug = false
+features = ["python-extension"]
+
+[lib]
+name = "sglang_tsuki_l3_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python-extension = ["dep:pyo3"]
+
+[dependencies]
+blake3 = "1"
+libc = "0.2"
+parking_lot = "0.12"
+pyo3 = { workspace = true, optional = true }
+rayon = "1.10"

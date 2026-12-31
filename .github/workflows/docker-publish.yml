@@ -9,6 +9,8 @@ on:
     paths:
       - 'python/**'
       - 'scripts/**'
+      - 'LICENSE'
+      - 'NOTICE'
       - 'Dockerfile'
       - '.github/workflows/docker-publish.yml'
       - 'rust/**'
@@ -24,12 +26,27 @@ on:
     paths:
       - 'python/**'
       - 'scripts/**'
+      - 'LICENSE'
+      - 'NOTICE'
       - 'Dockerfile'
       - '.github/workflows/docker-publish.yml'
       - 'rust/**'
       - 'proto/**'
       - '.dockerignore'
   workflow_dispatch:
+    inputs:
+      build_ppc64le:
+        description: "Build and push experimental linux/ppc64le image (:v100-ppc64le via QEMU)"
+        type: boolean
+        default: false
+      skip_amd64:
+        description: "Skip linux/amd64 build when testing ppc64le only"
+        type: boolean
+        default: false
+      ppc64le_cuda_runfile_url:
+        description: "Optional CUDA 12.4 ppc64le runfile URL"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -37,10 +54,14 @@ permissions:
 
 jobs:
   build-and-push:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_amd64 == true) }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Check source attribution
+        run: python3 scripts/check_tsukinokan_attribution.py
 
       - name: preflight-and-lint
         run: |
@@ -67,6 +88,13 @@ jobs:
             python/sglang/srt/model_executor/model_runner_components/load_model_utils.py \
             python/sglang/srt/models/gemma4_causal.py \
             python/sglang/srt/models/gemma4_mm.py \
+            python/sglang/kernels/ops/quantization/tsuki_sm70_marlin_gemm.py \
+            python/sglang/kernels/ops/moe/tsuki_sm70_marlin_moe.py \
+            python/sglang/kernels/ops/quantization/tsuki_sm70_fp8_w8a16.py \
+            python/sglang/kernels/ops/sampling/tsuki_sm70_topk.py \
+            python/sglang/srt/model_loader/rust_loader.py \
+            python/sglang/srt/managers/scheduler_components/request_receiver.py \
+            python/sglang/srt/managers/scheduler_components/shm_tag_exchange.py \
             scripts/preflight_check.py
           python3 python/sglang/srt/utils/tsukinokan_topology.py
           python3 scripts/preflight_check.py --self-test
@@ -111,14 +139,87 @@ jobs:
             type=ref,event=branch
             type=ref,event=tag
 
+      - name: Set cache ref
+        id: cache
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            NAME="${{ github.base_ref }}"
+            WRITE=""
+          elif [ "${{ github.ref_type }}" = "branch" ]; then
+            NAME="${{ github.ref_name }}"
+            # mode=max caches the compiled rust-so builder stage so Python/CUDA
+            # changes skip rebuilding all 6 Rust crates.
+            WRITE="type=registry,ref=ghcr.io/tsukinokan-studio/tsukinokan-sglang:buildcache-${NAME},mode=max"
+          else
+            NAME="main"
+            WRITE=""
+          fi
+          echo "from=type=registry,ref=ghcr.io/tsukinokan-studio/tsukinokan-sglang:buildcache-${NAME}" >> "$GITHUB_OUTPUT"
+          echo "to=${WRITE}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           build-args: |
             TSUKINOKAN_BUILD_COMMIT=${{ github.sha }}
+            RUST_LTO=${{ github.ref_type == 'tag' && 'fat' || 'thin' }}
+            CARGO_BUILD_JOBS=4
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: ${{ steps.cache.outputs.from }}
+          cache-to: ${{ steps.cache.outputs.to }}
+          provenance: false
+
+  # Optional manual build for IBM POWER9 AC922 (linux/ppc64le, CUDA 12.4, V100 SM70).
+  # Runs only on manual workflow_dispatch with build_ppc64le=true on branch v100.
+  build-ppc64le:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_ppc64le == true && github.ref == 'refs/heads/v100' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Set up QEMU (ppc64le)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: ppc64le
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ppc64le
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.ppc64le
+          platforms: linux/ppc64le
+          build-args: |
+            TSUKINOKAN_BUILD_COMMIT=${{ github.sha }}
+            CUDA_RUNFILE_URL=${{ inputs.ppc64le_cuda_runfile_url }}
+          push: true
+          tags: ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100-ppc64le
+          cache-from: type=gha,scope=v100-ppc64le
+          cache-to: type=gha,mode=max,scope=v100-ppc64le
           provenance: false

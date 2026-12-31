@@ -486,6 +486,12 @@ def in_one_nvlink_domain(
     return is_full_nvlink(gather_physical_device_ids(group, device), world_size)
 
 
+def _all_ranks_pass_probe(group: torch.distributed.ProcessGroup, passed: bool) -> bool:
+    flag = torch.tensor([int(passed)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+    return bool(flag.item())
+
+
 def can_use_custom_all_reduce_with_nvlink(
     group: torch.distributed.ProcessGroup,
     device: torch.device,
@@ -521,6 +527,9 @@ def can_use_custom_all_reduce_with_nvlink(
 
     physical_device_ids = gather_physical_device_ids(group, device)
     full_nvlink = is_full_nvlink(physical_device_ids, world_size)
+    if _is_cuda:
+        # Agree before any rank skips the P2P probe, which can enter a barrier.
+        full_nvlink = _all_ranks_pass_probe(group, full_nvlink)
 
     # test nvlink first, this will filter out most of the cases
     # where custom allreduce is not supported
@@ -537,7 +546,11 @@ def can_use_custom_all_reduce_with_nvlink(
     # this is expensive to compute at the first time
     # then we cache the result
     # On AMD GPU, p2p is always enabled between XGMI connected GPUs
-    if not _is_hip and not can_p2p(rank, world_size):
+    p2p_ok = _is_hip or can_p2p(rank, world_size)
+    if _is_cuda:
+        # Each rank checks its own peers. V2 and legacy must decline together.
+        p2p_ok = _all_ranks_pass_probe(group, p2p_ok)
+    if not p2p_ok:
         logger.warning(
             f"{cls_name} is disabled because your platform lacks "
             "GPU P2P capability or P2P test failed. To silence this "

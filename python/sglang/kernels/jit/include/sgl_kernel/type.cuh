@@ -159,9 +159,11 @@ struct DTypeTrait<bf16_t> {
   // HIP has no _rn-suffixed variant; __float2bfloat16 rounds to nearest.
   SGL_REGISTER_FROM_FUNCTION(fp32_t, __float2bfloat16);
 #endif
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   SGL_REGISTER_UNARY_FUNCTION(abs, __habs);
   SGL_REGISTER_BINARY_FUNCTION(max, __hmax);
   SGL_REGISTER_BINARY_FUNCTION(min, __hmin);
+#endif
   // CUDA bf16 max clamp value
   static constexpr float kFloatMax = 3.38953139e38f;
   static constexpr uint16_t kZeroBits = 0x0000;
@@ -173,6 +175,7 @@ struct DTypeTrait<bf16x2_t> {
   SGL_REGISTER_UNPACK(bf16_t, 2);
   SGL_REGISTER_FROM_DEFAULT();
   SGL_REGISTER_FROM_FUNCTION(fp32x2_t, __float22bfloat162_rn);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   SGL_REGISTER_UNARY_FUNCTION(abs, __habs2);
 #ifndef USE_ROCM
   // No `add` on HIP: bf162 __hadd2 is unverified there (packed SUM falls
@@ -181,6 +184,7 @@ struct DTypeTrait<bf16x2_t> {
 #endif
   SGL_REGISTER_BINARY_FUNCTION(max, __hmax2);
   SGL_REGISTER_BINARY_FUNCTION(min, __hmin2);
+#endif
 };
 
 #ifndef USE_ROCM

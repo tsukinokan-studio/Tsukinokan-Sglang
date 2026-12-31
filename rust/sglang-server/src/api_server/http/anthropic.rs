@@ -1,3 +1,6 @@
+//! Modified by Tsukinokan Studio (2026): Anthropic `ping` keepalive on the
+//! `/v1/messages` stream (`--Tsukinokan-Sglang-sse-keepalive-interval-sec`).
+//!
 //! Anthropic Messages routes (`/v1/messages`, `/v1/messages/count_tokens`)
 //! over the shared `api_server::anthropic` adapter: JSON bodies in, the
 //! Anthropic error envelope out, and SSE events named by their type.
@@ -9,10 +12,7 @@ use axum::{
     Json, Router,
     extract::{State, rejection::JsonRejection},
     http::StatusCode,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, Sse},
-    },
+    response::{IntoResponse, Response, sse::Event},
     routing::post,
 };
 use futures::StreamExt;
@@ -21,6 +21,7 @@ use sglang_api_types::api::v1 as api;
 use super::app::AppState;
 use crate::api_server::anthropic::{Anthropic, AnthropicFailure, event_name};
 use crate::api_server::http::auth::DeclaredRoute;
+use crate::utils::response::sse_response_anthropic_with_keepalive;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -63,14 +64,16 @@ async fn messages(
         };
     }
     match adapter(&state).messages_stream(request).await {
-        Ok(events) => Sse::new(events.map(|event| {
-            Ok::<_, Infallible>(
-                Event::default()
-                    .event(event_name(&event))
-                    .data(serde_json::to_string(&event).expect("api event serializes")),
-            )
-        }))
-        .into_response(),
+        Ok(events) => sse_response_anthropic_with_keepalive(
+            events.map(|event| {
+                Ok::<_, Infallible>(
+                    Event::default()
+                        .event(event_name(&event))
+                        .data(serde_json::to_string(&event).expect("api event serializes")),
+                )
+            }),
+            state.server_args.tsukinokan_sglang_sse_keepalive_interval_sec,
+        ),
         Err(error) => failure(&error),
     }
 }

@@ -25,6 +25,8 @@ implemented with the Tsukinokan/moon family naming (``tsukinokan``, ``tsuki``,
   no ``_pack_qsa_prefill_kv`` intermediate packing pass and no block-table
   indirection: a slot is a flat pool row, resolved as ``page = slot /
   page_size`` (``page4`` when ``page_size == 4``), ``off = slot % page_size``.
+  For aligned contiguous single-head FP8 pools, the slot indexes a flat
+  row. K/V remain packed until moved into shared memory.
   Scores use fp16 MMA with fp32 accumulation, an online exp2 softmax and a
   second HMMA for P @ V, matching the fp32-accumulation contract of the
   Triton reference in ``sparse_attn.py``.
@@ -69,7 +71,7 @@ __all__ = [
     "warmup_tsuki_sm70_qsa_sparse",
 ]
 
-_EXT_NAME = "tsukinokan_sm70_qsa_sparse_wave2_fp8v2"
+_EXT_NAME = "tsukinokan_sm70_qsa_sparse_wave2_fp8v3"
 _PREP_EXT_FN = "tsuki_luna_qsa_fused_prep_out"
 _PREFILL_EXT_FN = "tsuki_luna_qsa_sparse_prefill_hmma_out"
 
@@ -109,6 +111,7 @@ _CUDA_KERNEL_SOURCE = r"""
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <type_traits>
 
 namespace tsuki_qsa {
 constexpr int D = 256;
@@ -124,27 +127,16 @@ __device__ __forceinline__ uint32_t tsuki_fp8_nan_mask(uint32_t p) {
   return ((p & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u;
 }
 
-__device__ __forceinline__ __half tsuki_bits2half(unsigned short bits) {
-  __half h;
-  *reinterpret_cast<unsigned short*>(&h) = bits;
-  return h;
-}
-
-__device__ __forceinline__ __half2 tsuki_fp8x2_to_half2(uint32_t w) {
-  const unsigned lo = w & 0xFFu;
-  const unsigned hi = (w >> 8) & 0xFFu;
-  const unsigned raw_lo = ((lo & 0x80u) << 8) | ((lo & 0x7Fu) << 7);
-  const unsigned raw_hi = ((hi & 0x80u) << 8) | ((hi & 0x7Fu) << 7);
-  const __half2 h = __halves2half2(
-      tsuki_bits2half((unsigned short)raw_lo),
-      tsuki_bits2half((unsigned short)raw_hi));
-  const __half k256 = tsuki_bits2half((unsigned short)0x5C00u);
-  return __hmul2(h, __halves2half2(k256, k256));
-}
-
 __device__ __forceinline__ uint2 tsuki_fp8x4_to_fp16x4(uint32_t p) {
-  const __half2 h01 = tsuki_fp8x2_to_half2(p & 0xFFFFu);
-  const __half2 h23 = tsuki_fp8x2_to_half2(p >> 16);
+  // Assemble four sign/exponent/mantissa fields in parallel. Each low
+  // byte contributes only bit 7. PRMT interleaves them into two half2s.
+  const uint32_t low = (p << 7) & 0x80808080u;
+  const uint32_t high = ((p >> 1) & 0x3F3F3F3Fu) | (p & 0x80808080u);
+  const uint32_t x = __byte_perm(low, high, 0x5140);
+  const uint32_t y = __byte_perm(low, high, 0x7362);
+  const __half2 k256 = __float2half2_rn(256.f);
+  const __half2 h01 = __hmul2(*reinterpret_cast<const __half2*>(&x), k256);
+  const __half2 h23 = __hmul2(*reinterpret_cast<const __half2*>(&y), k256);
   const uint32_t nan = tsuki_fp8_nan_mask(p);
   uint2 out;
   out.x = *reinterpret_cast<const uint32_t*>(&h01);
@@ -352,8 +344,8 @@ struct __align__(16) TsukiLunaPrefillSmem {
 // query heads (zero-padded when the group is smaller than 8); the eight warps
 // tile the 256-dim reduction 32 dims each. Keys are gathered straight from
 // the paged pool via the row's slot list -- no packing pass, no block table.
-template <bool IS_FP8>
-__global__ void __launch_bounds__(256, 2)
+template <bool IS_FP8, bool FLAT_FP8 = false>
+__global__ void __launch_bounds__(256, (FLAT_FP8 ? 3 : 2))
     tsuki_luna_sparse_prefill_sm70_kernel(TsukiLunaPrefillArgs a) {
   __shared__ TsukiLunaPrefillSmem sm;
   const int tsuki_r = blockIdx.x;
@@ -447,7 +439,17 @@ __global__ void __launch_bounds__(256, 2)
   }
 
   // Issue BOTH K and V of a tile in one HBM burst, straight from the pool.
-  auto tsuki_load_kv_tile = [&](int kb_base, uint4 (&rk)[4], uint4 (&rv)[4]) {
+  // Prefetch compressed K/V into registers and expand just before each
+  // shared-memory store. This keeps three flat FP8 CTAs resident per SM.
+  using Packed = typename std::conditional<FLAT_FP8, uint2, uint4>::type;
+  auto unpack = [](Packed p) {
+    if constexpr (FLAT_FP8) {
+      return tsuki_fp8x8_to_fp16x8(p);
+    } else {
+      return p;
+    }
+  };
+  auto tsuki_load_kv_tile = [&](int kb_base, Packed (&rk)[4], Packed (&rv)[4]) {
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
       const int key = kb_base + g * 8 + warp;
@@ -455,39 +457,46 @@ __global__ void __launch_bounds__(256, 2)
         const long long sl =
             __ldg(a.slots + (long long)tsuki_r * a.ss_row + key);
         if (sl >= 0) {
-          const long long blk =
-              moon_pow2_bs ? (sl >> moon_bs_shift) : (sl / a.page_size);
-          const int off =
-              moon_pow2_bs ? (int)(sl & moon_bs_mask) : (int)(sl % a.page_size);
-          if (IS_FP8) {
-            const uint8_t* kp = reinterpret_cast<const uint8_t*>(a.kc) +
-                blk * a.sk_block + off * a.sk_tok + k_head_off + c8;
-            const uint8_t* vp = reinterpret_cast<const uint8_t*>(a.vc) +
-                blk * a.sv_block + off * a.sv_tok + v_head_off + c8;
-            rk[g] = tsuki_luna_load_fp8x8(kp);
-            rv[g] = tsuki_luna_load_fp8x8(vp);
+          if constexpr (FLAT_FP8) {
+            const auto* kp = reinterpret_cast<const uint8_t*>(a.kc) + sl * D + c8;
+            const auto* vp = reinterpret_cast<const uint8_t*>(a.vc) + sl * D + c8;
+            rk[g] = __ldg(reinterpret_cast<const uint2*>(kp));
+            rv[g] = __ldg(reinterpret_cast<const uint2*>(vp));
           } else {
-            rk[g] = __ldg(reinterpret_cast<const uint4*>(
-                a.kc + blk * a.sk_block + off * a.sk_tok + k_head_off + c8));
-            rv[g] = __ldg(reinterpret_cast<const uint4*>(
-                a.vc + blk * a.sv_block + off * a.sv_tok + v_head_off + c8));
+            const long long blk =
+                moon_pow2_bs ? (sl >> moon_bs_shift) : (sl / a.page_size);
+            const int off =
+                moon_pow2_bs ? (int)(sl & moon_bs_mask) : (int)(sl % a.page_size);
+            if (IS_FP8) {
+              const uint8_t* kp = reinterpret_cast<const uint8_t*>(a.kc) +
+                  blk * a.sk_block + off * a.sk_tok + k_head_off + c8;
+              const uint8_t* vp = reinterpret_cast<const uint8_t*>(a.vc) +
+                  blk * a.sv_block + off * a.sv_tok + v_head_off + c8;
+              rk[g] = tsuki_luna_load_fp8x8(kp);
+              rv[g] = tsuki_luna_load_fp8x8(vp);
+            } else {
+              rk[g] = __ldg(reinterpret_cast<const uint4*>(
+                  a.kc + blk * a.sk_block + off * a.sk_tok + k_head_off + c8));
+              rv[g] = __ldg(reinterpret_cast<const uint4*>(
+                  a.vc + blk * a.sv_block + off * a.sv_tok + v_head_off + c8));
+            }
           }
         } else {
-          rk[g] = make_uint4(0, 0, 0, 0);
-          rv[g] = make_uint4(0, 0, 0, 0);
+          rk[g] = Packed{};
+          rv[g] = Packed{};
         }
       } else {
-        rk[g] = make_uint4(0, 0, 0, 0);
-        rv[g] = make_uint4(0, 0, 0, 0);
+        rk[g] = Packed{};
+        rv[g] = Packed{};
       }
     }
   };
 
-  uint4 moon_rk[4], moon_rv[4];
+  Packed moon_rk[4], moon_rv[4];
   tsuki_load_kv_tile(0, moon_rk, moon_rv);
 #pragma unroll
   for (int g = 0; g < 4; ++g) {
-    *reinterpret_cast<uint4*>(&sm.kvs[g * 8 + warp][c8]) = moon_rk[g];
+    *reinterpret_cast<uint4*>(&sm.kvs[g * 8 + warp][c8]) = unpack(moon_rk[g]);
   }
   __syncthreads();
 
@@ -533,7 +542,7 @@ __global__ void __launch_bounds__(256, 2)
     // Commit already-fetched V into kvs, and prefetch the NEXT tile's K+V.
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
-      *reinterpret_cast<uint4*>(&sm.kvs[g * 8 + warp][c8]) = moon_rv[g];
+      *reinterpret_cast<uint4*>(&sm.kvs[g * 8 + warp][c8]) = unpack(moon_rv[g]);
     }
     if (has_next) {
       tsuki_load_kv_tile(kb + 32, moon_rk, moon_rv);
@@ -609,7 +618,7 @@ __global__ void __launch_bounds__(256, 2)
       __syncthreads();
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
-        *reinterpret_cast<uint4*>(&sm.kvs[g * 8 + warp][c8]) = moon_rk[g];
+        *reinterpret_cast<uint4*>(&sm.kvs[g * 8 + warp][c8]) = unpack(moon_rk[g]);
       }
       __syncthreads();
     }
@@ -782,7 +791,11 @@ torch::Tensor tsuki_luna_qsa_sparse_prefill_hmma_out(
   a.page_size = (int)kc.size(1);
   a.scale_log2 = (float)(scale * 1.4426950408889634);
   auto st = at::cuda::getCurrentCUDAStream();
-  if (tsuki_luna_is_fp8) {
+  if (tsuki_luna_is_fp8 && HK == 1 && kc.is_contiguous() && vc.is_contiguous() &&
+      ((reinterpret_cast<uintptr_t>(a.kc) | reinterpret_cast<uintptr_t>(a.vc)) & 7u) == 0) {
+    tsuki_luna_sparse_prefill_sm70_kernel<true, true>
+        <<<dim3((unsigned)total_q, 1), 256, 0, st>>>(a);
+  } else if (tsuki_luna_is_fp8) {
     tsuki_luna_sparse_prefill_sm70_kernel<true><<<dim3((unsigned)total_q, (unsigned)HK), 256, 0, st>>>(a);
   } else {
     tsuki_luna_sparse_prefill_sm70_kernel<false><<<dim3((unsigned)total_q, (unsigned)HK), 256, 0, st>>>(a);

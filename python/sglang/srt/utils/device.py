@@ -117,7 +117,6 @@ __all__ = [
     "is_gfx95_supported",
     "is_gfx942_supported",
     "is_gfx115_supported",
-    "use_gfx115_kernels",
     "is_gfx1250_supported",
     "get_hip_version",
     "get_nvidia_driver_version",
@@ -241,11 +240,9 @@ def is_mps() -> bool:
 
 @lru_cache(maxsize=1)
 def is_sail() -> bool:
-    return (
-        torch.version.hip is None
-        and torch.cuda.is_available()
-        and "ZW" in torch.cuda.get_device_name()
-    )
+    from sglang.srt.platforms.sail import is_sail_available
+
+    return is_sail_available()
 
 
 def tensor_from_pointer(
@@ -326,6 +323,12 @@ def is_integrated_gpu() -> bool:
     Grace-coupled discrete GPU (GH200, GB200) reports False."""
     if not is_cuda():
         return False
+    # Avoid creating a ~368 MiB GPU 0 CUDA context in parent processes on
+    # discrete SM70-SM100 GPUs (only GB10/SM121 unified parts are integrated).
+    if not torch.cuda.is_initialized():
+        sm = _get_device_sm_via_nvml(0)
+        if sm is not None and sm < 120:
+            return False
     return bool(torch.cuda.get_device_properties(0).is_integrated)
 
 
@@ -376,14 +379,14 @@ def is_sm90_supported() -> bool:
 # RTX Blackwell. Unlike is_sm120_supported(), this excludes SM121/GB10.
 @lru_cache(maxsize=1)
 def is_sm120() -> bool:
-    return is_cuda() and torch.cuda.get_device_capability() == (12, 0)
+    return is_cuda() and get_device_sm() == 120
 
 
 # GB10 (DGX Spark and OEM equivalents). Not expressible via
 # _check_cuda_device_version, which only matches on the major.
 @lru_cache(maxsize=1)
 def is_sm121() -> bool:
-    return is_cuda() and torch.cuda.get_device_capability() == (12, 1)
+    return is_cuda() and get_device_sm() == 121
 
 
 @lru_cache(maxsize=1)
@@ -488,7 +491,23 @@ def get_available_gpu_memory(
             # memory metric instead.
             free_gpu_memory = psutil.virtual_memory().available
         else:
-            free_gpu_memory, _ = torch.cuda.mem_get_info(gpu_id)
+            free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info(gpu_id)
+            if is_hip():
+                # ROCm/KFD accounting can be corrupted so that mem_get_info()
+                # reports MORE free than physically exists: registering the same
+                # GPU buffer as an RDMA MR (ibv_reg_mr / PeerDirect) across
+                # multiple NICs makes KFD under-count used memory by one buffer
+                # per extra NIC, inflating "free" (and underflowing "used").
+                # Downstream KV-pool sizing then over-allocates and OOMs.
+                # Cap free at a physically-sound upper bound: total minus what
+                # this process has actually allocated via torch. This clamps the
+                # inflated value without affecting a healthy driver, where
+                # free <= total - allocated already holds.
+                used_memory = float(torch.cuda.memory_allocated(gpu_id))
+                free_gpu_memory = min(
+                    float(free_gpu_memory),
+                    max(0.0, float(total_gpu_memory) - used_memory),
+                )
 
     elif device == "mlu":
         num_gpus = torch.mlu.device_count()
@@ -1226,6 +1245,28 @@ def get_device_memory_capacity(device: str = None):
     return gpu_mem
 
 
+def _get_device_name_via_nvml(device_id: int = 0) -> Optional[str]:
+    """Query CUDA device name via NVML without initializing a CUDA context."""
+    try:
+        import pynvml
+
+        getter = getattr(torch.cuda, "_get_nvml_device_index", None)
+        if getter is None:
+            return None
+        idx = getter(device_id)
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
+            name = pynvml.nvmlDeviceGetName(handle)
+        finally:
+            pynvml.nvmlShutdown()
+        if isinstance(name, bytes):
+            name = name.decode("utf-8", errors="ignore")
+        return str(name)
+    except Exception:
+        return None
+
+
 def get_device_name(device_id: int = 0) -> str:
     if hasattr(torch, "mps") and torch.mps.is_available():
         return torch.backends.mps.get_name()
@@ -1234,6 +1275,10 @@ def get_device_name(device_id: int = 0) -> str:
         return torch.mlu.get_device_name(device_id)
 
     if (hasattr(torch, "cuda") and torch.cuda.is_available()) or is_musa():
+        if not is_musa() and not torch.cuda.is_initialized():
+            name = _get_device_name_via_nvml(device_id)
+            if name is not None:
+                return name
         return torch.cuda.get_device_name(device_id)
 
     if hasattr(torch, "xpu") and torch.xpu.is_available():
@@ -1398,6 +1443,10 @@ def get_device_core_count(device_id: int = 0) -> int:
 def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
     major, minor = None, None
     if (hasattr(torch, "cuda") and torch.cuda.is_available()) or is_musa():
+        if not is_musa() and not torch.cuda.is_initialized():
+            sm = _get_device_sm_via_nvml(0 if device_id is None else device_id)
+            if sm is not None:
+                return (sm // 10, sm % 10)
         major, minor = torch.cuda.get_device_capability(device_id)
 
     if hasattr(torch, "xpu") and torch.xpu.is_available():
@@ -1419,6 +1468,22 @@ def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
             ) from e
 
     return major, minor
+
+
+@lru_cache(maxsize=1)
+def get_xpu_arch() -> Optional[str]:
+    """The sgl-kernel-xpu backend this XPU loads: "xe2" (BMG), "xe3p" (CRI) or None."""
+    if not is_xpu():
+        return None
+    try:
+        from sgl_kernel import is_xe2_arch, is_xe3_arch
+
+        if is_xe2_arch():
+            return "xe2"
+        return "xe3p" if is_xe3_arch() else None
+    except (ImportError, RuntimeError):
+        # sgl_kernel has no build for this architecture, or predates these probes.
+        return None
 
 
 def get_compiler_backend(mode=None) -> str:
@@ -1503,15 +1568,6 @@ def is_gfx115_supported():
         return gcn_arch.startswith("gfx115")
     else:
         return False
-
-
-@lru_cache(maxsize=1)
-def use_gfx115_kernels() -> bool:
-    """gfx115x and the gfx115x kernels not turned off (``SGLANG_DISABLE_GFX115_KERNELS``);
-    read once."""
-    from sglang.srt.environ import envs
-
-    return is_gfx115_supported() and not envs.SGLANG_DISABLE_GFX115_KERNELS.get()
 
 
 @lru_cache(maxsize=1)

@@ -71,10 +71,12 @@ def _is_pre_sm80_cuda() -> bool:
     if not torch.cuda.is_available():
         return False
     try:
-        major, _ = torch.cuda.get_device_capability()
+        from sglang.srt.utils.device import get_device_sm
+
+        sm = get_device_sm()
     except Exception:
         return False
-    return major < 8
+    return 0 < sm < 80
 
 
 def mamba2_state_dtype(config=None) -> Mamba2StateDType:

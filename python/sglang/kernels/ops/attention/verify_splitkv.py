@@ -32,10 +32,17 @@ per-head attention sinks (gpt-oss); no sliding-window / logit-cap /
 xai-temperature. Correctness is never violated.
 """
 
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.triton_sm70_fp8_kv import (
+    decode_fp8_e4m3fn_to_dtype,
+    maybe_u8_view,
+    needs_sw_fp8_kv,
+)
 from sglang.srt.utils import is_hip
 
 _MIN_BLOCK_KV = 32
@@ -58,6 +65,7 @@ DEFAULT_NUM_WARPS = 4
 _BLOCK_CONFIG = {
     # head_dim: (BLOCK_N, num_warps)
     256: (32, 4),
+    512: (16, 4),
 }
 
 
@@ -142,6 +150,12 @@ def _verify_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MIN_BLOCK_KV: tl.constexpr,
+    HAS_SLIDING_WINDOW: tl.constexpr,
+    SLIDING_WINDOW_SIZE,
+    HAS_LOGIT_CAP: tl.constexpr = False,
+    logit_cap: float = 0.0,
+    FP8_E4M3_SW: tl.constexpr = False,
+    V_FP8_E4M3_SW: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -167,6 +181,12 @@ def _verify_prefix_stage1(
     )
     split_kv_start = kv_len_per_split * split_kv_id
     split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
+    if HAS_SLIDING_WINDOW:
+        # Tokens below (cur_batch_seq_len - SLIDING_WINDOW_SIZE) are outside the
+        # sliding window for every query token offs_l >= 0; skip those tiles.
+        win_floor = tl.maximum(0, cur_batch_seq_len - SLIDING_WINDOW_SIZE)
+        win_floor_aligned = (win_floor // BLOCK_N) * BLOCK_N
+        split_kv_start = tl.maximum(split_kv_start, win_floor_aligned)
 
     e_max = tl.zeros([L_EXT], dtype=tl.float32) - float("inf")
     e_sum = tl.zeros([L_EXT], dtype=tl.float32)
@@ -184,7 +204,7 @@ def _verify_prefix_stage1(
             mask=mask_l[:, None] & (offs_d[None, :] < HEAD_DIM),
             other=0.0,
         )
-        q_k = q.to(K_Buffer.dtype.element_ty)
+        q_k = q if FP8_E4M3_SW else q.to(K_Buffer.dtype.element_ty)
 
         base_offs_k = cur_kv_head * stride_buf_kh + offs_d[:, None]
         base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
@@ -196,30 +216,49 @@ def _verify_prefix_stage1(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=n_mask,
                 other=0,
-            )
+            ).to(tl.int64)
             # K block: [D, BLOCK_N]
             offs_buf_k = kv_loc[None, :] * stride_buf_kbs + base_offs_k
             k = tl.load(
                 K_Buffer + offs_buf_k,
                 mask=(offs_d[:, None] < HEAD_DIM) & n_mask[None, :],
-                other=0.0,
+                other=0 if FP8_E4M3_SW else 0.0,
             )
+            if FP8_E4M3_SW:
+                k = decode_fp8_e4m3fn_to_dtype(k, q_k.dtype)
             qk = tl.dot(q_k, k)  # [L_EXT, BLOCK_N]
             qk *= sm_scale * k_scale  # fp8 dequant of prefix K (k_scale==1 if bf16)
-            # NO causal mask: full prefix is visible to all draft tokens.
-            qk = tl.where(n_mask[None, :], qk, float("-inf"))
+            if HAS_LOGIT_CAP:
+                qk = logit_cap * (2.0 * tl.sigmoid(2.0 * (qk / logit_cap)) - 1.0)
+            if HAS_SLIDING_WINDOW:
+                # Exact match to extend_attention.py: q_id <= kv_id + sliding_window_size
+                win_mask = (cur_batch_seq_len + offs_l[:, None]) <= (
+                    offs_n[None, :] + SLIDING_WINDOW_SIZE
+                )
+                qk = tl.where(n_mask[None, :] & win_mask, qk, float("-inf"))
+            else:
+                # NO causal mask: full prefix is visible to all draft tokens.
+                qk = tl.where(n_mask[None, :], qk, float("-inf"))
 
             # V block: [BLOCK_N, Dv]
             offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
             v = tl.load(
                 V_Buffer + offs_buf_v,
                 mask=n_mask[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
-                other=0.0,
+                other=0 if V_FP8_E4M3_SW else 0.0,
             )
+            if V_FP8_E4M3_SW:
+                v = decode_fp8_e4m3fn_to_dtype(v, q.dtype)
 
             n_e_max = tl.maximum(tl.max(qk, 1), e_max)
-            re_scale = tl.exp(e_max - n_e_max)
-            p = tl.exp(qk - n_e_max[:, None])
+            if HAS_SLIDING_WINDOW:
+                # Guard rows whose entire tile was masked out by sliding window.
+                safe_n_e_max = tl.where(n_e_max > float("-inf"), n_e_max, 0.0)
+                re_scale = tl.exp(e_max - safe_n_e_max)
+                p = tl.exp(qk - safe_n_e_max[:, None])
+            else:
+                re_scale = tl.exp(e_max - n_e_max)
+                p = tl.exp(qk - n_e_max[:, None])
             acc *= re_scale[:, None]
             acc += tl.dot(p.to(v.dtype), v)
             e_sum = e_sum * re_scale + tl.sum(p, 1)
@@ -235,9 +274,11 @@ def _verify_prefix_stage1(
             + offs_l[:, None] * stride_ol
             + offs_dv[None, :]
         )
+        has_any = e_sum > 0.0
+        safe_sum = tl.where(has_any, e_sum, 1.0)
         tl.store(
             Att_Out + offs_o,
-            acc / e_sum[:, None],
+            acc / safe_sum[:, None],
             mask=mask_l[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
         )
 
@@ -247,7 +288,8 @@ def _verify_prefix_stage1(
             + split_kv_id * stride_ls
             + offs_l
         )
-        tl.store(Att_Lse + offs_lse, e_max + tl.log(e_sum), mask=mask_l)
+        lse_val = tl.where(has_any, e_max + tl.log(safe_sum), float("-inf"))
+        tl.store(Att_Lse + offs_lse, lse_val, mask=mask_l)
     else:
         # split did not run: write a sentinel lse so stage2 can ignore it.
         offs_lse = (
@@ -297,6 +339,11 @@ def _verify_combine_stage2(
     BLOCK_DMODEL: tl.constexpr,
     BLOCK_DV: tl.constexpr,
     HAS_SINK: tl.constexpr,
+    HAS_SLIDING_WINDOW: tl.constexpr,
+    SLIDING_WINDOW_SIZE,
+    HAS_LOGIT_CAP: tl.constexpr = False,
+    logit_cap: float = 0.0,
+    IS_CAUSAL: tl.constexpr = True,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -331,24 +378,33 @@ def _verify_combine_stage2(
     w = tl.exp(lse - tl.where(has_prefix, m_p, 0.0)[None, :])  # [N_SPLITS, L_EXT]
     denom_p = tl.sum(w, 0)  # [L_EXT]
 
-    # weighted-sum of partial outputs: o_prefix[L_EXT, Dv]
-    # Att_Out[b,h,s,l,dv]
-    offs_ao = (
-        cur_batch * stride_ob
-        + cur_head * stride_oh
-        + offs_s[:, None, None] * stride_os
-        + offs_l[None, :, None] * stride_ol
-        + offs_dv[None, None, :]
-    )
-    # A split with no keys gets only the -inf lse sentinel from stage 1;
-    # its Att_Out is uninitialized, and NaN there would survive the zero weight.
-    split_ran = lse > float("-inf")  # [N_SPLITS, L_EXT]; implies mask_l
-    ao = tl.load(
-        offs_ao + Att_Out,
-        mask=split_ran[:, :, None] & (offs_dv[None, None, :] < V_HEAD_DIM),
-        other=0.0,
-    )  # [N_SPLITS, L_EXT, Dv]
-    o_prefix = tl.sum(ao * w[:, :, None], 0)  # [L_EXT, Dv]
+    # Loop over splits to avoid materializing [N_SPLITS, L_EXT, BLOCK_DV] fp32
+    # in registers (critical for head_dim=512 / N_SPLITS=16 on SM70).
+    safe_mp = tl.where(has_prefix, m_p, 0.0)
+    o_prefix = tl.zeros([L_EXT, BLOCK_DV], dtype=tl.float32)
+    for s in range(0, N_SPLITS):
+        lse_s = tl.load(
+            Att_Lse
+            + cur_batch * stride_lb
+            + cur_head * stride_lh
+            + s * stride_ls
+            + offs_l,
+            mask=mask_l,
+            other=float("-inf"),
+        )
+        w_s = tl.exp(lse_s - safe_mp)
+        split_ran_s = lse_s > float("-inf")
+        ao_s = tl.load(
+            Att_Out
+            + cur_batch * stride_ob
+            + cur_head * stride_oh
+            + s * stride_os
+            + offs_l[:, None] * stride_ol
+            + offs_dv[None, :],
+            mask=split_ran_s[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
+            other=0.0,
+        )
+        o_prefix += ao_s * w_s[:, None]
     o_prefix = tl.where(has_prefix[:, None], o_prefix / denom_p[:, None], 0.0)
     lse_prefix = m_p + tl.log(denom_p)  # [L_EXT]
 
@@ -359,42 +415,68 @@ def _verify_combine_stage2(
         + cur_head * stride_qh
         + offs_d[None, :]
     )
-    q = tl.load(
+    q_raw = tl.load(
         Q + offs_q,
         mask=mask_l[:, None] & (offs_d[None, :] < HEAD_DIM),
         other=0.0,
-    ).to(tl.float32)
+    )
 
     offs_ke = (
         (cur_q_start + offs_l)[:, None] * stride_kebs
         + cur_kv_head * stride_keh
         + offs_d[None, :]
     )
-    ke = tl.load(
+    ke_raw = tl.load(
         K_Extend + offs_ke,
         mask=mask_l[:, None] & (offs_d[None, :] < HEAD_DIM),
         other=0.0,
-    ).to(tl.float32)
+    )
     offs_ve = (
         (cur_q_start + offs_l)[:, None] * stride_vebs
         + cur_kv_head * stride_veh
         + offs_dv[None, :]
     )
-    ve = tl.load(
+    ve_raw = tl.load(
         V_Extend + offs_ve,
         mask=mask_l[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
         other=0.0,
-    ).to(tl.float32)
+    )
 
-    # scores[i,j] = q_i . k_j  (i query, j key)  -> [L_EXT, L_EXT]
-    qk = tl.sum(q[:, None, :] * ke[None, :, :], 2) * sm_scale
-    # causal among drafts: query i sees key j iff j <= i, and both valid
-    causal = (offs_l[None, :] <= offs_l[:, None]) & mask_l[None, :] & mask_l[:, None]
-    qk = tl.where(causal, qk, float("-inf"))
+    # Use Tensor-Core tl.dot for L_EXT >= 16 to avoid the [L_EXT, L_EXT, D]
+    # FP32 broadcast spill that stalls stage2 on small num_warps=1 launches.
+    if L_EXT >= 16:
+        qk = tl.dot(q_raw, tl.trans(ke_raw), out_dtype=tl.float32) * sm_scale
+    else:
+        q = q_raw.to(tl.float32)
+        ke = ke_raw.to(tl.float32)
+        qk = tl.sum(q[:, None, :] * ke[None, :, :], 2) * sm_scale
+    if HAS_LOGIT_CAP:
+        qk = logit_cap * (2.0 * tl.sigmoid(2.0 * (qk / logit_cap)) - 1.0)
+    # causal (verify) or bidirectional (DFlash draft ENCODER_ONLY) among draft rows
+    if IS_CAUSAL:
+        draft_mask = (offs_l[None, :] <= offs_l[:, None]) & mask_l[None, :]
+    else:
+        draft_mask = mask_l[None, :] & mask_l[:, None]
+    if HAS_SLIDING_WINDOW:
+        if IS_CAUSAL:
+            draft_mask = draft_mask & (
+                offs_l[:, None] <= offs_l[None, :] + SLIDING_WINDOW_SIZE
+            )
+        else:
+            draft_mask = (
+                draft_mask
+                & (offs_l[:, None] <= offs_l[None, :] + SLIDING_WINDOW_SIZE)
+                & (offs_l[None, :] <= offs_l[:, None] + SLIDING_WINDOW_SIZE)
+            )
+    qk = tl.where(draft_mask, qk, float("-inf"))
     m_d = tl.max(qk, 1)  # [L_EXT]
     pd = tl.exp(qk - m_d[:, None])  # [L_EXT, L_EXT]
     denom_d = tl.sum(pd, 1)  # [L_EXT]
-    o_draft = tl.sum(pd[:, :, None] * ve[None, :, :], 1)  # [L_EXT, Dv]
+    if L_EXT >= 16:
+        o_draft = tl.dot(pd.to(ve_raw.dtype), ve_raw, out_dtype=tl.float32)
+    else:
+        ve = ve_raw.to(tl.float32)
+        o_draft = tl.sum(pd[:, :, None] * ve[None, :, :], 1)  # [L_EXT, Dv]
     o_draft = o_draft / denom_d[:, None]
     lse_draft = m_d + tl.log(denom_d)  # [L_EXT]
 
@@ -449,7 +531,11 @@ class VerifySplitKV:
         self.head_dim = head_dim
         self.v_head_dim = v_head_dim
         self.l_ext = l_ext  # real draft tokens per seq (fixed == 4)
-        self.l_pad = triton.next_power_of_2(l_ext)
+        self.l_pad = (
+            triton.next_power_of_2(l_ext)
+            if _IS_HIP
+            else max(16, triton.next_power_of_2(l_ext))
+        )
         self.device = device
         self.n_splits = n_splits
         self.block_n = block_n
@@ -486,12 +572,20 @@ class VerifySplitKV:
         sm_scale,
         k_scale,
         v_scale,
+        sliding_window_size=-1,
+        logit_cap=0.0,
     ):
+        has_sw = sliding_window_size is not None and sliding_window_size > 0
+        sw_val = int(sliding_window_size) if has_sw else 0
+        has_cap = bool(logit_cap and logit_cap > 0.0)
+        cap_val = float(logit_cap) if has_cap else 0.0
+        k_fp8_sw = needs_sw_fp8_kv(k_buffer)
+        v_fp8_sw = needs_sw_fp8_kv(v_buffer)
         grid = (bs, self.h_q, self.n_splits)
         _verify_prefix_stage1[grid](
             q_extend,
-            k_buffer,
-            v_buffer,
+            maybe_u8_view(k_buffer, k_fp8_sw),
+            maybe_u8_view(v_buffer, v_fp8_sw),
             sm_scale,
             k_scale,
             v_scale,
@@ -522,14 +616,35 @@ class VerifySplitKV:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            HAS_SLIDING_WINDOW=has_sw,
+            SLIDING_WINDOW_SIZE=sw_val,
+            HAS_LOGIT_CAP=has_cap,
+            logit_cap=cap_val,
+            FP8_E4M3_SW=k_fp8_sw,
+            V_FP8_E4M3_SW=v_fp8_sw,
             num_warps=self.num_warps,
             num_stages=1,
             **_AMD_LAUNCH_KWARGS,
         )
 
     def _run_combine_kernel(
-        self, bs, q_extend, k_extend, v_extend, o_out, qo_indptr, sm_scale, sinks
+        self,
+        bs,
+        q_extend,
+        k_extend,
+        v_extend,
+        o_out,
+        qo_indptr,
+        sm_scale,
+        sinks,
+        sliding_window_size=-1,
+        is_causal=True,
+        logit_cap=0.0,
     ):
+        has_sw = sliding_window_size is not None and sliding_window_size > 0
+        sw_val = int(sliding_window_size) if has_sw else 0
+        has_cap = bool(logit_cap and logit_cap > 0.0)
+        cap_val = float(logit_cap) if has_cap else 0.0
         grid = (bs, self.h_q)
         _verify_combine_stage2[grid](
             self.att_out,
@@ -564,7 +679,12 @@ class VerifySplitKV:
             BLOCK_DMODEL=triton.next_power_of_2(self.head_dim),
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             HAS_SINK=sinks is not None,
-            num_warps=1,
+            HAS_SLIDING_WINDOW=has_sw,
+            SLIDING_WINDOW_SIZE=sw_val,
+            HAS_LOGIT_CAP=has_cap,
+            logit_cap=cap_val,
+            IS_CAUSAL=bool(is_causal),
+            num_warps=4 if (self.l_pad >= 16 and self.head_dim >= 512) else 8,
             num_stages=1,
         )
 
@@ -583,6 +703,9 @@ class VerifySplitKV:
         k_scale=1.0,
         v_scale=1.0,
         sinks=None,
+        sliding_window_size=-1,
+        is_causal=True,
+        logit_cap=0.0,
     ):
         if o_out is None:
             o_out = torch.empty(
@@ -605,6 +728,8 @@ class VerifySplitKV:
             sm_scale,
             k_scale,
             v_scale,
+            sliding_window_size=sliding_window_size,
+            logit_cap=logit_cap,
         )
         # 2+3+4. fused combine + draft-draft + merge (+ sink)
         self._run_combine_kernel(
@@ -616,6 +741,9 @@ class VerifySplitKV:
             qo_indptr,
             sm_scale,
             sinks,
+            sliding_window_size=sliding_window_size,
+            is_causal=is_causal,
+            logit_cap=logit_cap,
         )
         return o_out
 
@@ -684,14 +812,14 @@ def can_handle(
     speculative topk == 1. The caller therefore MUST gate enablement on topk == 1
     (TritonAttnBackend does: ``use_verify_splitkv = ... and self.topk == 1``).
     At topk > 1 the tree is not causal and this path must stay disabled."""
-    # No exotic features (sinks excepted, checked below).
-    if sliding_window_size is not None and sliding_window_size > 0:
-        return False
-    if logit_cap and logit_cap > 0:
+    # Sliding-window layers and logit softcap are supported in stage1/stage2.
+    if logit_cap is not None and logit_cap < 0:
         return False
     if xai_temperature_len is not None and xai_temperature_len > 0:
         return False
-    if not is_causal:
+    # Non-causal draft blocks (e.g. DFlash ENCODER_ONLY) are supported when
+    # no custom_mask is supplied.
+    if not is_causal and custom_mask is not None:
         return False
     # q layout must be [tokens, H_Q, D]; head dims handled by power-of-2 pad.
     if q_extend.dim() != 3 or k_extend.dim() != 3 or v_extend.dim() != 3:
@@ -859,6 +987,9 @@ def verify_splitkv_fwd(
         k_scale=k_scale,
         v_scale=v_scale,
         sinks=sinks,
+        sliding_window_size=sliding_window_size,
+        is_causal=is_causal,
+        logit_cap=logit_cap,
     )
 
     return True

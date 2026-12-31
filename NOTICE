@@ -18,3 +18,32 @@ any modified files.
 
 The full text of the Apache License, Version 2.0 is available in the LICENSE file
 at the root of this repository and at http://www.apache.org/licenses/LICENSE-2.0
+
+Summary of Tsukinokan-Sglang Modifications (2026)
+
+Per Apache License 2.0 Section 4(b) and 4(d), Tsukinokan-Sglang adds the
+following modifications (SM70 V100 kernels apply on V100; behavior-changing
+dev knobs default to upstream SGLang behavior unless explicitly enabled via
+--Tsukinokan-Sglang-* flags):
+
+- SM70 (Tesla V100) inference kernels, Triton software FP8 KV/activation
+  support, pinned-host-memory allreduce, and CUDA 12.8 / cu126 compatibility.
+- Opt-in SSE keepalive heartbeats on the Rust HTTP frontend
+  (`SGLANG_RUST_SERVER=1`, `--Tsukinokan-Sglang-sse-keepalive-interval-sec`).
+- Opt-in HiCache write_back drain timeout, Full-KV-only fallback, load-back
+  retry limit, and admission-only L3 prefetch retry stepping.
+- Opt-in FlashInfer compact CUDA graph index sizing and lazy custom-mask
+  allocation (--Tsukinokan-Sglang-flashinfer-compact-cg-buffers).
+- Opt-in LPM match cache, SHM request broadcast, pure Rust multi-core
+  read-only radix prefix probing, and atomic SHM tag/payload transport.
+- Pure Rust frontend additions in sglang-processor and sglang-server: Muse
+  reasoning/tool-call detectors, opt-in unsupported web-tool filtering, and
+  opt-in cgroup v1/v2 auto-worker sizing.
+- Standalone pure Rust L3 KV cache engine crate (rust/sglang-tsuki-l3) with
+  hard byte quota, pre-allocated segments, O_DIRECT pread/pwrite, S3-FIFO/LRU
+  in-place eviction, keyed BLAKE3 integrity MACs, and atomic index snapshots.
+- SM80/SM86 universal operator fallbacks: Marlin MXFP4 W4A16 SM80+ gating,
+  shared < SM89 Triton FP8 E4M3FN bitwise decode/encode helper, DSA sparse
+  indexer < SM90 auto-fallback, GDP linear-attention < SM90 Triton FLA
+  prefill/decode/verify fallback, and MXFP8 lossless BF16 linear fallback.
+- Preflight architecture diagnostics aligned with dev (SM80+) and v100 (SM70).

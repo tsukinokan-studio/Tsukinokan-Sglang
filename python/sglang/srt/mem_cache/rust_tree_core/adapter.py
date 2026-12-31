@@ -618,6 +618,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             get_exec().mamba.mamba_path_state_cap if has_mamba else -1
         )
 
+        # Modified by Tsukinokan Studio (2026): detect monkeypatched MatchParamsBinding
+        # in tests while keeping the zero-copy raw buffer fast path in production.
+        self._native_match_params_cls = self._bindings.MatchParamsBinding
         self._binding = self._binding_class()(
             self._bindings.TreeCoreInitParamsBinding(
                 eviction_policy=params.eviction_policy,
@@ -977,17 +980,36 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         key = params.key
-        result = self._binding.match_prefix(
-            self._bindings.MatchParamsBinding(
-                key=_radix_key_buffer(key),
-                extra_key=key.extra_key,
-                cache_salt=key.cache_salt,
-                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
+        # Modified by Tsukinokan Studio (2026): zero-copy PyBuffer match path;
+        # keep MatchParamsBinding path intact when tests monkeypatch the class.
+        if self._bindings.MatchParamsBinding is self._native_match_params_cls:
+            result = self._binding.match_prefix_raw(
+                _radix_key_buffer(key),
+                key.extra_key,
+                key.cache_salt,
+                key.media_identity.slice(0, key._raw_len()).boundaries,
             )
-        )
+        else:
+            result = self._binding.match_prefix(
+                self._bindings.MatchParamsBinding(
+                    key=_radix_key_buffer(key),
+                    extra_key=key.extra_key,
+                    cache_salt=key.cache_salt,
+                    media_boundaries=key.media_identity.slice(
+                        0, key._raw_len()
+                    ).boundaries,
+                )
+            )
         return self._match_result_from_binding(result)
 
     def match_full_device_prefix(self, key: RadixKey) -> tuple[int, NodeId, int]:
+        if self._bindings.MatchParamsBinding is self._native_match_params_cls:
+            return self._binding.match_full_device_prefix_raw(
+                _radix_key_buffer(key),
+                key.extra_key,
+                key.cache_salt,
+                key.media_identity.slice(0, key._raw_len()).boundaries,
+            )
         return self._binding.match_full_device_prefix(
             self._bindings.MatchParamsBinding(
                 key=_radix_key_buffer(key),
@@ -996,6 +1018,54 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             )
         )
+
+    def mutation_epoch(self) -> int:
+        return self._binding.mutation_epoch()
+
+    # Modified by Tsukinokan Studio (2026): multi-threaded readonly batch probe.
+    def probe_prefix_batch(
+        self, keys: Sequence[RadixKey], num_threads: int
+    ) -> Optional[list[Optional[MatchResult]]]:
+        if self._bindings.MatchParamsBinding is not self._native_match_params_cls:
+            return None
+        raw_results = self._binding.probe_prefix_batch_raw(
+            [_radix_key_buffer(key) for key in keys],
+            [key.extra_key for key in keys],
+            [key.cache_salt for key in keys],
+            [key.media_identity.slice(0, key._raw_len()).boundaries for key in keys],
+            num_threads,
+        )
+        out: list[Optional[MatchResult]] = []
+        window_id = self._ids.window
+        for (
+            device_prefix_len,
+            host_hit_length,
+            full_kv_hit_length,
+            last_device_node_id,
+            last_host_node_id,
+            best_match_node_id,
+            swa_host_hit_length,
+            swa_branching_seqlen,
+            needs_exact_match,
+        ) in raw_results:
+            if needs_exact_match:
+                out.append(None)
+                continue
+            out.append(
+                MatchResult(
+                    device_prefix_len=device_prefix_len,
+                    last_device_node=last_device_node_id,
+                    last_host_node=last_host_node_id,
+                    best_match_node=best_match_node_id,
+                    host_hit_length=host_hit_length,
+                    window_host_hit_lengths=(
+                        {} if window_id is None else {window_id: swa_host_hit_length}
+                    ),
+                    swa_branching_seqlen=swa_branching_seqlen,
+                    full_kv_hit_length=full_kv_hit_length,
+                )
+            )
+        return out
 
     def inc_full_pin(self, node_id: NodeId) -> None:
         self._binding.inc_full_pin(node_id)

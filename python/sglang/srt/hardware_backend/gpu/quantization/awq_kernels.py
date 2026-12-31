@@ -71,6 +71,69 @@ else:
             pass
 
 
+def _is_sm70_cuda_device(device: torch.device) -> bool:
+    if torch.version.hip is not None or device.type != "cuda":
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability(device)
+    except Exception:
+        return False
+    return (major, minor) == (7, 0)
+
+
+def _tsuki_repack_awq_to_sm70_exllama(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Repack AutoAWQ ``[K, N//8]`` weights into SM70 ExLlama ``[N, K//8]`` layout.
+
+    AutoAWQ packs output columns in ``[0, 4, 1, 5, 2, 6, 3, 7]`` nibble order
+    along dim 1 for both ``qweight`` and ``qzeros`` (no ``+1`` zero-point bias).
+    Uses pure-Rust E5 CPU repack when active (zero GPU temp VRAM spike), else
+    processes K in bounded GPU chunks.
+    """
+    from sglang.srt.model_loader.rust_loader import rust_repack_awq_to_sm70_exllama
+
+    rust_res = rust_repack_awq_to_sm70_exllama(qweight, scales, qzeros, group_size)
+    if rust_res is not None:
+        return rust_res
+
+    device = qweight.device
+    k, n8 = qweight.shape
+    n = n8 * 8
+    num_groups = k // group_size
+    out_qw = torch.empty((n, k // 8), dtype=torch.int32, device=device)
+
+    awq_shifts = torch.tensor(
+        [0, 16, 4, 20, 8, 24, 12, 28], dtype=torch.int32, device=device
+    )
+    seq_shifts = torch.tensor(
+        [0, 4, 8, 12, 16, 20, 24, 28], dtype=torch.int32, device=device
+    )
+    # ExLlama shift for logical k offset j (0..7): (j // 2) * 4 + (j % 2) * 16.
+    exl_shifts = torch.tensor(
+        [0, 16, 4, 20, 8, 24, 12, 28], dtype=torch.int32, device=device
+    )
+
+    k_chunk = 256  # multiple of 8; temp buffer is ~256 * N * 4B
+    for k0 in range(0, k, k_chunk):
+        k1 = min(k, k0 + k_chunk)
+        # [ck, n8, 8] -> [ck, n] nibbles in 0..15
+        nib = ((qweight[k0:k1].unsqueeze(-1) >> awq_shifts) & 0xF).reshape(k1 - k0, n)
+        # [n, ck // 8, 8] -> pack with ExLlama shifts -> [n, ck // 8]
+        nib_t = nib.t().reshape(n, (k1 - k0) // 8, 8)
+        packed = (nib_t << exl_shifts).sum(dim=-1, dtype=torch.int32)
+        out_qw[:, k0 // 8 : k1 // 8].copy_(packed)
+
+    # qzeros: [num_groups, n8] AWQ order -> [n8, num_groups] LSB-first sequential.
+    qz_nib = (qzeros.unsqueeze(-1) >> awq_shifts) & 0xF  # [G, n8, 8]
+    out_qz = (qz_nib << seq_shifts).sum(dim=-1, dtype=torch.int32).t().contiguous()
+    out_scales = scales.t().contiguous()
+    return out_qw, out_scales, out_qz
+
+
 class AWQLinearKernel:
     def __init__(self, quant_config: Optional[QuantizationConfig] = None):
         self.quant_config = quant_config
@@ -79,6 +142,41 @@ class AWQLinearKernel:
         layer.qweight = torch.nn.Parameter(layer.qweight.data, requires_grad=False)
         layer.qzeros = torch.nn.Parameter(layer.qzeros.data, requires_grad=False)
         layer.scales = torch.nn.Parameter(layer.scales.data, requires_grad=False)
+        layer._tsuki_sm70_awq = False
+
+        if (
+            self.quant_config is not None
+            and self.quant_config.weight_bits == 4
+            and _is_sm70_cuda_device(layer.qweight.device)
+            and layer.qweight.dtype is torch.int32
+            and layer.qzeros.dtype is torch.int32
+            and layer.scales.dtype is torch.float16
+        ):
+            k = layer.qweight.shape[0]
+            group_size = k if self.quant_config.group_size == -1 else int(self.quant_config.group_size)
+            if (
+                group_size > 0
+                and k % 16 == 0
+                and k % group_size == 0
+                and layer.qzeros.shape[0] == k // group_size
+                and layer.qzeros.shape[1] == layer.qweight.shape[1]
+            ):
+                from sglang.srt.layers.quantization.marlin_utils import (
+                    tsuki_sm70_marlin_gemm_available,
+                )
+
+                if tsuki_sm70_marlin_gemm_available():
+                    qw, sc, qz = _tsuki_repack_awq_to_sm70_exllama(
+                        layer.qweight.data,
+                        layer.scales.data,
+                        layer.qzeros.data,
+                        group_size,
+                    )
+                    replace_parameter(layer, "qweight", qw)
+                    replace_parameter(layer, "scales", sc)
+                    replace_parameter(layer, "qzeros", qz)
+                    layer._tsuki_sm70_group_size = group_size
+                    layer._tsuki_sm70_awq = True
 
     def apply(
         self,
@@ -86,6 +184,36 @@ class AWQLinearKernel:
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_tsuki_sm70_awq", False):
+            from sglang.kernels.ops.quantization.tsuki_sm70_marlin_gemm import (
+                can_use_tsuki_sm70_marlin,
+                tsuki_sm70_marlin_gemm,
+            )
+
+            reshaped_x = x.reshape(-1, x.shape[-1])
+            if not reshaped_x.is_contiguous():
+                reshaped_x = reshaped_x.contiguous()
+            group_size = layer._tsuki_sm70_group_size
+            if can_use_tsuki_sm70_marlin(
+                reshaped_x,
+                layer.qweight,
+                layer.scales,
+                group_size=group_size,
+                qzeros=layer.qzeros,
+            ):
+                out = tsuki_sm70_marlin_gemm(
+                    reshaped_x,
+                    layer.qweight,
+                    layer.scales,
+                    group_size=group_size,
+                    qzeros=layer.qzeros,
+                    zp_bias=0,
+                    qzeros_add1=False,
+                )
+                if bias is not None:
+                    out.add_(bias)
+                return out.reshape(x.shape[:-1] + (out.shape[-1],))
+
         qweight = layer.qweight
         scales = layer.scales
         qzeros = layer.qzeros

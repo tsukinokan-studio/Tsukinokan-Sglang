@@ -595,6 +595,16 @@ class UnifiedTreeCoreInterface(ABC):
         """Whether matching every waiting request is cheap enough for scheduling."""
         return False
 
+    # Modified by Tsukinokan Studio (2026): monotonic structural mutation counter (-1 = unsupported).
+    def mutation_epoch(self) -> int:
+        return -1
+
+    # Modified by Tsukinokan Studio (2026): opt-in readonly parallel batch probe.
+    def probe_prefix_batch(
+        self, keys: Sequence[RadixKey], num_threads: int
+    ) -> Optional[list[Optional[MatchResult]]]:
+        return None
+
     @property
     @abstractmethod
     def empty_match_result(self) -> MatchResult:

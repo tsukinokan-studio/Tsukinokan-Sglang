@@ -1,7 +1,10 @@
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 """CUDA kernels and tensor transforms for simple QSA."""
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -27,6 +30,11 @@ def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
     return key_groups.float().mean(dim=1).to(key_groups.dtype)
 
 
+@lru_cache(maxsize=8)
+def _cached_cuda_sm(device_index: Optional[int]) -> tuple[int, int]:
+    return torch.cuda.get_device_capability(device_index)
+
+
 def qsa_fast_topk(
     logits: torch.Tensor,
     row_starts: torch.Tensor,
@@ -50,7 +58,7 @@ def qsa_fast_topk(
         return fast_topk(logits, lengths, topk, starts)
 
     if logits.is_cuda:
-        sm = torch.cuda.get_device_capability(logits.device) if _is_cuda else (0, 0)
+        sm = _cached_cuda_sm(logits.device.index) if _is_cuda else (0, 0)
         pre_sm75 = _is_cuda and sm < (7, 5)
         if is_batch_invariant_mode_enabled() and not is_hip() and not pre_sm75:
             from flashinfer import TopKTieBreak, top_k_ragged_transform
@@ -307,7 +315,8 @@ def triton_expand_qsa_block_indices(
     return output
 
 
-@triton.jit
+# Both ints vary per batch; do not recompile on them.
+@triton.jit(do_not_specialize=["table_stride", "total_blocks"])
 def _gather_qsa_compressed_keys_kernel(
     compressed,
     output,

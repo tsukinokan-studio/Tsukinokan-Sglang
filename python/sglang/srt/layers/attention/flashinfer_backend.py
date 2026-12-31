@@ -442,7 +442,13 @@ class FlashInferAttnBackend(AttentionBackend):
             ),
         )
         self.page_size = model_runner.page_size
+        self.sliding_window_size = model_runner.sliding_window_size
         self.skip_prefill = skip_prefill
+        # Modified by Tsukinokan Studio (2026): opt-in compact CUDA graph buffers.
+        self.compact_cg_buffers = bool(
+            model_runner.server_args.tsukinokan_sglang_flashinfer_compact_cg_buffers
+        )
+        self._cg_max_num_tokens = 0
         self.is_multimodal = model_runner.model_config.is_multimodal
         assert not (
             model_runner.sliding_window_size is not None
@@ -1037,7 +1043,8 @@ class FlashInferAttnBackend(AttentionBackend):
             in_capture
             and forward_mode.is_target_verify()
             and spec_info is not None
-            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and spec_info.spec_input_type
+            in (SpecInputType.DFLASH_VERIFY, SpecInputType.CLOVER_VERIFY)
             and getattr(spec_info, "custom_mask", None) is None
             and self.prefill_backend == "fa2"
             # Host-rebuilt layout only matches full attention (single wrapper);
@@ -1290,10 +1297,13 @@ class FlashInferAttnBackend(AttentionBackend):
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}
         self.draft_extend_cuda_graph_metadata = {}
+        self._cg_max_num_tokens = max_num_tokens
 
+        # Keep token-level units (FlashInfer wrappers are planned with page_size=1).
         if kv_indices_buf is None:
+            kv_indices_rows = max_bs if self.compact_cg_buffers else max_num_tokens
             cuda_graph_kv_indices = torch.zeros(
-                (max_num_tokens * self.max_kv_len,),
+                (kv_indices_rows * self.max_kv_len,),
                 dtype=torch.int32,
                 device="cuda",
             )
@@ -1306,6 +1316,20 @@ class FlashInferAttnBackend(AttentionBackend):
             # shared indices.
             assert self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
             self.cuda_graph_kv_indices = [window_kv_indices_buf, cuda_graph_kv_indices]
+        elif (
+            self.compact_cg_buffers
+            and self.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+            and self.sliding_window_size is not None
+        ):
+            window_kv_len = min(
+                self.max_kv_len, self.sliding_window_size + max_num_tokens + 1
+            )
+            window_buf = torch.zeros(
+                (max_bs * window_kv_len,),
+                dtype=torch.int32,
+                device="cuda",
+            )
+            self.cuda_graph_kv_indices = [window_buf, cuda_graph_kv_indices]
         else:
             self.cuda_graph_kv_indices = [cuda_graph_kv_indices] + [
                 cuda_graph_kv_indices.clone() for _ in range(self.num_wrappers - 1)
@@ -1326,11 +1350,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.cuda_graph_kv_indices[i][0] = 0
 
         if not self.skip_prefill:
-            self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.max_kv_len),
-                dtype=torch.uint8,
-                device="cuda",
-            )
+            if self.compact_cg_buffers:
+                self.cuda_graph_custom_mask = None
+            else:
+                self.cuda_graph_custom_mask = torch.zeros(
+                    (max_num_tokens * self.max_kv_len),
+                    dtype=torch.uint8,
+                    device="cuda",
+                )
             self.cuda_graph_qk_indptr = [x.clone() for x in self.kv_indptr]
             self.cuda_graph_qo_indptr = [x.clone() for x in self.kv_indptr]
 
@@ -1372,6 +1399,12 @@ class FlashInferAttnBackend(AttentionBackend):
         # For cases like DFLASH draft (ENCODER_ONLY / non-causal) we do NOT use a
         # custom mask, so we must avoid initializing `custom_mask_buf`, otherwise
         # FlashInfer will treat the (zero) buffer as a real mask and block attention.
+        if use_custom_mask and self.cuda_graph_custom_mask is None:
+            self.cuda_graph_custom_mask = torch.zeros(
+                (self._cg_max_num_tokens * self.max_kv_len,),
+                dtype=torch.uint8,
+                device="cuda",
+            )
         wrappers = []
         for i in range(self.num_wrappers):
             extra = (
@@ -3075,33 +3108,14 @@ def should_use_tensor_core(
     num_attention_heads: int,
     num_kv_heads: int,
 ) -> bool:
-    """
-    Determine whether to use tensor cores for attention computation.
-
-    Args:
-        kv_cache_dtype: Data type of the KV cache
-        num_attention_heads: Number of attention heads
-        num_kv_heads: Number of key/value heads
-
-    Returns:
-        bool: Whether to use tensor cores
-    """
-    forced = envs.SGLANG_FLASHINFER_USE_TENSOR_CORE.get()
-    if forced is not None:
-        return forced
-
-    # Try to use _grouped_size_compiled_for_decode_kernels if available
-    # This is for flashinfer <=0.1.6. Otherwise, there is an accuracy bug
+    """Use the compiled group sizes on older FlashInfer builds, then GQA and KV dtype."""
+    # FlashInfer <= 0.1.6 needs this check for correctness.
     try:
         from flashinfer.decode import _grouped_size_compiled_for_decode_kernels
 
-        if not _grouped_size_compiled_for_decode_kernels(
-            num_attention_heads,
-            num_kv_heads,
-        ):
-            return True
-        else:
-            return False
+        return not _grouped_size_compiled_for_decode_kernels(
+            num_attention_heads, num_kv_heads
+        )
     except (ImportError, AttributeError):
         pass
 

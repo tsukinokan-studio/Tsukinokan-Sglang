@@ -1,12 +1,15 @@
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 from __future__ import annotations
 
 from typing import Tuple
 
 import torch
 import triton
+import triton.language as tl
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_mlu, is_musa, is_xpu
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -14,6 +17,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
+_is_mlu = is_mlu()
 
 if _is_cuda or _is_hip or _is_xpu or _is_musa:
     from sglang.kernels.ops.moe import moe_align_block_size as sgl_moe_align_block_size
@@ -27,6 +31,9 @@ if _is_cuda:
         SMALL_NUMEL_LIMIT,
         moe_align_small_numel,
     )
+
+if _is_mlu:
+    from sglang.kernels.ops.moe.moe_align_mlu import moe_align_block_size_mlu
 
 # The default CUDA kernel scans its buckets with one block of 1024 threads; the JIT
 # kernel handles up to 8192 buckets.
@@ -50,6 +57,104 @@ def _is_pre_sm75_cuda() -> bool:
     return cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5)
 
 
+@triton.jit
+def _tsuki_sm70_moe_align_count_kernel(
+    topk_ids_ptr,
+    counts_ptr,
+    numel,
+    num_buckets,
+    IGNORE_INVALID: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0) * BLOCK
+    for start in range(pid * BLOCK, numel, stride):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < numel
+        eid = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        if IGNORE_INVALID:
+            eid = tl.maximum(eid, -1)
+        bucket = eid + 1
+        valid = mask & (bucket >= 0) & (bucket < num_buckets)
+        tl.atomic_add(counts_ptr + bucket, 1, mask=valid)
+
+
+@triton.jit
+def _tsuki_sm70_moe_align_prefix_blocks_kernel(
+    counts_ptr,
+    cumsum_ptr,
+    cursors_ptr,
+    expert_ids_ptr,
+    num_tokens_post_pad_ptr,
+    num_buckets,
+    max_blocks,
+    block_size,
+    IGNORE_INVALID: tl.constexpr,
+    WRITE_INACTIVE: tl.constexpr,
+    PAD_EXPERT_IDS: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK_B)
+    mask = offs < num_buckets
+    cnt = tl.load(counts_ptr + offs, mask=mask, other=0)
+    padded = ((cnt + block_size - 1) // block_size) * block_size
+    if IGNORE_INVALID:
+        padded = tl.where(offs == 0, 0, padded)
+    inclusive = tl.cumsum(padded, axis=0)
+    starts = inclusive - padded
+    tl.store(cumsum_ptr + offs, starts, mask=mask)
+    tl.store(cursors_ptr + offs, starts, mask=mask)
+
+    # Extract total from last valid lane.
+    is_last = offs == (num_buckets - 1)
+    total = tl.sum(tl.where(is_last, inclusive, 0), axis=0)
+    if tl.program_id(0) == 0:
+        tl.store(cumsum_ptr + num_buckets, total)
+        tl.store(num_tokens_post_pad_ptr + 0, total)
+        if WRITE_INACTIVE:
+            inactive_cnt = tl.sum(tl.where(offs == 0, padded, 0), axis=0)
+            tl.store(num_tokens_post_pad_ptr + 1, inactive_cnt // block_size)
+
+    # Fill expert_ids for each block belonging to bucket offs.
+    b_start = starts // block_size
+    b_count = padded // block_size
+    for i in range(0, tl.max(b_count, axis=0)):
+        active = mask & (i < b_count)
+        tl.store(expert_ids_ptr + b_start + i, offs - 1, mask=active)
+
+    if PAD_EXPERT_IDS:
+        total_blocks = total // block_size
+        for base in range(total_blocks, max_blocks, BLOCK_B):
+            bo = base + offs
+            tl.store(expert_ids_ptr + bo, -1, mask=bo < max_blocks)
+
+
+@triton.jit
+def _tsuki_sm70_moe_align_scatter_kernel(
+    topk_ids_ptr,
+    cursors_ptr,
+    sorted_ids_ptr,
+    numel,
+    num_buckets,
+    IGNORE_INVALID: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0) * BLOCK
+    for start in range(pid * BLOCK, numel, stride):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < numel
+        eid = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        if IGNORE_INVALID:
+            eid = tl.maximum(eid, -1)
+        bucket = eid + 1
+        valid = mask & (bucket >= 0) & (bucket < num_buckets)
+        if IGNORE_INVALID:
+            valid = valid & (bucket != 0)
+        pos = tl.atomic_add(cursors_ptr + bucket, 1, mask=valid)
+        tl.store(sorted_ids_ptr + pos, offs.to(tl.int32), mask=valid)
+
+
 def _moe_align_block_size_pre_sm75(
     topk_ids: torch.Tensor,
     num_buckets: int,
@@ -63,41 +168,65 @@ def _moe_align_block_size_pre_sm75(
     write_inactive_prefix_count: bool = False,
     pad_expert_ids: bool = False,
 ) -> None:
-    """Pure-PyTorch ``moe_align_block_size`` for pre-SM75 CUDA devices.
+    """SM70/pre-SM75 ``moe_align_block_size`` using CUDA-graph-safe Triton kernels.
 
-    Neither the AOT ``sgl_kernel`` binary (no SM70 image, unchecked launch
-    errors) nor the CUDA C++ JIT backend (CUDA 13 nvcc dropped sm_70) can serve
-    Tesla V100 and older, so this reproduces the kernel's "+1 offset" bucket
-    contract with SM70-native torch ops only:
-
-    - bucket = expert_id + 1; ids must live in ``[-1, num_buckets - 2]``.
-      ``ignore_invalid_expert`` drops negative ids instead (AOT semantics).
-    - every bucket's population is padded up to a ``block_size`` multiple and
-      buckets are laid out in ascending bucket order;
-    - ``sorted_ids`` is pre-filled with the pre-filter ``topk_ids.numel()``
-      (the sentinel both the CUDA kernel and ``fused_moe.py``'s
-      ``num_valid_tokens`` use, even when ``ignore_invalid_expert`` drops
-      negative ids) and real token indices are scattered at their stable
-      intra-bucket ranks (the CUDA kernel's atomicAdd order is
-      scheduling-dependent; stability is invisible to consumers);
-    - ``expert_ids[b]`` = bucket - 1 per used block; blocks past the published
-      total read -1 (the ``pad_expert_ids`` convention, applied unconditionally
-      because consumers only read below ``num_tokens_post_pad``);
-    - ``cumsum_buffer`` receives the exclusive bucket starts plus the total,
-      mirroring the kernel's ``cumsum`` output.
-
-    Everything stays on-device (no ``.item()``), so the routine is CUDA-graph
-    capture safe.
+    Falls back to pure PyTorch on CPU or when ``num_buckets > 4096``.
+    Matches the "+1 offset" bucket contract without ``torch.argsort`` or
+    ``searchsorted`` host/device stalls.
     """
     device = topk_ids.device
-    # Pad-slot sentinel: both the CUDA kernel and fused_moe.py's
-    # num_valid_tokens use the *pre-filter* topk_ids.numel(), so capture it
-    # before any invalid experts are dropped.
     fill_value = topk_ids.numel()
-    flat = topk_ids.reshape(-1)
-    if ignore_invalid_expert:
-        flat = flat[flat >= 0]
+    flat = topk_ids.reshape(-1).contiguous()
     numel = flat.numel()
+
+    if topk_ids.is_cuda and num_buckets <= 4096:
+        counts = torch.zeros(num_buckets, dtype=torch.int32, device=device)
+        cursors = torch.empty(num_buckets, dtype=torch.int32, device=device)
+        sorted_ids.fill_(fill_value)
+        if numel > 0:
+            n_grid = min(triton.cdiv(numel, 512), 64)
+            _tsuki_sm70_moe_align_count_kernel[(n_grid,)](
+                flat,
+                counts,
+                numel,
+                num_buckets,
+                IGNORE_INVALID=ignore_invalid_expert,
+                BLOCK=512,
+                num_warps=4,
+            )
+        block_b = max(32, triton.next_power_of_2(num_buckets))
+        _tsuki_sm70_moe_align_prefix_blocks_kernel[(1,)](
+            counts,
+            cumsum_buffer,
+            cursors,
+            expert_ids,
+            num_tokens_post_pad,
+            num_buckets,
+            expert_ids.numel(),
+            block_size,
+            IGNORE_INVALID=ignore_invalid_expert,
+            WRITE_INACTIVE=write_inactive_prefix_count,
+            PAD_EXPERT_IDS=pad_expert_ids,
+            BLOCK_B=block_b,
+            num_warps=4 if block_b <= 512 else 8,
+        )
+        if numel > 0:
+            n_grid = min(triton.cdiv(numel, 512), 64)
+            _tsuki_sm70_moe_align_scatter_kernel[(n_grid,)](
+                flat,
+                cursors,
+                sorted_ids,
+                numel,
+                num_buckets,
+                IGNORE_INVALID=ignore_invalid_expert,
+                BLOCK=512,
+                num_warps=4,
+            )
+        return
+
+    if ignore_invalid_expert:
+        # Keep original route indices and avoid a dynamic-size CUDA nonzero.
+        flat = flat.clamp_min(-1)
 
     buckets = flat.to(torch.int64) + 1 if numel else torch.empty(
         0, dtype=torch.int64, device=device
@@ -107,6 +236,9 @@ def _moe_align_block_size_pre_sm75(
         counts.scatter_add_(0, buckets, torch.ones_like(buckets, dtype=torch.int32))
 
     padded = ((counts + (block_size - 1)) // block_size) * block_size
+    if ignore_invalid_expert:
+        # Keep counts[0] for intra-bucket ranks, but publish no inactive blocks.
+        padded[0] = 0
     starts = torch.zeros(num_buckets + 1, dtype=torch.int32, device=device)
     torch.cumsum(padded, 0, out=starts[1:])
     total = starts[num_buckets]
@@ -115,7 +247,7 @@ def _moe_align_block_size_pre_sm75(
     cumsum_buffer[: num_buckets + 1] = starts
     num_tokens_post_pad[0] = total
     if write_inactive_prefix_count:
-        num_tokens_post_pad[1] = (counts[0] + (block_size - 1)) // block_size
+        num_tokens_post_pad[1] = padded[0] // block_size
 
     # Per-block expert id: binary-search each block's start offset in `starts`.
     max_blocks = expert_ids.numel()
@@ -141,6 +273,12 @@ def _moe_align_block_size_pre_sm75(
             exclusive_counts[sorted_buckets]
         )
         pos = starts[sorted_buckets] + rank
+        if ignore_invalid_expert:
+            # Each ignored route reserves at least one slot in the original
+            # capacity. Write sentinels there, outside the published blocks.
+            inactive = sorted_buckets == 0
+            pos = torch.where(inactive, total + rank, pos)
+            order = torch.where(inactive, fill_value, order)
         sorted_ids[pos] = order.to(torch.int32)
 
 
@@ -230,6 +368,14 @@ def moe_align_block_size(
             )
     # ===== END TO BE REFACTORED ====
 
+    if _is_mlu:
+        return moe_align_block_size_mlu(
+            topk_ids=topk_ids,
+            block_size=block_size,
+            num_experts=num_experts,
+            ignore_invalid_expert=ignore_invalid_expert,
+        )
+
     if topk_ids.numel() < num_experts + 1:
         max_num_tokens_padded = topk_ids.numel() * block_size
     else:
@@ -251,7 +397,7 @@ def moe_align_block_size(
     )
 
     pairwise_available = _is_cuda and not (ignore_invalid_expert or pad_expert_ids)
-    if _is_cuda and allow_single_cta:
+    if _is_cuda and allow_single_cta and not pre_sm75:
         threads = select_single_cta_threads(
             topk_ids.numel(),
             num_experts + 1,
@@ -310,16 +456,7 @@ def moe_align_block_size(
         return sorted_ids, expert_ids, num_tokens_post_pad
 
     small_batch_no_cumsum = topk_ids.numel() < 1024 and num_experts + 1 <= 64
-    use_jit_align = (
-        return_inactive_prefix_count
-        or pad_expert_ids
-        or use_lora_jit
-        or (
-            _is_cuda
-            and not ignore_invalid_expert
-            and num_experts + 1 > _CUDA_DEFAULT_MAX_BUCKETS
-        )
-    )
+    use_jit_align = _is_cuda or use_lora_jit
     cumsum_buffer = (
         None
         if use_jit_align and small_batch_no_cumsum
@@ -331,7 +468,7 @@ def moe_align_block_size(
         )
 
         jit_moe_align_block_size(
-            topk_ids,
+            topk_ids.contiguous(),
             num_experts + 1,
             block_size,
             sorted_ids,
@@ -341,6 +478,7 @@ def moe_align_block_size(
             True,
             write_inactive_prefix_count=return_inactive_prefix_count,
             pad_expert_ids=pad_expert_ids,
+            ignore_invalid_expert=ignore_invalid_expert,
             # Skip single-CTA when disallowed or when buckets exceed one CTA.
             try_single_cta=(
                 allow_single_cta and num_experts + 1 <= _CUDA_DEFAULT_MAX_BUCKETS

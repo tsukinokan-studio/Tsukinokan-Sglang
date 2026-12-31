@@ -1,3 +1,6 @@
+//! Modified by Tsukinokan Studio (2026): SSE keepalive on the completions
+//! stream (`--Tsukinokan-Sglang-sse-keepalive-interval-sec`).
+//!
 //! OpenAI legacy text-completion endpoint and wire shaping.
 
 use std::collections::BTreeMap;
@@ -32,7 +35,7 @@ use crate::message::request::{GenerateRequest, PromptTokenIdsSlot, max_batch_req
 use crate::message::response::ChunkExtras;
 use crate::message::sampling::SamplingParams;
 use crate::message::types::{OneOrMany, TokenIds};
-use crate::utils::response::sse_response;
+use crate::utils::response::sse_response_with_keepalive;
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().declared_route("/v1/completions", post(completions))
@@ -277,7 +280,10 @@ async fn completions(
             state.server_args.enable_cache_report,
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
-        sse_response(s)
+        sse_response_with_keepalive(
+            s,
+            state.server_args.tsukinokan_sglang_sse_keepalive_interval_sec,
+        )
     } else {
         unary_completion(
             submitted,

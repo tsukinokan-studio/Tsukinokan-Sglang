@@ -30,6 +30,8 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
+from sglang.kernels.ops.mamba.gdp import prepare_gdp, seed_gdp_verify
+from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_text_config
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
@@ -41,7 +43,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     mamba_track_aligned_len,
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.runtime_context import get_exec, mamba_cache_chunk_size
 
 
 def gdp_split_conv_output(
@@ -81,6 +83,59 @@ def gdp_gates(
     beta = b.float().sigmoid().reshape(-1, A_log.shape[0])
     assert beta.shape[0] == a.shape[0] * num_householder
     return log_alpha.exp(), beta
+
+
+def gdp_prefill_fla(
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Exact n-Householder GDP prefill via n*T reduction to Triton FLA
+    ``chunk_gated_delta_rule`` (updates ``ssm_states[cache_indices]`` in place)."""
+    from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+
+    num_tokens, n, num_heads, head_k_dim = key.shape
+    head_v_dim = value.shape[-1]
+    if num_tokens == 0:
+        return value.new_empty((0, num_heads, head_v_dim))
+
+    log_alpha = alpha.float().clamp_min(1e-38).log()
+    q_exp = query.new_zeros((1, num_tokens, n, num_heads, head_k_dim))
+    q_exp[0, :, n - 1] = query
+    q_exp = q_exp.view(1, num_tokens * n, num_heads, head_k_dim)
+
+    k_exp = key.reshape(1, num_tokens * n, num_heads, head_k_dim).contiguous()
+    v_exp = value.reshape(1, num_tokens * n, num_heads, head_v_dim).contiguous()
+
+    g_exp = torch.zeros(
+        (1, num_tokens, n, num_heads), dtype=torch.float32, device=query.device
+    )
+    g_exp[0, :, 0] = log_alpha
+    g_exp = g_exp.view(1, num_tokens * n, num_heads)
+
+    b_exp = beta.float().reshape(1, num_tokens * n, num_heads).contiguous()
+    cu_exp = cu_seqlens.to(torch.int64) * n
+
+    o_exp, *_ = chunk_gated_delta_rule(
+        q=q_exp,
+        k=k_exp,
+        v=v_exp,
+        g=g_exp,
+        beta=b_exp,
+        initial_state=ssm_states,
+        initial_state_indices=cache_indices.to(torch.int32).contiguous(),
+        cu_seqlens=cu_exp,
+        head_first=False,
+        use_qk_l2norm_in_kernel=True,
+        inplace_update=True,
+    )
+    return o_exp[0, n - 1 :: n].contiguous()
 
 
 def gdp_prefill_flashinfer(
@@ -162,6 +217,7 @@ def gdp_verify_flashinfer(
     scratch: torch.Tensor,
     scratch_rows: torch.Tensor,
     num_draft_tokens: int,
+    use_fused_seed: bool = False,
 ) -> torch.Tensor:
     """Target verify of ``T`` chained draft tokens per row. The state after
     token ``t`` lands in ``scratch[scratch_rows[b], t]``; the live pool slot is
@@ -172,39 +228,166 @@ def gdp_verify_flashinfer(
     batch = num_tokens // num_draft_tokens
     head_v_dim = value.shape[-1]
     flat = scratch.view(-1, *scratch.shape[2:])
-    base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
     slots = cache_indices[:batch]
-    # Seed step 0 with the live state: the kernel reads a row's state before it
-    # writes that row's token-0 state over it.
-    flat[base] = ssm_states[slots.clamp(min=0).long()]
-    steps = torch.arange(num_draft_tokens, device=base.device)
+    # Cake reads step zero before overwriting it with the first proposed state.
+    if (
+        use_fused_seed
+        and batch
+        and ssm_states.is_cuda
+        and ssm_states[0].is_contiguous()
+        and flat[0].is_contiguous()
+        and slots.is_contiguous()
+        and scratch_rows.is_contiguous()
+    ):
+        initial, destinations = seed_gdp_verify(
+            ssm_states, flat, slots, scratch_rows, num_draft_tokens
+        )
+    else:
+        base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
+        flat[base] = ssm_states[slots.clamp(min=0).long()]
+        steps = torch.arange(num_draft_tokens, device=base.device)
+        initial = torch.where(slots >= 0, base, -1).to(torch.int32)
+        destinations = (base[:, None] + steps).to(torch.int32)
     out, _ = cake_gated_delta_product_mtp(
         q=query.view(batch, num_draft_tokens, num_heads, head_k_dim),
         k=key.view(batch, num_draft_tokens, n, num_heads, head_k_dim),
         v=value.view(batch, num_draft_tokens, n, num_heads, head_v_dim),
         initial_state=flat,
-        initial_state_indices=torch.where(slots >= 0, base, -1).to(torch.int32),
+        initial_state_indices=initial,
         A_log=layer.A_log,
         a=a.view(batch, num_draft_tokens, num_heads),
         dt_bias=layer.dt_bias,
         b=b.view(batch, num_draft_tokens, n, num_heads),
-        ssm_state_indices=(base[:, None] + steps).to(torch.int32),
+        ssm_state_indices=destinations,
         disable_state_update=False,
         use_qk_l2norm=True,
     )
     return out.view(num_tokens, num_heads, head_v_dim)
 
 
+def gdp_decode_fla(
+    *,
+    layer: RadixLinearAttention,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> torch.Tensor:
+    """One token per row through Triton FLA ``fused_recurrent_gated_delta_rule_update``
+    (exact n-Householder expansion for < SM90 GPUs)."""
+    from sglang.kernels.ops.attention.fla.fused_recurrent import (
+        fused_recurrent_gated_delta_rule_update,
+    )
+
+    batch, n, num_heads, head_k_dim = key.shape
+    head_v_dim = value.shape[-1]
+    if batch == 0:
+        return value.new_empty((0, num_heads, head_v_dim))
+
+    alpha, beta = gdp_gates(
+        A_log=layer.A_log,
+        dt_bias=layer.dt_bias,
+        a=a,
+        b=b,
+        num_householder=n,
+    )
+    log_alpha = alpha.float().clamp_min(1e-38).log()
+    q_exp = query.new_zeros((batch, n, num_heads, head_k_dim))
+    q_exp[:, n - 1] = query
+    g_exp = torch.zeros(
+        (batch, n, num_heads), dtype=torch.float32, device=query.device
+    )
+    g_exp[:, 0] = log_alpha
+    b_exp = beta.float().reshape(batch, n, num_heads).contiguous()
+    o_exp = fused_recurrent_gated_delta_rule_update(
+        q=q_exp.contiguous(),
+        k=key.contiguous(),
+        v=value.contiguous(),
+        g=g_exp.contiguous(),
+        beta=b_exp,
+        initial_state_source=ssm_states,
+        initial_state_indices=cache_indices.to(torch.int32).contiguous(),
+        use_qk_l2norm_in_kernel=True,
+        disable_state_update=False,
+    )
+    return o_exp[:, n - 1].contiguous()
+
+
+def gdp_verify_fla(
+    *,
+    layer: RadixLinearAttention,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    scratch: torch.Tensor,
+    scratch_rows: torch.Tensor,
+    num_draft_tokens: int,
+) -> torch.Tensor:
+    """Target verify fallback for < SM90 GPUs using Triton FLA recurrent steps.
+
+    Leaves live ``ssm_states`` untouched and populates ``scratch[scratch_rows[b], t]``
+    sync-free without host readbacks.
+    """
+    num_tokens, n, num_heads, head_k_dim = key.shape
+    head_v_dim = value.shape[-1]
+    if num_tokens == 0:
+        return value.new_empty((0, num_heads, head_v_dim))
+
+    batch = num_tokens // num_draft_tokens
+    slots = cache_indices[:batch]
+    valid = slots >= 0
+    work_state = ssm_states[slots.clamp(min=0).long()].clone()
+    work_indices = torch.where(
+        valid,
+        torch.arange(batch, device=slots.device, dtype=torch.int32),
+        torch.full((batch,), -1, device=slots.device, dtype=torch.int32),
+    )
+    safe_rows = scratch_rows[:batch].clamp(min=0).long()
+    valid_mask = valid.view(batch, 1, 1, 1)
+
+    q_steps = query.view(batch, num_draft_tokens, num_heads, head_k_dim)
+    k_steps = key.view(batch, num_draft_tokens, n, num_heads, head_k_dim)
+    v_steps = value.view(batch, num_draft_tokens, n, num_heads, head_v_dim)
+    a_steps = a.view(batch, num_draft_tokens, num_heads)
+    b_steps = b.view(batch, num_draft_tokens, n, num_heads)
+
+    out_steps = value.new_empty((batch, num_draft_tokens, num_heads, head_v_dim))
+    for t in range(num_draft_tokens):
+        out_steps[:, t] = gdp_decode_fla(
+            layer=layer,
+            query=q_steps[:, t],
+            key=k_steps[:, t],
+            value=v_steps[:, t],
+            a=a_steps[:, t],
+            b=b_steps[:, t].reshape(batch * n, num_heads),
+            ssm_states=work_state,
+            cache_indices=work_indices,
+        )
+        scratch[safe_rows, t] = torch.where(
+            valid_mask, work_state, scratch[safe_rows, t]
+        )
+    return out_steps.view(num_tokens, num_heads, head_v_dim)
+
+
 def _gdp_prefill_backend(device: torch.device) -> str:
-    """FlashInfer's GDP prefill engine for this GPU: cuDNN on SM100-family
-    parts, Cake on SM90; the Cake decode kernel covers both."""
+    """Select GDP prefill engine: cuDNN on SM100+, Cake on SM90, Triton FLA on SM8x."""
+    # Modified by Tsukinokan Studio (2026): add SM80/SM86 Triton FLA fallback.
     major, _ = torch.cuda.get_device_capability(device)
     if major == 10:
         return "cudnn"
     if major == 9:
         return "cake"
+    if major == 8:
+        return "triton"
     raise NotImplementedError(
-        f"Nemotron Shortcut GDP needs an SM90 or SM100-family GPU, got SM{major}x."
+        f"Nemotron Shortcut GDP needs an SM80+ GPU, got SM{major}x."
     )
 
 
@@ -309,6 +492,22 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self.num_householder = text_config.gdp_num_householder
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         self.prefill_backend = _gdp_prefill_backend(torch.device(self.device))
+        self.use_fla_decode = (
+            self.prefill_backend == "triton"
+            or torch.cuda.get_device_capability(self.device)[0] < 9
+        )
+        self.fused_gdp = (
+            is_mistral_large_5_text_config(text_config)
+            and text_config.gdp_conv_kernel == 4
+        )
+        if is_mistral_large_5_text_config(text_config):
+            backend = get_exec().mamba.linear_attn_prefill_backend
+            if backend == "triton":
+                self.prefill_backend = "triton"
+            elif backend not in (None, "flashinfer"):
+                raise ValueError(
+                    f"Unsupported Mistral 5 GDP prefill backend: {backend}"
+                )
         # Scratch row of each verify batch row (request slot i owns row i).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -375,25 +574,48 @@ class GDPAttnBackend(MambaAttnBackendBase):
         ssm_states = layer_cache.temporal
         cache_indices = self.forward_metadata.mamba_cache_indices
 
-        mixed = causal_conv1d_update(
-            mixed_qkv,
-            conv_states,
-            layer.conv_weights,
-            layer.bias,
-            layer.activation,
-            conv_state_indices=cache_indices,
-        )
-        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        out = gdp_decode_flashinfer(
-            layer=layer,
-            query=query,
-            key=key,
-            value=value,
-            a=a,
-            b=b,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-        )
+        if self.fused_gdp:
+            query, key, value, a, b = prepare_gdp(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                self.num_householder,
+                state=conv_states,
+                slots=cache_indices,
+            )
+        else:
+            mixed = causal_conv1d_update(
+                mixed_qkv,
+                conv_states,
+                layer.conv_weights,
+                layer.bias,
+                layer.activation,
+                conv_state_indices=cache_indices,
+            )
+            query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        if self.use_fla_decode:
+            out = gdp_decode_fla(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
+        else:
+            out = gdp_decode_flashinfer(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
         self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
@@ -440,14 +662,19 @@ class GDPAttnBackend(MambaAttnBackendBase):
             query_start_loc=query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
         ).transpose(0, 1)[: mixed_qkv.shape[0]]
-        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        alpha, beta = gdp_gates(
-            A_log=layer.A_log,
-            dt_bias=layer.dt_bias,
-            a=a,
-            b=b,
-            num_householder=self.num_householder,
-        )
+        if self.fused_gdp:
+            query, key, value, alpha, beta = prepare_gdp(
+                layer, mixed, a, b, self.num_householder
+            )
+        else:
+            query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+            alpha, beta = gdp_gates(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                a=a,
+                b=b,
+                num_householder=self.num_householder,
+            )
         if plan is not None and plan.pre_src is not None:
             ssm_states[plan.pre_dst] = ssm_states[plan.pre_src]
         if plan is None or plan.first_tokens is None:
@@ -480,21 +707,49 @@ class GDPAttnBackend(MambaAttnBackendBase):
         scratch_rows = select_verify_intermediate_state_indices(
             self.verify_intermediate_state_indices,
             forward_batch.req_pool_indices,
-            cache_indices[:batch] >= 0,
+            lambda: cache_indices[:batch] >= 0,
             self.req_to_token_pool.size,
         )
-        mixed = causal_conv1d_update(
-            mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
-            layer_cache.conv[0],
-            layer.conv_weights,
-            layer.bias,
-            layer.activation,
-            conv_state_indices=cache_indices[:batch],
-            intermediate_conv_window=layer_cache.intermediate_conv_window[0],
-            intermediate_state_indices=scratch_rows[:batch],
-        )
-        mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
-        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        if self.fused_gdp:
+            query, key, value, a, b = prepare_gdp(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                self.num_householder,
+                state=layer_cache.conv[0],
+                slots=cache_indices,
+                steps=num_draft_tokens,
+                window=layer_cache.intermediate_conv_window[0],
+                window_rows=scratch_rows,
+            )
+        else:
+            mixed = causal_conv1d_update(
+                mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
+                layer_cache.conv[0],
+                layer.conv_weights,
+                layer.bias,
+                layer.activation,
+                conv_state_indices=cache_indices[:batch],
+                intermediate_conv_window=layer_cache.intermediate_conv_window[0],
+                intermediate_state_indices=scratch_rows[:batch],
+            )
+            mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
+            query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        if self.use_fla_decode:
+            return gdp_verify_fla(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=layer_cache.temporal,
+                cache_indices=cache_indices,
+                scratch=layer_cache.intermediate_ssm,
+                scratch_rows=scratch_rows,
+                num_draft_tokens=num_draft_tokens,
+            )
         return gdp_verify_flashinfer(
             layer=layer,
             query=query,
@@ -507,11 +762,23 @@ class GDPAttnBackend(MambaAttnBackendBase):
             scratch=layer_cache.intermediate_ssm,
             scratch_rows=scratch_rows,
             num_draft_tokens=num_draft_tokens,
+            use_fused_seed=self.fused_gdp,
         )
 
     def _prefill(
         self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
     ) -> torch.Tensor:
+        if self.prefill_backend == "triton":
+            return gdp_prefill_fla(
+                query=query,
+                key=key,
+                value=value,
+                alpha=alpha,
+                beta=beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                cu_seqlens=cu_seqlens,
+            )
         return gdp_prefill_flashinfer(
             query=query,
             key=key,

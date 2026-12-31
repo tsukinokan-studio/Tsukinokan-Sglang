@@ -97,10 +97,11 @@ def _use_sm70_fallback() -> bool:
 
 def mask_topk_ids(topk_ids: torch.Tensor, num_token_non_padded: torch.Tensor):
     if _use_sm70_fallback():
+        cutoff = num_token_non_padded.to(device=topk_ids.device).reshape(())
         rows = torch.arange(
-            topk_ids.shape[0], device=topk_ids.device, dtype=num_token_non_padded.dtype
+            topk_ids.shape[0], device=topk_ids.device, dtype=cutoff.dtype
         )
-        topk_ids.masked_fill_((rows >= num_token_non_padded)[:, None], -1)
+        topk_ids.masked_fill_((rows >= cutoff)[:, None], -1)
         return
     return _jit_mask_topk_module().run(topk_ids, num_token_non_padded)
 
@@ -112,6 +113,12 @@ def mask_topk_ids_to_int64(
     out = torch.empty_like(topk_ids, dtype=torch.int64)
     if topk_ids.numel() == 0:
         return out
+    if _use_sm70_fallback():
+        cutoff = num_token_non_padded.to(device=topk_ids.device).reshape(())
+        rows = torch.arange(
+            topk_ids.shape[0], device=topk_ids.device, dtype=cutoff.dtype
+        )
+        return torch.where((rows >= cutoff)[:, None], -1, topk_ids.to(torch.int64))
     _jit_mask_topk_cast_to_i64_module().run(topk_ids, out, num_token_non_padded)
     return out
 

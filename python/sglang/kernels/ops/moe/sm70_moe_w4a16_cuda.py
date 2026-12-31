@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Tsukinokan Studio (https://tsukinokan-sglang.tsukinokan.com/)
+# Author: Tsukinokan <213638032+Tsukinokan@users.noreply.github.com>
+# Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE at repo root).
 """SM70 (Tesla V100) CUDA fast path for the fused-MoE W4A16 (GPTQ/AWQ int4) GEMM.
 
 Target repo path: ``python/sglang/kernels/ops/moe/sm70_moe_w4a16_cuda.py``
@@ -92,7 +96,7 @@ _SM70_CUDA_SRC = r'''
 // C row mapping, nibble packing, group scales, packed zero points, and the
 // out-of-range expert -> zeroed output row rule).
 //
-// Grid: (ceil(N / 4), num_pairs).  Block: 128 threads = 4 warps, one warp per
+// Each 128-thread block covers 8 columns at K=512, otherwise 4. One group per
 // output column n.  Lane l owns the 32 logical k values starting at
 // k_base + 32 * l, i.e. exactly one 16-byte uint4 of packed B (32 nibbles) plus
 // 32 fp16 activations of A (4 x uint4).  Because group_size % 32 == 0 and every
@@ -101,6 +105,7 @@ _SM70_CUDA_SRC = r'''
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_fp16.h>
+#include <cstring>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -109,9 +114,9 @@ namespace sglang_sm70_w4a16 {
 namespace {
 
 constexpr int kThreads = 128;
-constexpr int kNPerBlock = kThreads / 32;  // 4
+
 constexpr int kKPerLane = 32;  // one uint4 of packed B per lane
-constexpr int kKPerWarpIter = kKPerLane * 32;  // 1024
+
 
 // fp32 conversion per router-weight storage type.  bfloat16 is carried as its
 // raw 16-bit pattern: bf16 -> f32 is an exact left shift by 16.
@@ -132,7 +137,24 @@ struct F32From<unsigned short> {
   }
 };
 
-template <typename WeightT, typename IdT, bool HAS_ZP>
+// Nibbles j and j+4 sit 16 bits apart. For symmetric weights, the odd
+// nibbles can stay in bits 4..7: (1024 + 16*n)/16 - 72 == n - 8.
+// Both paths are exact in half precision before the original scale multiply.
+template <bool HasZp>
+__device__ __forceinline__ __half2 unpack_pair(unsigned int word, int j, __half2 zero) {
+  const bool odd = !HasZp && (j & 1);
+  const unsigned int bits = ((word >> (4 * (HasZp ? j : (j & 2)))) &
+      (odd ? 0x00f000f0u : 0x000f000fu)) | 0x64006400u;
+  __half2_raw packed;
+  memcpy(&packed, &bits, sizeof(bits));
+  const __half2 value(packed);
+  if (odd) {
+    return __hfma2(value, __float2half2_rn(0.0625f), __float2half2_rn(-72.0f));
+  }
+  return __hsub2(value, zero);
+}
+
+template <typename WeightT, typename IdT, bool HAS_ZP, int LANES, bool GATE_2048 = false, bool PAIR_N = false>
 __global__ void __launch_bounds__(kThreads) sm70_fused_moe_w4a16_kernel(
     const __half* __restrict__ a,
     const unsigned char* __restrict__ b,
@@ -159,16 +181,23 @@ __global__ void __launch_bounds__(kThreads) sm70_fused_moe_w4a16_kernel(
     const int top_k,
     const int mul_routed_weight) {
   const int pair = static_cast<int>(blockIdx.y);
-  const int n = static_cast<int>(blockIdx.x) * kNPerBlock + (threadIdx.x >> 5);
-  if (n >= n_out) return;  // warp-uniform: the whole warp leaves together
-  const int lane = threadIdx.x & 31;
+  const int cols_per_subwarp = PAIR_N ? 2 : 1;
+  const int n = static_cast<int>(blockIdx.x) * (kThreads / LANES) * cols_per_subwarp +
+                (threadIdx.x / LANES) * cols_per_subwarp;
+  if (n >= n_out) return;  // warp-uniform: the whole subwarp leaves together
+  constexpr bool pair_valid = PAIR_N;  // paired launches have even n_out
+  const int lane = threadIdx.x % LANES;
 
   const int64_t c_off =
       static_cast<int64_t>(pair) * stride_cm + static_cast<int64_t>(n) * stride_cn;
+  const int64_t c_off2 = c_off + stride_cn;
   const int expert = static_cast<int>(topk_ids[pair]);
   if (expert < 0 || expert >= n_experts) {
     // Non-local / filtered route: Triton writes a zeroed output row here.
-    if (lane == 0) c[c_off] = __float2half_rn(0.0f);
+    if (lane == 0) {
+      c[c_off] = __float2half_rn(0.0f);
+      if (pair_valid) c[c_off2] = __float2half_rn(0.0f);
+    }
     return;
   }
 
@@ -178,6 +207,10 @@ __global__ void __launch_bounds__(kThreads) sm70_fused_moe_w4a16_kernel(
       b + static_cast<int64_t>(expert) * stride_be + static_cast<int64_t>(n) * stride_bn;
   const __half* __restrict__ bs_row =
       b_scale + static_cast<int64_t>(expert) * stride_bse + static_cast<int64_t>(n) * stride_bsn;
+  // PAIR_N pairs an even column with the next odd column. They share one
+  // packed B_zp byte, with nibble shifts 0 and 4 respectively.
+  const unsigned char* __restrict__ b_row2 = PAIR_N ? b_row + stride_bn : b_row;
+  const __half* __restrict__ bs_row2 = PAIR_N ? bs_row + stride_bsn : bs_row;
   const unsigned char* __restrict__ bz_row = HAS_ZP
       ? (b_zp + static_cast<int64_t>(expert) * stride_bze +
          static_cast<int64_t>(n >> 1) * stride_bzn)
@@ -185,22 +218,36 @@ __global__ void __launch_bounds__(kThreads) sm70_fused_moe_w4a16_kernel(
   const int bz_shift = (n & 1) * 4;
 
   float acc = 0.0f;
-  for (int k_base = 0; k_base < k_in; k_base += kKPerWarpIter) {
+  float acc2 = 0.0f;
+  // launch_impl uses 16 lanes only for K=512, exactly one full tile.
+  // K=2048, group=128 uses two full warp tiles in the original FMA order.
+  constexpr bool full_tiles = LANES == 16 || GATE_2048;
+  const int k_limit = GATE_2048 ? 2048 : (LANES == 16 ? 512 : k_in);
+  for (int k_base = 0; k_base < k_limit; k_base += LANES * kKPerLane) {
     const int k = k_base + lane * kKPerLane;
     // k_in % 32 == 0 and every lane's k is a multiple of 32, so a lane is
     // either fully inside K or fully outside it: no partial loads.
-    if (k < k_in) {
-      const int g = k / group_size;
+    if (full_tiles || k < k_limit) {
+      const int g = GATE_2048 ? k / 128 : k / group_size;
       const float sc = __half2float(bs_row[static_cast<int64_t>(g) * stride_bsk]);
       const float zp = HAS_ZP
           ? static_cast<float>(
                 (bz_row[static_cast<int64_t>(g) * stride_bzk] >> bz_shift) & 0xF)
           : 8.0f;
+      const float zp2f = pair_valid
+          ? (HAS_ZP
+                 ? static_cast<float>(
+                       (bz_row[static_cast<int64_t>(g) * stride_bzk] >> 4) & 0xF)
+                 : 8.0f)
+          : 0.0f;
 
       // 16 packed bytes = 32 int4 weights for this column n.  Little-endian
       // uint32 word j, nibble i == logical k (k + 8 * j + i): bits [0:3] are
       // the even k of that byte (Triton's (offs_k % 2) * 4 shifter).
       const uint4 w4 = *reinterpret_cast<const uint4*>(b_row + (k >> 1));
+      const uint4 w4_2 = pair_valid
+          ? *reinterpret_cast<const uint4*>(b_row2 + (k >> 1))
+          : make_uint4(0, 0, 0, 0);
       union AChunk {
         uint4 u[4];
         __half h[kKPerLane];
@@ -212,24 +259,79 @@ __global__ void __launch_bounds__(kThreads) sm70_fused_moe_w4a16_kernel(
       chunk.u[3] = a4[3];
 
       const unsigned int words[4] = {w4.x, w4.y, w4.z, w4.w};
+      const unsigned int words2[4] = {w4_2.x, w4_2.y, w4_2.z, w4_2.w};
+      if (full_tiles || k_in == 2048) {
+        // Encode nibble j and j+4 as half2(1024 + nibble). Subtraction
+        // is exact. Round the scaled weights once and retain FP32 FMA order.
+        // With PAIR_N, chunk is reused for the adjacent column while each
+        // accumulator still sees k in the original order.
+        const __half sc_h = bs_row[static_cast<int64_t>(g) * stride_bsk];
+        const __half2 sc2 = __half2half2(sc_h);
+        const __half2 zp2 = __half2half2(__float2half_rn(1024.0f + zp));
+        const __half sc_h2 = pair_valid
+            ? bs_row2[static_cast<int64_t>(g) * stride_bsk]
+            : __float2half_rn(0.0f);
+        const __half2 sc2_2 = __half2half2(sc_h2);
+        const __half2 zp2_2 = __half2half2(__float2half_rn(1024.0f + zp2f));
 #pragma unroll
-      for (int wi = 0; wi < 4; ++wi) {
-        const unsigned int word = words[wi];
+        for (int wi = 0; wi < 4; ++wi) {
+          __half2 q[4];
+          __half2 q2[4];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          const int nib = static_cast<int>((word >> (4 * j)) & 0xFu);
-          // Triton: ((b.to(f32) - b_zp) * b_scale).to(compute_type) then dot.
-          const float dequant = __half2float(__float2half_rn(
-              (static_cast<float>(nib) - zp) * sc));
-          acc = __fmaf_rn(__half2float(chunk.h[wi * 8 + j]), dequant, acc);
+          for (int j = 0; j < 4; ++j) {
+            q[j] = __hmul2(unpack_pair<HAS_ZP>(words[wi], j, zp2), sc2);
+          }
+          if (pair_valid) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              q2[j] = __hmul2(unpack_pair<HAS_ZP>(words2[wi], j, zp2_2), sc2_2);
+            }
+          }
+#pragma unroll
+          for (int nn = 0; nn < 4; ++nn) {
+            acc = __fmaf_rn(__half2float(chunk.h[wi * 8 + nn]),
+                            __half2float(__low2half(q[nn])), acc);
+          }
+          if (pair_valid) {
+#pragma unroll
+            for (int nn = 0; nn < 4; ++nn) {
+              acc2 = __fmaf_rn(__half2float(chunk.h[wi * 8 + nn]),
+                               __half2float(__low2half(q2[nn])), acc2);
+            }
+          }
+#pragma unroll
+          for (int nn = 0; nn < 4; ++nn) {
+            acc = __fmaf_rn(__half2float(chunk.h[wi * 8 + 4 + nn]),
+                            __half2float(__high2half(q[nn])), acc);
+          }
+          if (pair_valid) {
+#pragma unroll
+            for (int nn = 0; nn < 4; ++nn) {
+              acc2 = __fmaf_rn(__half2float(chunk.h[wi * 8 + 4 + nn]),
+                               __half2float(__high2half(q2[nn])), acc2);
+            }
+          }
+        }
+      } else {
+#pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+          const unsigned int word = words[wi];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const int nib = static_cast<int>((word >> (4 * j)) & 0xFu);
+            // Triton: ((b.to(f32) - b_zp) * b_scale).to(compute_type) then dot.
+            const float dequant = __half2float(__float2half_rn(
+                (static_cast<float>(nib) - zp) * sc));
+            acc = __fmaf_rn(__half2float(chunk.h[wi * 8 + j]), dequant, acc);
+          }
         }
       }
     }
   }
 
 #pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    acc += __shfl_down_sync(0xffffffffu, acc, offset);
+  for (int offset = LANES / 2; offset > 0; offset >>= 1) {
+    acc += __shfl_down_sync(0xffffffffu >> (32 - LANES) << ((threadIdx.x & 31) / LANES * LANES), acc, offset, LANES);
   }
   if (lane == 0) {
     float out = acc;
@@ -237,6 +339,182 @@ __global__ void __launch_bounds__(kThreads) sm70_fused_moe_w4a16_kernel(
       out *= F32From<WeightT>::get(topk_weights[pair]);
     }
     c[c_off] = __float2half_rn(out);
+  }
+  if (pair_valid) {
+#pragma unroll
+    for (int offset = LANES / 2; offset > 0; offset >>= 1) {
+      acc2 += __shfl_down_sync(0xffffffffu >> (32 - LANES) << ((threadIdx.x & 31) / LANES * LANES), acc2, offset, LANES);
+    }
+    if (lane == 0) {
+      float out2 = acc2;
+      if (mul_routed_weight) {
+        out2 *= F32From<WeightT>::get(topk_weights[pair]);
+      }
+      c[c_off2] = __float2half_rn(out2);
+    }
+  }
+}
+
+// Tsukinokan SM70 vectorized COLS-per-subwarp W4A16 MoE fast path.
+// Reuses loaded fp16 activations across COLS output rows (COLS = 4 or 8),
+// streams packed B with __ldcs to preserve hot activations and routing IDs in
+// L1/L2, shares packed B_zp bytes across adjacent column pairs, and emits
+// coalesced uint2/uint4 stores (including non-local expert zero-fill).
+// Keeps exact FP32 accumulation order (zero FP16 overflow risk).
+template <typename WeightT, typename IdT, bool HAS_ZP, int LANES, int COLS, int MIN_BLK>
+__global__ void __launch_bounds__(kThreads, MIN_BLK)
+tsuki_luna_moe_w4a16_vec_kernel(
+    const __half* __restrict__ a,
+    const unsigned char* __restrict__ b,
+    __half* __restrict__ c,
+    const __half* __restrict__ b_scale,
+    const unsigned char* __restrict__ b_zp,
+    const WeightT* __restrict__ topk_weights,
+    const IdT* __restrict__ topk_ids,
+    const int n_out,
+    const int k_in,
+    const int n_experts,
+    const int64_t stride_am,
+    const int64_t stride_be,
+    const int64_t stride_bn,
+    const int64_t stride_cm,
+    const int64_t stride_bse,
+    const int64_t stride_bsk,
+    const int64_t stride_bsn,
+    const int64_t stride_bze,
+    const int64_t stride_bzk,
+    const int64_t stride_bzn,
+    const int top_k,
+    const int mul_routed_weight) {
+  static_assert(COLS == 4 || COLS == 8, "COLS must be 4 or 8");
+  const int pair = static_cast<int>(blockIdx.y);
+  const int subwarp = threadIdx.x / LANES;
+  const int lane = threadIdx.x % LANES;
+  const int n0 = (static_cast<int>(blockIdx.x) * (kThreads / LANES) + subwarp) * COLS;
+  if (n0 >= n_out) return;  // subwarp-uniform exit
+
+  __half* __restrict__ cp = c + static_cast<int64_t>(pair) * stride_cm + n0;
+  const int expert = static_cast<int>(__ldg(&topk_ids[pair]));
+  if (expert < 0 || expert >= n_experts) {
+    if (lane == 0) {
+      if constexpr (COLS == 4) {
+        *reinterpret_cast<uint2*>(cp) = make_uint2(0u, 0u);
+      } else {
+        *reinterpret_cast<uint4*>(cp) = make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    return;
+  }
+
+  const int m = (top_k == 1) ? pair : (pair / top_k);
+  const __half* __restrict__ a_row = a + static_cast<int64_t>(m) * stride_am;
+  const unsigned char* __restrict__ b_base =
+      b + static_cast<int64_t>(expert) * stride_be + static_cast<int64_t>(n0) * stride_bn;
+  const __half* __restrict__ bs_base =
+      b_scale + static_cast<int64_t>(expert) * stride_bse + static_cast<int64_t>(n0) * stride_bsn;
+  const unsigned char* __restrict__ bz_base = HAS_ZP
+      ? (b_zp + static_cast<int64_t>(expert) * stride_bze +
+         static_cast<int64_t>(n0 >> 1) * stride_bzn)
+      : nullptr;
+
+  float acc[COLS];
+#pragma unroll
+  for (int cc = 0; cc < COLS; ++cc) acc[cc] = 0.0f;
+
+  constexpr int kGrp = 4;
+  const __half2 sym_zp2 = __half2half2(__float2half_rn(1032.0f));  // 1024 + 8
+  for (int k_base = 0; k_base < k_in; k_base += LANES * kKPerLane) {
+    const int k = k_base + lane * kKPerLane;
+    const int g = k >> 7;  // group_size == 128
+
+    union { uint4 u[4]; __half h[kKPerLane]; } moon_a;
+    const uint4* __restrict__ a4 = reinterpret_cast<const uint4*>(a_row + k);
+    moon_a.u[0] = __ldg(&a4[0]);
+    moon_a.u[1] = __ldg(&a4[1]);
+    moon_a.u[2] = __ldg(&a4[2]);
+    moon_a.u[3] = __ldg(&a4[3]);
+
+#pragma unroll
+    for (int c0 = 0; c0 < COLS; c0 += kGrp) {
+      uint4 tsuki_bw[kGrp];
+      __half2 tsuki_sc2[kGrp];
+      __half2 tsuki_zp2[kGrp];
+      unsigned char luna_zb[2];
+      if constexpr (HAS_ZP) {
+#pragma unroll
+        for (int zi = 0; zi < 2; ++zi) {
+          luna_zb[zi] = __ldg(&bz_base[static_cast<int64_t>((c0 >> 1) + zi) * stride_bzn +
+                                       static_cast<int64_t>(g) * stride_bzk]);
+        }
+      }
+#pragma unroll
+      for (int ci = 0; ci < kGrp; ++ci) {
+        const int cc = c0 + ci;
+        tsuki_bw[ci] = __ldcs(reinterpret_cast<const uint4*>(
+            b_base + static_cast<int64_t>(cc) * stride_bn + (k >> 1)));
+        const __half s = __ldg(&bs_base[static_cast<int64_t>(cc) * stride_bsn +
+                                        static_cast<int64_t>(g) * stride_bsk]);
+        tsuki_sc2[ci] = __half2half2(s);
+        if constexpr (HAS_ZP) {
+          const int zval = (luna_zb[ci >> 1] >> ((ci & 1) * 4)) & 0xF;
+          tsuki_zp2[ci] = __half2half2(__float2half_rn(1024.0f + static_cast<float>(zval)));
+        } else {
+          tsuki_zp2[ci] = sym_zp2;
+        }
+      }
+#pragma unroll
+      for (int ci = 0; ci < kGrp; ++ci) {
+        const int cc = c0 + ci;
+        const unsigned int words[4] = {
+            tsuki_bw[ci].x, tsuki_bw[ci].y, tsuki_bw[ci].z, tsuki_bw[ci].w};
+#pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+          __half2 q[4];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            q[j] = __hmul2(unpack_pair<HAS_ZP>(words[wi], j, tsuki_zp2[ci]), tsuki_sc2[ci]);
+          }
+#pragma unroll
+          for (int nn = 0; nn < 4; ++nn) {
+            const float2 qf = __half22float2(q[nn]);
+            acc[cc] = __fmaf_rn(__half2float(moon_a.h[wi * 8 + nn]), qf.x, acc[cc]);
+            acc[cc] = __fmaf_rn(__half2float(moon_a.h[wi * 8 + 4 + nn]), qf.y, acc[cc]);
+          }
+        }
+      }
+    }
+  }
+
+  const unsigned int mask =
+      (0xffffffffu >> (32 - LANES)) << (((threadIdx.x & 31) / LANES) * LANES);
+#pragma unroll
+  for (int cc = 0; cc < COLS; ++cc) {
+#pragma unroll
+    for (int offset = LANES / 2; offset > 0; offset >>= 1) {
+      acc[cc] += __shfl_down_sync(mask, acc[cc], offset, LANES);
+    }
+  }
+  if (lane == 0) {
+    const float rw = mul_routed_weight ? F32From<WeightT>::get(topk_weights[pair]) : 1.0f;
+    if constexpr (COLS == 4) {
+      union { uint2 u2; __half2 h2[2]; } res;
+      res.h2[0] = __halves2half2(
+          __float2half_rn(mul_routed_weight ? acc[0] * rw : acc[0]),
+          __float2half_rn(mul_routed_weight ? acc[1] * rw : acc[1]));
+      res.h2[1] = __halves2half2(
+          __float2half_rn(mul_routed_weight ? acc[2] * rw : acc[2]),
+          __float2half_rn(mul_routed_weight ? acc[3] * rw : acc[3]));
+      *reinterpret_cast<uint2*>(cp) = res.u2;
+    } else {
+      union { uint4 u4; __half2 h2[4]; } res;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        res.h2[i] = __halves2half2(
+            __float2half_rn(mul_routed_weight ? acc[2 * i] * rw : acc[2 * i]),
+            __float2half_rn(mul_routed_weight ? acc[2 * i + 1] * rw : acc[2 * i + 1]));
+      }
+      *reinterpret_cast<uint4*>(cp) = res.u4;
+    }
   }
 }
 struct LaunchArgs {
@@ -266,9 +544,9 @@ struct LaunchArgs {
   int mul_routed_weight;
 };
 
-template <typename WeightT, typename IdT, bool HAS_ZP>
-void launch_impl(const LaunchArgs& q, dim3 grid, dim3 block, cudaStream_t stream) {
-  sm70_fused_moe_w4a16_kernel<WeightT, IdT, HAS_ZP><<<grid, block, 0, stream>>>(
+template <typename WeightT, typename IdT, bool HAS_ZP, int LANES, bool GATE_2048 = false, bool PAIR_N = false>
+void launch_lanes(const LaunchArgs& q, dim3 grid, dim3 block, cudaStream_t stream) {
+  sm70_fused_moe_w4a16_kernel<WeightT, IdT, HAS_ZP, LANES, GATE_2048, PAIR_N><<<grid, block, 0, stream>>>(
       static_cast<const __half*>(q.a),
       static_cast<const unsigned char*>(q.b),
       static_cast<__half*>(q.c),
@@ -293,6 +571,80 @@ void launch_impl(const LaunchArgs& q, dim3 grid, dim3 block, cudaStream_t stream
       q.group_size,
       q.top_k,
       q.mul_routed_weight);
+}
+
+template <typename WeightT, typename IdT, bool HAS_ZP, int LANES, int COLS, int MIN_BLK>
+void launch_vec(const LaunchArgs& q, dim3 grid, dim3 block, cudaStream_t stream) {
+  constexpr int kColsPerCta = (kThreads / LANES) * COLS;
+  grid.x = static_cast<unsigned>((q.n_out + kColsPerCta - 1) / kColsPerCta);
+  tsuki_luna_moe_w4a16_vec_kernel<WeightT, IdT, HAS_ZP, LANES, COLS, MIN_BLK>
+      <<<grid, block, 0, stream>>>(
+          static_cast<const __half*>(q.a),
+          static_cast<const unsigned char*>(q.b),
+          static_cast<__half*>(q.c),
+          static_cast<const __half*>(q.b_scale),
+          HAS_ZP ? static_cast<const unsigned char*>(q.b_zp) : nullptr,
+          static_cast<const WeightT*>(q.topk_weights),
+          static_cast<const IdT*>(q.topk_ids),
+          q.n_out,
+          q.k_in,
+          q.n_experts,
+          q.stride_am,
+          q.stride_be,
+          q.stride_bn,
+          q.stride_cm,
+          q.stride_bse,
+          q.stride_bsk,
+          q.stride_bsn,
+          q.stride_bze,
+          q.stride_bzk,
+          q.stride_bzn,
+          q.top_k,
+          q.mul_routed_weight);
+}
+
+template <typename WeightT, typename IdT, bool HAS_ZP>
+void launch_impl(const LaunchArgs& q, dim3 grid, dim3 block, cudaStream_t stream) {
+  // Fast vectorized COLS-per-subwarp path (exact FP32 accumulation, __ldcs for B,
+  // shared B_zp bytes, coalesced uint2/uint4 output and invalid-route zero-fill).
+  const bool c_vec_ok =
+      (q.group_size == 128) && (q.stride_cn == 1) &&
+      ((reinterpret_cast<uintptr_t>(q.c) & 15u) == 0);
+  if (c_vec_ok && (q.k_in % 1024 == 0) && (q.n_out % 8 == 0) &&
+      (q.stride_cm % 8 == 0) && (grid.y >= 96)) {
+    launch_vec<WeightT, IdT, HAS_ZP, 32, 8, 4>(q, grid, block, stream);
+    return;
+  }
+  if (c_vec_ok && (q.k_in % 1024 == 0) && (q.n_out % 4 == 0) &&
+      (q.stride_cm % 4 == 0) && (grid.y >= 4)) {
+    launch_vec<WeightT, IdT, HAS_ZP, 32, 4, 4>(q, grid, block, stream);
+    return;
+  }
+  if (c_vec_ok && (q.k_in == 512) && (q.n_out % 8 == 0) &&
+      (q.stride_cm % 8 == 0) && (grid.y >= 64)) {
+    launch_vec<WeightT, IdT, HAS_ZP, 16, 8, 4>(q, grid, block, stream);
+    return;
+  }
+  if (c_vec_ok && (q.k_in == 512) && (q.n_out % 4 == 0) &&
+      (q.stride_cm % 4 == 0) && (grid.y >= 16)) {
+    launch_vec<WeightT, IdT, HAS_ZP, 16, 4, 4>(q, grid, block, stream);
+    return;
+  }
+  if (q.group_size == 128 && q.k_in == 512 && q.n_out == 2048 && q.top_k == 1) {
+    grid.x = q.n_out / 16;
+    launch_lanes<WeightT, IdT, HAS_ZP, 16, false, true>(q, grid, block, stream);
+  } else if (q.k_in == 2048 && q.group_size == 128 && q.n_out == 1024 &&
+             q.top_k == 8 && grid.y >= 12 * 8) {
+    grid.x = q.n_out / 8;
+    launch_lanes<WeightT, IdT, HAS_ZP, 32, true, true>(q, grid, block, stream);
+  } else if (q.k_in == 512) {
+    grid.x = (q.n_out + 7) / 8;
+    launch_lanes<WeightT, IdT, HAS_ZP, 16>(q, grid, block, stream);
+  } else if (q.k_in == 2048 && q.group_size == 128) {
+    launch_lanes<WeightT, IdT, HAS_ZP, 32, true>(q, grid, block, stream);
+  } else {
+    launch_lanes<WeightT, IdT, HAS_ZP, 32>(q, grid, block, stream);
+  }
 }
 
 template <typename IdT>
@@ -560,7 +912,7 @@ def _compile_ext() -> Optional[Any]:
             sm70_jit_build_lock,
         )
 
-        lock_ctx = sm70_jit_build_lock("sglang_sm70_moe_w4a16_ext")
+        lock_ctx = sm70_jit_build_lock("tsukinokan_sm70_moe_w4a16_v2b")
     except Exception:
         lock_ctx = nullcontext()
 
@@ -572,7 +924,7 @@ def _compile_ext() -> Optional[Any]:
                 os.environ["TORCH_CUDA_ARCH_LIST"] = arch_list
             try:
                 return load_inline(
-                    name="sglang_sm70_moe_w4a16_ext" + name_suffix,
+                    name="tsukinokan_sm70_moe_w4a16_v2b" + name_suffix,
                     cpp_sources=_CPP_SRC,
                     cuda_sources=_SM70_CUDA_SRC,
                     functions=["sm70_moe_w4a16_launch"],

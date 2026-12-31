@@ -547,19 +547,20 @@ def _architecture_checks_for_sm(
             label + " is SM" + str(sm) + " and supports bfloat16 compute.",
         )
 
+    # Modified by Tsukinokan Studio (2026): align arch message with dev (SM80+) / v100 (SM70).
     if sm == 70:
         add(
             "no_gptq_marlin",
             "WARN",
             label
-            + " is SM70; GPTQ Marlin requires SM75 or newer. Use a Triton W4A16 fallback or a compatible kernel backend.",
-            "Select a Triton W4A16 fallback for GPTQ/AutoRound weights on SM70.",
+            + " is SM70 (Volta); use the Tsukinokan-Sglang v100 branch (dev targets SM80+).",
+            "Use the v100 branch or a Triton W4A16 fallback for GPTQ/AutoRound weights on SM70.",
         )
-    elif sm >= 75:
+    elif sm >= 80:
         add(
             "gptq_marlin_available",
             "INFO",
-            label + " meets the SM75+ requirement for GPTQ Marlin.",
+            label + " meets the SM80+ target requirement of Tsukinokan-Sglang dev.",
         )
 
     if sm < 89:

@@ -336,13 +336,11 @@ class Engine(EngineScoreMixin, EngineBase):
         self.server_args = server_args
         logger.info(f"server_args={_server_args_for_logging(server_args)}")
 
-        # Rust Server is not supported with the offline Engine API
-        if envs.SGLANG_RUST_SERVER.get():
-            raise ValueError(
-                "SGLANG_RUST_SERVER is not supported with the offline Engine "
-                "API; it only replaces the HTTP server path (`sglang serve`). "
-                "Unset SGLANG_RUST_SERVER to use sgl.Engine."
-            )
+        # The v100 branch is Rust-server-only; offline sgl.Engine is disabled.
+        raise ValueError(
+            "The Rust-only v100 branch does not support the offline sgl.Engine "
+            "API; use `sglang serve` or `python -m sglang.launch_server`."
+        )
 
         # Pre-initialize tokenizer_manager so the atexit handler in
         # shutdown() won't hit AttributeError.
@@ -985,9 +983,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     writer.close()
 
                     scheduler_procs.append(proc)
-                    if envs.SGLANG_RUST_SERVER.get() and _rank_hosts_rust_listener(
-                        pp_rank, tp_rank
-                    ):
+                    if _rank_hosts_rust_listener(pp_rank, tp_rank):
                         rust_listener_procs.append(proc)
                     if prelaunch_dp_schedulers:
                         prelaunched_schedulers[pp_rank, tp_rank] = (proc.pid, reader)
@@ -1266,23 +1262,22 @@ class Engine(EngineScoreMixin, EngineBase):
             obs = get_observability()
             if obs.enable_metrics and obs.metrics_server_port is not None:
                 serving = get_serving()
-                if envs.SGLANG_RUST_SERVER.get():
-                    from sglang.srt.rust_server.server import node_listener_ports
+                from sglang.srt.rust_server.server import node_listener_ports
 
-                    rust_http_ports = node_listener_ports()
-                    if obs.metrics_server_port in rust_http_ports:
+                rust_http_ports = node_listener_ports()
+                if obs.metrics_server_port in rust_http_ports:
+                    raise ValueError(
+                        f"--metrics-server-port ({obs.metrics_server_port}) "
+                        f"collides with Rust HTTP listener port "
+                        f"({obs.metrics_server_port})"
+                    )
+                if serving.grpc_port is not None:
+                    rust_grpc_ports = [
+                        serving.grpc_port + (p - serving.port)
+                        for p in rust_http_ports
+                    ]
+                    if obs.metrics_server_port in rust_grpc_ports:
                         raise ValueError(
-                            f"--metrics-server-port ({obs.metrics_server_port}) "
-                            f"collides with Rust HTTP listener port "
-                            f"({obs.metrics_server_port})"
-                        )
-                    if serving.grpc_port is not None:
-                        rust_grpc_ports = [
-                            serving.grpc_port + (p - serving.port)
-                            for p in rust_http_ports
-                        ]
-                        if obs.metrics_server_port in rust_grpc_ports:
-                            raise ValueError(
                                 f"--metrics-server-port ({obs.metrics_server_port}) "
                                 f"collides with Rust gRPC listener port "
                                 f"({obs.metrics_server_port})"
@@ -1384,9 +1379,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     signal.signal(signal.SIGTERM, cls._handle_follower_sigterm)
 
                 # A node-local Rust listener owns the health endpoints when present.
-                rust_server_owns_base_port = (
-                    envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
-                )
+                rust_server_owns_base_port = node_hosts_rust_server()
                 with ExitStack() as follower_stack:
                     obs = get_observability()
                     if not rust_server_owns_base_port:
@@ -1425,40 +1418,35 @@ class Engine(EngineScoreMixin, EngineBase):
                 )
 
             # The embedded Rust server (started inside the rank-0 scheduler) owns
-            # the API server, tokenization, and detokenization. In that mode we do
-            # not start the Python detokenizer subprocess(es) or tokenizer manager.
-            # Do not use RayEngine with the Rust server, as it is not supported.
-            if envs.SGLANG_RUST_SERVER.get():
-                # In place of the tokenizer manager, which starts the KV bootstrap
-                # server in Python mode.
-                scheduler_init_result.kv_bootstrap_server = (
-                    start_disagg_service_for_rust_server()
-                )
-                scheduler_init_result.wait_for_ready()
-                cls._set_startup_time(
-                    _rust_server_startup_time_sink(), scheduler_init_result, startup_tic
-                )
-                # Set up subprocess liveness watchdog to detect crashes
-                processes = list(scheduler_procs or [])
-                names = [f"scheduler_{i}" for i in range(len(processes))]
-                subprocess_watchdog = SubprocessWatchdog(
-                    processes=processes, process_names=names
-                )
-                subprocess_watchdog.start()
-                cls._wait_for_rust_crash_dumps_on_sigquit(
-                    server_args, scheduler_init_result, subprocess_watchdog
-                )
-                scheduler_init_result.reserved_metrics_socket = reserved_metrics_socket
-                reserved_metrics_socket = None
+            # the API server, tokenization, and detokenization on v100.
+            scheduler_init_result.kv_bootstrap_server = (
+                start_disagg_service_for_rust_server()
+            )
+            scheduler_init_result.wait_for_ready()
+            cls._set_startup_time(
+                _rust_server_startup_time_sink(), scheduler_init_result, startup_tic
+            )
+            # Set up subprocess liveness watchdog to detect crashes
+            processes = list(scheduler_procs or [])
+            names = [f"scheduler_{i}" for i in range(len(processes))]
+            subprocess_watchdog = SubprocessWatchdog(
+                processes=processes, process_names=names
+            )
+            subprocess_watchdog.start()
+            cls._wait_for_rust_crash_dumps_on_sigquit(
+                server_args, scheduler_init_result, subprocess_watchdog
+            )
+            scheduler_init_result.reserved_metrics_socket = reserved_metrics_socket
+            reserved_metrics_socket = None
 
-                return (
-                    None,
-                    None,
-                    port_args,
-                    scheduler_init_result,
-                    subprocess_watchdog,
-                    None,
-                )
+            return (
+                None,
+                None,
+                port_args,
+                scheduler_init_result,
+                subprocess_watchdog,
+                None,
+            )
 
             # Launch detokenizer process(es) — optionally fronted by a router when
             # detokenizer_worker_num > 1.
@@ -1514,6 +1502,8 @@ class Engine(EngineScoreMixin, EngineBase):
                     tokenizer_manager, TokenizerManager
                 ):
                     tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                    if tokenizer_manager.shm_feature_writer is not None:
+                        tokenizer_manager.shm_feature_writer.shutdown()
 
             scheduler_init_result.reserved_metrics_socket = reserved_metrics_socket
             reserved_metrics_socket = None
@@ -1607,6 +1597,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 if mm_processor is not None:
                     mm_processor.shutdown()
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                if self.tokenizer_manager.shm_feature_writer is not None:
+                    self.tokenizer_manager.shm_feature_writer.shutdown()
             return
         shm = getattr(self, "_multi_tokenizer_shm", None)
         if shm is not None:
@@ -1646,6 +1638,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 if mm_processor is not None:
                     mm_processor.shutdown()
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                if self.tokenizer_manager.shm_feature_writer is not None:
+                    self.tokenizer_manager.shm_feature_writer.shutdown()
         if record_error is not None:
             raise record_error
 
@@ -2255,18 +2249,14 @@ def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
 
 
 def _check_rust_server_warmups() -> None:
-    """In Rust mode, refuse a ``--warmups`` it cannot run before any scheduler
-    loads weights. The listener-hosting schedulers run the warmups, but this
-    process has the registry Python mode reads: an entry point may register a
-    warmup only in this launcher process, which a spawned scheduler would not
-    know and would skip as unknown."""
-    if envs.SGLANG_RUST_SERVER.get():
-        from sglang.srt.rust_server.warmups import (
-            check_rust_server_warmups,
-            rust_server_warmup_names,
-        )
+    """Refuse a ``--warmups`` the Rust server cannot run before any scheduler
+    loads weights."""
+    from sglang.srt.rust_server.warmups import (
+        check_rust_server_warmups,
+        rust_server_warmup_names,
+    )
 
-        check_rust_server_warmups(rust_server_warmup_names(get_serving().warmups))
+    check_rust_server_warmups(rust_server_warmup_names(get_serving().warmups))
 
 
 def _rank_hosts_rust_listener(pp_rank: int, tp_rank: int) -> bool:

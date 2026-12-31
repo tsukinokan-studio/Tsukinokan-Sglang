@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Tsukinokan Studio (https://tsukinokan-sglang.tsukinokan.com/)
+# Author: Tsukinokan <213638032+Tsukinokan@users.noreply.github.com>
+# Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE at repo root).
 """SM70 (Tesla V100) CUDA fast-paths for the decode/verify dense GEMMs.
 
 Target path: python/sglang/kernels/ops/quantization/sm70_w4a16_cuda.py
@@ -51,7 +54,7 @@ import tempfile
 
 import torch
 
-_EXT_NAME = "tsukinokan_sm70_speed_patch_a_zpfix"
+_EXT_NAME = "tsukinokan_sm70_speed_patch_a_zpfix_n8"
 _W4A16_EXT_FN = "sm70_w4a16_exllama_gemv_cuda"
 _SKINNY_EXT_FN = "sm70_fp16_skinny_gemv_cuda"
 _DEQUANT_EXT_FN = "sm70_w4a16_exllama_dequant_cuda"
@@ -588,7 +591,7 @@ _CUDA_KERNEL_PART_3 = _SIG_W4A16 + r""" {
   const int64_t num_groups = K / effective_group_size;
   TORCH_CHECK(scales.size(0) == N && scales.size(1) == num_groups, "sm70_w4a16_exllama_gemv: scales must be [N, num_groups] with num_groups = K / group_size");
   if (has_zp) {
-    TORCH_CHECK(N % 8 == 0 && qzeros->size(0) == N / 8 && qzeros->size(1) == num_groups, "sm70_w4a16_exllama_gemv: qzeros must be [N/8, num_groups]");
+    TORCH_CHECK(qzeros->size(0) == (N + 7) / 8 && qzeros->size(1) == num_groups, "sm70_w4a16_exllama_gemv: qzeros must be [ceil(N/8), num_groups]");
   }
 
   auto out = torch::empty({M, N}, a.options());
@@ -710,7 +713,7 @@ _CUDA_KERNEL_PART_3 = _SIG_W4A16 + r""" {
   const int64_t num_groups = K / effective_group_size;
   TORCH_CHECK(scales.size(0) == N && scales.size(1) == num_groups, "sm70_w4a16_exllama_dequant: scales must be [N, num_groups] with num_groups = K / group_size");
   if (has_zp) {
-    TORCH_CHECK(N % 8 == 0 && qzeros->size(0) == N / 8 && qzeros->size(1) == num_groups, "sm70_w4a16_exllama_dequant: qzeros must be [N/8, num_groups]");
+    TORCH_CHECK(qzeros->size(0) == (N + 7) / 8 && qzeros->size(1) == num_groups, "sm70_w4a16_exllama_dequant: qzeros must be [ceil(N/8), num_groups]");
   }
 
   auto out = torch::empty({N, K}, qweight.options().dtype(at::kHalf));
@@ -951,8 +954,7 @@ def sm70_w4a16_supported(
         ):
             return False
         if (
-            n % 8 != 0
-            or int(qzeros.shape[0]) != n // 8
+            int(qzeros.shape[0]) != (n + 7) // 8
             or int(qzeros.shape[1]) != num_groups
         ):
             return False
@@ -1015,8 +1017,7 @@ def can_use_sm70_w4a16_exllama_matmul(
         ):
             return False
         if (
-            n % 8 != 0
-            or int(qzeros.shape[0]) != n // 8
+            int(qzeros.shape[0]) != (n + 7) // 8
             or int(qzeros.shape[1]) != num_groups
         ):
             return False

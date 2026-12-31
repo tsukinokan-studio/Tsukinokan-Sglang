@@ -76,7 +76,9 @@ def create_triton_kv_indices_for_dcp_triton(
             mask=mask,
         )
         tl.store(
-            kv_indices_ptr + kv_indices_offset + offset, data // dcp_size, mask=mask
+            kv_indices_ptr + kv_indices_offset + offset,
+            (data // dcp_size).to(kv_indices_ptr.dtype.element_ty),
+            mask=mask,
         )
 
 

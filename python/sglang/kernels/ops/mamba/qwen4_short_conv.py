@@ -118,7 +118,7 @@ def fused_qwen4_short_conv_state(
     return conv_input
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def _qwen4_varlen_conv_kernel(
     x_ptr,
     weight_ptr,
@@ -257,16 +257,16 @@ def can_fuse_qwen4_varlen_conv(
     requests = state_indices.shape[0] if state_indices.ndim == 1 else -1
     return (
         x.is_cuda
-        and x.dtype == torch.bfloat16
+        and x.dtype in (torch.bfloat16, torch.float16)
         and x.ndim == 2
         and x.is_contiguous()
         and weight.device == x.device
-        and weight.dtype == torch.bfloat16
+        and weight.dtype == x.dtype
         and weight.ndim == 3
         and weight.shape[:2] == (x.shape[1], 1)
         and weight.is_contiguous()
         and state.device == x.device
-        and state.dtype in (torch.bfloat16, torch.float32)
+        and state.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and state.ndim == 3
         and state.shape[1] == x.shape[1]
         and 0 < state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
@@ -489,6 +489,7 @@ def _qwen4_verify_conv_finish_kernel(
     CHANNELS: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    IS_BF16: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < num_elements
@@ -499,10 +500,16 @@ def _qwen4_verify_conv_finish_kernel(
     conv = tl.load(
         conv_ptr + (req * CHANNELS + channel) * WIDTH + step, mask, other=0
     ).to(tl.float32)
-    activated = round_bf16_to_fp32(conv * tl.sigmoid(conv))
+    activated = conv * tl.sigmoid(conv)
+    if IS_BF16:
+        activated = round_bf16_to_fp32(activated)
     residual = tl.load(residual_ptr + offsets, mask, other=0).to(tl.float32)
     valid = tl.load(valid_ptr + token, mask, other=0)
-    tl.store(output_ptr + offsets, tl.where(valid, activated + residual, 0), mask)
+    tl.store(
+        output_ptr + offsets,
+        tl.where(valid, activated + residual, 0).to(output_ptr.dtype.element_ty),
+        mask,
+    )
 
 
 def can_fuse_qwen4_verify_conv(
@@ -510,7 +517,7 @@ def can_fuse_qwen4_verify_conv(
 ):
     return (
         x.is_cuda
-        and x.dtype == torch.bfloat16
+        and x.dtype in (torch.bfloat16, torch.float16)
         and x.ndim == 2
         and x.is_contiguous()
         and residual.shape == x.shape
@@ -529,7 +536,7 @@ def can_fuse_qwen4_verify_conv(
         and state.ndim == 3
         and state.shape[1] == x.shape[1]
         and state.device == x.device
-        and state.dtype in (torch.bfloat16, torch.float32)
+        and state.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and 0 <= state.shape[2] <= _QWEN4_MAX_SHORT_CONV_STATE_LEN
         and weight.ndim == 3
         and weight.shape[:2] == (x.shape[1], 1)
@@ -545,7 +552,7 @@ def can_fuse_qwen4_verify_conv(
                 and intermediate.shape[1] >= width
                 and intermediate.shape[2:] == state.shape[1:]
                 and intermediate.device == x.device
-                and intermediate.dtype in (torch.bfloat16, torch.float32)
+                and intermediate.dtype in (torch.bfloat16, torch.float16, torch.float32)
             )
         )
     )
@@ -619,6 +626,7 @@ def fused_qwen4_verify_conv(
         CHANNELS=channels,
         WIDTH=width,
         BLOCK=256,
+        IS_BF16=(x.dtype == torch.bfloat16),
         enable_fp_fusion=False,
     )
     return output

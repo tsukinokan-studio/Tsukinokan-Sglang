@@ -131,3 +131,7 @@ python3 scripts/preflight_check.py --tp 4 --kv-cache-dtype fp8_e4m3
 - **`v100`**: Tesla V100 (SM70) preview & adaptation branch (builds `ghcr.io/tsukinokan-studio/tsukinokan-sglang:v100`; follows the `dev` fast-track model with `main` + SM70 FP16 / Triton Split-K W4A16 patches, without Day-0 new-model base; not yet fully tested on real V100 hardware)
 
 > **Note on Upstream & Fork Network:** This repository is built directly on top of [`sgl-project/sglang`](https://github.com/sgl-project/sglang) (Apache-2.0) and continues to track upstream SGLang. It is not in the GitHub Fork network simply because we forgot to create it via the Fork button when initializing the repo—not intentionally detached, and since packages and releases are already live, we kept it as-is.
+
+## Attribution
+
+This fork includes SM70 optimizations by [Tsukinokan Studio](https://tsukinokan-sglang.tsukinokan.com/) and builds on [SGLang](https://github.com/sgl-project/sglang). When redistributing, retain applicable attribution notices and mark modified files as required by [Apache 2.0, Section 4](LICENSE). See [NOTICE](NOTICE). A link to this project is appreciated but optional.

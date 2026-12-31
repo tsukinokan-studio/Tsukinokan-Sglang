@@ -31,8 +31,24 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO, CLOVER. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
+    speculative_clover_accept_rule: A[
+        Literal["threshold", "exact"],
+        "Clover draft acceptance: probability threshold or exact verify argmax match. "
+        "Neither rule provides distribution-preserving stochastic acceptance.",
+    ] = "threshold"
+    speculative_clover_accept_ratio: A[
+        float,
+        "Clover threshold-rule ceiling (Medusa typical-acceptance epsilon). "
+        "Binds only below the entropy term, which never exceeds the delta, "
+        "so the default 1.0 leaves it inactive. (Optional)",
+    ] = 1.0
+    speculative_clover_accept_delta: A[
+        float,
+        "Clover threshold-rule entropy factor (Medusa typical-acceptance delta). "
+        "The 0.6 default matches the reference Clover serving implementation.",
+    ] = 0.6
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
         Optional[str],
@@ -126,7 +142,7 @@ class Spec(msgspec.Struct):
     speculative_use_block_verification: A[
         bool,
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
-        "sampled DFLASH/DSPARK drafts, on CUDA or ROCm.",
+        "sampled DFLASH/DSPARK drafts, on CUDA, ROCm, or NPU.",
     ] = False
     speculative_token_map: A[
         Optional[str],
@@ -301,9 +317,14 @@ class Spec(msgspec.Struct):
         Optional[str],
         "Path to a JSON config file for adaptive speculative decoding tuning knobs.",
     ] = None
+    # Modified by Tsukinokan Studio (2026): --Tsukinokan-Sglang-* canonical name with lowercase alias.
     speculative_adaptive_max_bs: A[
         Optional[int],
-        "Batch-size threshold for automatic MTP: run adaptive MTP when batch_size < N and disable drafting (steps=0) when batch_size >= N. Implies --speculative-adaptive. Note: MTP weights remain resident in GPU memory.",
+        Arg(
+            cli_name="--Tsukinokan-Sglang-speculative-adaptive-max-bs",
+            aliases=["--tsukinokan-sglang-speculative-adaptive-max-bs"],
+            help="Batch-size threshold for automatic MTP: run adaptive MTP when batch_size < N and disable drafting (steps=0) when batch_size >= N. Implies --speculative-adaptive. Note: MTP weights remain resident in GPU memory.",
+        ),
     ] = None
     spec_trace_dir: A[
         Optional[str], "Directory to write decoupled speculative decoding trace files."

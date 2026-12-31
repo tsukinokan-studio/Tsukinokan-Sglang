@@ -35,6 +35,10 @@ from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import
     parse_ib_device_config,
 )
 from sglang.srt.environ import REMOVED_ENVS, envs
+from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+    ShortestPrefillTiers,
+    validate_chunk_share_and_tiers,
+)
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
@@ -109,8 +113,7 @@ def check_watermark_server_args(server_args: Any) -> None:
             "--enable-watermark is not supported with pipeline-parallel "
             "speculative decoding"
         )
-    if envs.SGLANG_RUST_SERVER.get():
-        raise ValueError("--enable-watermark is not supported with SGLANG_RUST_SERVER")
+    raise ValueError("--enable-watermark is not supported on the Rust-only v100 branch")
     # Another algorithm's fields, set directly as server arguments; the config
     # loader refuses them in the file.
     allowed = ALGORITHM_CONFIG_FIELDS[cfg.watermark_algorithm]
@@ -139,11 +142,9 @@ def check_watermark_server_args(server_args: Any) -> None:
 # Python frontend (with `--enable-trace`, its request spans; the scheduler's
 # own spans alone would be an incomplete trace).
 RUST_SERVER_UNSUPPORTED_ARGS = (
-    "ssl_keyfile",
-    "ssl_certfile",
-    "ssl_ca_certs",
+    # The other SSL arguments configure the --ssl-port listener
+    # (`handle_ssl_validation`).
     "ssl_keyfile_password",
-    "enable_ssl_refresh",
     "allowed_local_media_paths",
     "enable_trace",
     "completion_template",
@@ -214,22 +215,21 @@ def rust_server_unsupported_args(
 
 
 def rust_server_refusal(offending: List[str], separator: str = ", ") -> ValueError:
-    """The startup error refusing the ``offending`` settings in Rust-server
-    mode."""
+    """The startup error refusing the ``offending`` settings in Rust-only
+    v100 mode."""
     many = len(offending) > 1
     return ValueError(
-        "Rust-server mode (SGLANG_RUST_SERVER=1) does not support "
+        "The Rust-only v100 server does not support "
         f"{separator.join(offending)}: the Rust server would silently ignore "
         f"{'these settings' if many else 'this setting'}. "
-        f"Remove {'them' if many else 'it'} or unset SGLANG_RUST_SERVER."
+        f"Remove {'them' if many else 'it'}."
     )
 
 
 def _validate_external_encoder_handoff(cfg: Any) -> None:
-    if not cfg.language_only or not envs.SGLANG_RUST_SERVER.get():
+    if not cfg.language_only:
         raise ValueError(
-            "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF requires --language-only and "
-            "SGLANG_RUST_SERVER=1."
+            "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF requires --language-only."
         )
     if cfg.pp_size != 1 or num_dp_ranks_of(cfg) != 1:
         raise ValueError("External encoder handoff requires PP=1 and one DP rank.")
@@ -246,12 +246,10 @@ def _validate_external_encoder_handoff(cfg: Any) -> None:
 
 
 def validate_rust_server_unsupported_args(server_args: Any) -> None:
-    """Refuse, in Rust-server mode, every argument the Rust server would ignore
+    """Refuse every argument the Rust server would ignore
     (``rust_server_unsupported_args``)."""
     if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
         _validate_external_encoder_handoff(resolving_view(server_args))
-    if not envs.SGLANG_RUST_SERVER.get():
-        return
     offending = rust_server_unsupported_args(server_args)
     if offending:
         raise rust_server_refusal(offending)
@@ -393,6 +391,25 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     )
 
 
+def _validate_shortest_prefill_tiers(cfg: Any) -> None:
+    tiers = ShortestPrefillTiers.from_args(
+        small_tokens=cfg.shortest_prefill_small_bypass_tokens,
+        soft_age_s=cfg.shortest_prefill_age_cap_s,
+        hard_age_s=cfg.shortest_prefill_hard_age_cap_s,
+    )
+    validate_chunk_share_and_tiers(
+        policy=cfg.schedule_policy,
+        share_min_tokens=cfg.prefill_chunk_share_min_tokens,
+        has_tiers=tiers is not None,
+        aging_factor=cfg.shortest_prefill_aging_factor,
+    )
+    if tiers is not None and (cfg.pp_size > 1 or cfg.dllm_algorithm is not None):
+        raise ValueError(
+            "--shortest-prefill-small-bypass-tokens and --shortest-prefill-age-cap-s "
+            "do not support pipeline parallelism or --dllm-algorithm"
+        )
+
+
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
@@ -471,17 +488,16 @@ def check_server_args(server_args: Any):
     # Rust-mode prefill registers per-listener bootstrap rows only under attention DP;
     # plain DP replicas all register with the --port listener.
     if (
-        envs.SGLANG_RUST_SERVER.get()
-        and cfg.disaggregation_mode == "prefill"
+        cfg.disaggregation_mode == "prefill"
         and cfg.dp_size > 1
         and not attn_dp_enabled_of(cfg)
     ):
         raise ValueError(
-            f"SGLANG_RUST_SERVER prefill does not support --dp-size {cfg.dp_size} "
+            f"Rust-only prefill does not support --dp-size {cfg.dp_size} "
             "replicas: every replica registers its KV bootstrap rows with the "
             "--port listener, so the other replicas' listeners advertise "
             "registries that never become ready. Launch one prefill server per "
-            "replica, or unset SGLANG_RUST_SERVER."
+            "replica."
         )
 
     if cfg.disable_multimodal and cfg.enable_multimodal:
@@ -598,6 +614,7 @@ def check_server_args(server_args: Any):
         raise ValueError(
             "--retraction-policy priority requires --enable-priority-scheduling"
         )
+    _validate_shortest_prefill_tiers(cfg)
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:

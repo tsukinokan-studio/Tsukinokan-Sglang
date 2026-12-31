@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
@@ -115,14 +117,45 @@ def _use_sm70_fallback() -> bool:
     return cuda_arch is not None and not cuda_arch.is_sm_at_least(7, 5)
 
 
+_triton_sm70_act_fns = None
+
+
+def _get_triton_sm70_act_fns():
+    global _triton_sm70_act_fns
+    if _triton_sm70_act_fns is None:
+        from sglang.kernels.ops.activation.triton_sm70_silu import (
+            triton_gelu_and_mul,
+            triton_relu2,
+            triton_silu_and_mul,
+        )
+
+        _triton_sm70_act_fns = (
+            triton_silu_and_mul,
+            triton_gelu_and_mul,
+            triton_relu2,
+        )
+    return _triton_sm70_act_fns
+
+
 def _activation_fallback_2d(
     op_name: str, input_2d: torch.Tensor, out_2d: torch.Tensor, clamp_limit: float = 0.0
 ) -> None:
-    if op_name == "silu" and clamp_limit == 0.0:
-        from sglang.kernels.ops.activation.triton_sm70_silu import triton_silu_and_mul
-
-        triton_silu_and_mul(input_2d, out=out_2d)
-        return
+    if (
+        input_2d.is_cuda
+        and input_2d.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and out_2d.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        triton_silu_and_mul, triton_gelu_and_mul, _ = _get_triton_sm70_act_fns()
+        if op_name == "silu":
+            triton_silu_and_mul(input_2d, out=out_2d, clamp_limit=clamp_limit)
+            return
+        if op_name in ("gelu", "gelu_tanh") and clamp_limit == 0.0:
+            triton_gelu_and_mul(
+                input_2d,
+                approximate="tanh" if op_name == "gelu_tanh" else "none",
+                out=out_2d,
+            )
+            return
     hidden_size = out_2d.shape[-1]
     gate = input_2d[:, :hidden_size].float()
     up = input_2d[:, hidden_size:].float()
@@ -303,6 +336,14 @@ def _run_unary_activation_inplace(
     last = input.shape[-1]
     if _use_sm70_fallback():
         if op_name == "relu2":
+            if (
+                input.is_cuda
+                and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and out.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                _, _, triton_relu2 = _get_triton_sm70_act_fns()
+                triton_relu2(input.view(-1, last), out=out.view(-1, last))
+                return
             x = input.view(-1, last).float()
             out.view(-1, last).copy_((F.relu(x) ** 2).to(out.dtype))
             return

@@ -15,12 +15,10 @@ extension:
   z column group) walks the entire token sequence in one kernel launch: the
   [V, K] fp32 recurrent state lives in per-thread registers and is reduced
   across WIDTH=16 lanes with warp shuffles, so no intermediate h/w/u HBM
-  buffers and no chunk boundaries are ever materialized. Two template
-  instantiations are available: the wide COLS=4 (4 * (128 / 16) = 32 floats
-  per thread) and the narrow COLS=2 (16 floats per thread, half the register
-  pressure) that doubles the column groups so small head*sequence counts
-  still saturate all 80 V100 SMs; tsuki_select_launch_config picks between
-  them from host-side metadata only.
+  buffers and no chunk boundaries are ever materialized. Each lane holds eight
+  fp32 state values per column. The host selector uses one column per
+  subgroup for single-sequence TP4 prefill with eight local value heads,
+  two for other small grids and four for larger grids.
 
 Semantics contract (matches sglang's fla ``chunk_gated_delta_rule`` and the
 flash_qla SM70 GDN reference ``gdn_forward.cu``):
@@ -92,15 +90,19 @@ def _log_tsuki_chunk_prefill_path_once(kind: str) -> None:
             )
 
 
-_EXT_NAME = "tsukinokan_sm70_gdn_chunk_prefill"
+_EXT_NAME = "tsukinokan_sm70_gdn_chunk_prefill_v2"
 _CUDA_ARCH = "sm_70"
 
 # Tsukinokan/moon-family watermark on the JIT extension name.
 # Escape hatch: SGLANG_DISABLE_TSUKI_SM70_GDN_CHUNK forces the fallback path.
 _ENV_DISABLE = "SGLANG_DISABLE_TSUKI_SM70_GDN_CHUNK"
 # Optional tuning knob that pins the column-groups-per-block (cpb) launch
-# parameter; the COLS template width is still chosen by the launch selector.
+# parameter on the v1 path; the COLS template width is still chosen by the
+# launch selector.
 _ENV_COLUMN_GROUPS = "SGLANG_TSUKI_SM70_GDN_CHUNK_COLUMN_GROUPS_PER_BLOCK"
+# Feature toggle for the v2 multi-warp shared-memory fast path (default "1";
+# set "0" to force the v1 register-only kernel for A/B comparison).
+_ENV_V2 = "TSUKI_SM70_GDN_CHUNK_PREFILL_V2"
 
 # The host entry point is declared once and reused verbatim as the pybind
 # forward declaration *and* as the CUDA definition, so the two sides can
@@ -201,6 +203,64 @@ __device__ __forceinline__ void tsuki_luna_store_state<__nv_bfloat16>(__nv_bfloa
   ptr[index] = __float2bfloat16(value);
 }
 
+__device__ __forceinline__ float tsuki_v2_warp_sum(float v) {
+  v += __shfl_xor_sync(0xffffffffU, v, 16);
+  v += __shfl_xor_sync(0xffffffffU, v, 8);
+  v += __shfl_xor_sync(0xffffffffU, v, 4);
+  v += __shfl_xor_sync(0xffffffffU, v, 2);
+  v += __shfl_xor_sync(0xffffffffU, v, 1);
+  return v;
+}
+
+__device__ __forceinline__ float tsuki_v2_sub16_sum(float v) {
+  v += __shfl_xor_sync(0xffffffffU, v, 8, 16);
+  v += __shfl_xor_sync(0xffffffffU, v, 4, 16);
+  v += __shfl_xor_sync(0xffffffffU, v, 2, 16);
+  v += __shfl_xor_sync(0xffffffffU, v, 1, 16);
+  return v;
+}
+
+__device__ __forceinline__ float4 tsuki_v2_load_half4(const __half* ptr) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
+  const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+  const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+  return make_float4(a.x, a.y, b.x, b.y);
+}
+
+template <typename state_t>
+__device__ __forceinline__ float4 tsuki_v2_load_state4(const state_t* ptr, int64_t index) {
+  return make_float4(tsuki_luna_load_state(ptr, index + 0),
+                     tsuki_luna_load_state(ptr, index + 1),
+                     tsuki_luna_load_state(ptr, index + 2),
+                     tsuki_luna_load_state(ptr, index + 3));
+}
+
+template <>
+__device__ __forceinline__ float4 tsuki_v2_load_state4<float>(const float* ptr, int64_t index) {
+  return *reinterpret_cast<const float4*>(ptr + index);
+}
+
+template <typename state_t>
+__device__ __forceinline__ void tsuki_v2_store_state4(state_t* ptr, int64_t index, float4 val) {
+  tsuki_luna_store_state(ptr, index + 0, val.x);
+  tsuki_luna_store_state(ptr, index + 1, val.y);
+  tsuki_luna_store_state(ptr, index + 2, val.z);
+  tsuki_luna_store_state(ptr, index + 3, val.w);
+}
+
+template <>
+__device__ __forceinline__ void tsuki_v2_store_state4<float>(float* ptr, int64_t index, float4 val) {
+  *reinterpret_cast<float4*>(ptr + index) = val;
+}
+
+bool tsuki_v2_enabled() {
+  const char* raw = std::getenv("TSUKI_SM70_GDN_CHUNK_PREFILL_V2");
+  if (raw == nullptr || raw[0] == '\0') {
+    return true;
+  }
+  return !(raw[0] == '0' && raw[1] == '\0');
+}
+
 // int32/int64 index readers: the index arrays are read once per CTA, so the
 // dtype is a runtime branch rather than an extra template dimension.
 __device__ __forceinline__ int64_t tsuki_luna_load_index(const int32_t* p32,
@@ -213,16 +273,13 @@ __device__ __forceinline__ int64_t tsuki_luna_load_index(const int32_t* p32,
 // (v_heads, num_sequences, z): the z dimension tiles the V=128 state columns
 // into (128 / COLS) column groups, packed groups_per_warp=2 per warp and
 // column_groups_per_block (cpb) warps per CTA, so the total CTA count is
-// v_heads * num_sequences * ceil(128 / (COLS * 2 * cpb)). On an 80-SM V100
-// the grid needs >= ~128 CTAs to saturate the device, so the selector picks
-// the narrow COLS=2 instantiation (16 state floats per thread -- half the
-// register pressure of COLS=4 -- and 64 column groups, i.e. 32
-// warp-column-groups per v-head) whenever the head*sequence count is too
-// small for the wide tiling to fill the device.
+// v_heads * num_sequences * ceil(128 / (COLS * 2 * cpb)).
+// Fewer columns per subgroup expose more independent warps to hide the
+// latency of the recurrent updates without changing the reduction order.
 // SGLANG_TSUKI_SM70_GDN_CHUNK_COLUMN_GROUPS_PER_BLOCK pins cpb (1/2/4/8)
 // without touching the COLS choice.
 struct tsuki_launch_config {
-  int cols;                     // template COLS: 2 or 4
+  int cols;                     // template COLS: 1, 2 or 4
   int column_groups_per_block;  // blockDim.y (cpb)
 };
 
@@ -239,7 +296,11 @@ tsuki_launch_config tsuki_select_launch_config(int v_heads, int num_sequences) {
 
   const int64_t head_units = static_cast<int64_t>(v_heads) * num_sequences;
   tsuki_launch_config config;
-  if (head_units <= 16) {
+  if (v_heads == 8 && num_sequences == 1) {
+    // With one warp per CTA this exposes 512 warps instead of 256.
+    config.cols = 1;
+    config.column_groups_per_block = 1;
+  } else if (head_units <= 16) {
     // Few head*sequence units: COLS=2 doubles the column groups (64), so a
     // single-warp CTA (cpb=1 -- no cross-warp stalls, zero wasted warps)
     // still launches >= 128 CTAs (z=32) at half the state registers.
@@ -268,8 +329,7 @@ tsuki_launch_config tsuki_select_launch_config(int v_heads, int num_sequences) {
 // Grid: (v_heads, sequences, z column groups), block: (32, cpb). Each
 // WIDTH=16-thread subgroup owns COLS columns of the [V, K] state; each lane
 // holds rows_per_lane = K / WIDTH = 8 rows, so the full [128, 128] fp32 state
-// is spread over COLS * 8 registers per thread (32 for COLS=4, 16 for the
-// narrow COLS=2 instantiation). The token loop runs to completion inside
+// is spread over COLS * 8 registers per thread. The token loop runs to completion inside
 // this one kernel: zero intermediate h/w/u HBM buffers.
 template <typename scalar_t, typename state_t, int K, int V, int COLS, int WIDTH,
           bool USE_QK_L2NORM, bool IS_VARLEN>
@@ -359,6 +419,27 @@ __global__ void tsuki_luna_moon_gdn_chunk_prefill_kernel(
     }
   }
 
+  // Pipeline all token inputs, including the V dependency of delta.
+  // Each subgroup owns a full tile (V=128, COLS=1/2/4).
+  scalar_t pending_q[rows_per_lane], pending_k[rows_per_lane], pending_v[COLS];
+  float pending_g, pending_beta;
+  auto fetch = [&](int64_t pos) {
+    const int64_t head = pos * v_heads + hv;
+    pending_g = g[head];
+    pending_beta = beta[head];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      pending_v[c] = v[head * V + col_base + c];
+    }
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; ++r) {
+      const int64_t idx = (pos * q_heads + hq) * K + r * WIDTH + lane;
+      pending_q[r] = q[idx];
+      pending_k[r] = k[idx];
+    }
+  };
+  if (seq_start >= seq_end || col_base >= V) return;
+  fetch(IS_VARLEN ? seq_start : static_cast<int64_t>(n) * tokens);
   for (int t = seq_start; t < seq_end; ++t) {
     if (static_cast<int64_t>(t) == track_token) {
 #pragma unroll
@@ -381,32 +462,23 @@ __global__ void tsuki_luna_moon_gdn_chunk_prefill_kernel(
     const int64_t tok_base =
         IS_VARLEN ? static_cast<int64_t>(t)
                   : (static_cast<int64_t>(n) * tokens + t);
-    const int64_t gate_index = tok_base * v_heads + hv;
-    float gate_value = 0.0F;
-    float beta_value = 0.0F;
-    if (threadIdx.x == 0) {
-      const float gate_raw = g[gate_index];
-      gate_value = __expf(gate_raw);
-      beta_value = beta[gate_index];
-    }
-    gate_value = __shfl_sync(0xffffffffU, gate_value, 0);
-    beta_value = __shfl_sync(0xffffffffU, beta_value, 0);
-
-    float k_reg[rows_per_lane];
-    float q_reg[rows_per_lane];
-    float q_norm = 0.0F;
-    float k_norm = 0.0F;
+    const float gate_value = __expf(pending_g);
+    const float beta_value = pending_beta;
+    float v_reg[COLS], q_reg[rows_per_lane], k_reg[rows_per_lane];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) v_reg[c] = static_cast<float>(pending_v[c]);
 #pragma unroll
     for (int r = 0; r < rows_per_lane; ++r) {
-      const int row = r * WIDTH + lane;
-      const int64_t qk_index = (tok_base * q_heads + hq) * K + row;
-      const float q_value = static_cast<float>(q[qk_index]);
-      const float k_value = static_cast<float>(k[qk_index]);
-      q_reg[r] = q_value;
-      k_reg[r] = k_value;
-      if (USE_QK_L2NORM) {
-        q_norm += q_value * q_value;
-        k_norm += k_value * k_value;
+      q_reg[r] = static_cast<float>(pending_q[r]);
+      k_reg[r] = static_cast<float>(pending_k[r]);
+    }
+    if (t + 1 < seq_end) fetch(tok_base + 1);
+    float q_norm = 0.0F, k_norm = 0.0F;
+    if (USE_QK_L2NORM) {
+#pragma unroll
+      for (int r = 0; r < rows_per_lane; ++r) {
+        q_norm += q_reg[r] * q_reg[r];
+        k_norm += k_reg[r] * k_reg[r];
       }
     }
     if (USE_QK_L2NORM) {
@@ -443,9 +515,8 @@ __global__ void tsuki_luna_moon_gdn_chunk_prefill_kernel(
       const float kv_col = tsuki_luna_subgroup_sum(kv_partial[c], WIDTH);
       float delta_value = 0.0F;
       if (lane == 0 && col < V) {
-        const int64_t v_index = (tok_base * v_heads + hv) * V + col;
         delta_value =
-            (static_cast<float>(v[v_index]) - gate_value * kv_col) * beta_value;
+            (v_reg[c] - gate_value * kv_col) * beta_value;
       }
       delta[c] = tsuki_luna_subgroup_broadcast(delta_value, WIDTH);
     }
@@ -503,6 +574,651 @@ __global__ void tsuki_luna_moon_gdn_chunk_prefill_kernel(
   }
 }
 
+template <typename state_t, int COLS, int CPB, int BT, bool USE_QK_L2NORM, bool IS_VARLEN>
+__global__ __launch_bounds__(CPB * 32, 2)
+void tsuki_v2_w32_smem_kernel(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k,
+    const __half* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const state_t* __restrict__ initial_state,
+    const int32_t* __restrict__ indices_i32,
+    const int64_t* __restrict__ indices_i64,
+    int64_t state_slot_stride,
+    int64_t state_pool_size,
+    const int32_t* __restrict__ cu_i32,
+    const int64_t* __restrict__ cu_i64,
+    __half* __restrict__ output,
+    float* __restrict__ track_state,
+    const int32_t* __restrict__ track_chunk_i32,
+    const int64_t* __restrict__ track_chunk_i64,
+    int64_t track_slot_stride,
+    int tokens,
+    int q_heads,
+    int v_heads,
+    float scale,
+    int inplace_update) {
+  constexpr int K = 128;
+  constexpr int V = 128;
+  constexpr int C_TILE = CPB * COLS;
+  constexpr int NTHREADS = CPB * 32;
+
+  const int hv = blockIdx.x;
+  const int n = blockIdx.y;
+  const int lane = threadIdx.x;
+  const int warp = threadIdx.y;
+  const int tid = warp * 32 + lane;
+  const int cta_col_base = blockIdx.z * C_TILE;
+  const int col_base = cta_col_base + warp * COLS;
+  const int hq = hv / (v_heads / q_heads);
+
+  int seq_start = 0;
+  int seq_end = tokens;
+  if constexpr (IS_VARLEN) {
+    seq_start = static_cast<int>(tsuki_luna_load_index(cu_i32, cu_i64, n));
+    seq_end = static_cast<int>(tsuki_luna_load_index(cu_i32, cu_i64, n + 1));
+  }
+  if (seq_start >= seq_end) {
+    return;
+  }
+  const int64_t tok_offset =
+      IS_VARLEN ? int64_t{0} : (static_cast<int64_t>(n) * tokens);
+
+  int64_t slot = -1;
+  if (initial_state != nullptr) {
+    if (indices_i32 != nullptr || indices_i64 != nullptr) {
+      slot = tsuki_luna_load_index(indices_i32, indices_i64, n);
+    } else {
+      slot = static_cast<int64_t>(n);
+    }
+  }
+  const bool has_state =
+      (initial_state != nullptr) && (slot >= 0) && (slot < state_pool_size);
+
+  int64_t track_token = -1;
+  if (track_state != nullptr &&
+      (track_chunk_i32 != nullptr || track_chunk_i64 != nullptr)) {
+    const int64_t tc =
+        tsuki_luna_load_index(track_chunk_i32, track_chunk_i64, n);
+    if (tc >= 0) {
+      track_token = static_cast<int64_t>(seq_start) + tc * 64;
+    }
+  }
+
+  // Dynamic shared memory layout (<= 36.3 KB, zero opt-in needed on SM70):
+  //   sq[BT][128], sk[BT][128], sg[BT], sb[BT], skq[BT], sv[BT][C_TILE],
+  //   so[BT][C_TILE] (half).
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  float* sq = reinterpret_cast<float*>(smem_raw);
+  float* sk = sq + BT * K;
+  float* sg = sk + BT * K;
+  float* sb = sg + BT;
+  float* skq = sb + BT;
+  float* sv = skq + BT;
+  __half* so = reinterpret_cast<__half*>(sv + BT * C_TILE);
+
+  float4 st[COLS];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    const int col = col_base + c;
+    if (has_state && col < V) {
+      const int64_t state_index =
+          slot * state_slot_stride +
+          (static_cast<int64_t>(hv) * V + col) * K + lane * 4;
+      st[c] = tsuki_v2_load_state4(initial_state, state_index);
+    } else {
+      st[c] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    }
+  }
+
+  for (int t0 = seq_start; t0 < seq_end; t0 += BT) {
+    const int len = (seq_end - t0 < BT) ? (seq_end - t0) : BT;
+    // Cooperatively load & L2-normalize q/k once across all C_TILE columns,
+    // and precompute exp(g), beta, and (q . k).
+    for (int i = warp; i < len; i += CPB) {
+      const int64_t tok = tok_offset + t0 + i;
+      const int64_t vh = tok * v_heads + hv;
+      const int64_t qkh = (tok * q_heads + hq) * K + lane * 4;
+      float4 qf = tsuki_v2_load_half4(q + qkh);
+      float4 kf = tsuki_v2_load_half4(k + qkh);
+      float kq;
+      if constexpr (USE_QK_L2NORM) {
+        float qs = tsuki_v2_warp_sum(
+            qf.x * qf.x + qf.y * qf.y + qf.z * qf.z + qf.w * qf.w);
+        float ks = tsuki_v2_warp_sum(
+            kf.x * kf.x + kf.y * kf.y + kf.z * kf.z + kf.w * kf.w);
+        float kqp = tsuki_v2_warp_sum(
+            qf.x * kf.x + qf.y * kf.y + qf.z * kf.z + qf.w * kf.w);
+        const float qinv = rsqrtf(qs + 1.0e-6F) * scale;
+        const float kinv = rsqrtf(ks + 1.0e-6F);
+        qf.x *= qinv;
+        qf.y *= qinv;
+        qf.z *= qinv;
+        qf.w *= qinv;
+        kf.x *= kinv;
+        kf.y *= kinv;
+        kf.z *= kinv;
+        kf.w *= kinv;
+        kq = kqp * (qinv * kinv);
+      } else {
+        qf.x *= scale;
+        qf.y *= scale;
+        qf.z *= scale;
+        qf.w *= scale;
+        kq = tsuki_v2_warp_sum(
+            qf.x * kf.x + qf.y * kf.y + qf.z * kf.z + qf.w * kf.w);
+      }
+      *reinterpret_cast<float4*>(sq + i * K + lane * 4) = qf;
+      *reinterpret_cast<float4*>(sk + i * K + lane * 4) = kf;
+      if (lane == 0) {
+        sg[i] = __expf(g[vh]);
+        sb[i] = beta[vh];
+        skq[i] = kq;
+      }
+    }
+    // Cooperatively load v[0..len-1, cta_col_base..cta_col_base+C_TILE-1].
+    for (int idx = tid; idx < len * C_TILE; idx += NTHREADS) {
+      const int i = idx / C_TILE;
+      const int cc = idx % C_TILE;
+      const int gc = cta_col_base + cc;
+      if (gc < V) {
+        const int64_t tok = tok_offset + t0 + i;
+        sv[idx] = __half2float(v[(tok * v_heads + hv) * V + gc]);
+      } else {
+        sv[idx] = 0.0F;
+      }
+    }
+    __syncthreads();
+
+    if (col_base < V) {
+      for (int i = 0; i < len; ++i) {
+        if (track_state != nullptr && static_cast<int64_t>(t0 + i) == track_token) {
+#pragma unroll
+          for (int c = 0; c < COLS; ++c) {
+            const int col = col_base + c;
+            if (col < V) {
+              const int64_t ts_idx =
+                  static_cast<int64_t>(n) * track_slot_stride +
+                  (static_cast<int64_t>(hv) * V + col) * K + lane * 4;
+              *reinterpret_cast<float4*>(track_state + ts_idx) = st[c];
+            }
+          }
+        }
+        const float gate = sg[i];
+        const float bt = sb[i];
+        const float kq = skq[i];
+        const float4 qf = *reinterpret_cast<const float4*>(sq + i * K + lane * 4);
+        const float4 kf = *reinterpret_cast<const float4*>(sk + i * K + lane * 4);
+        float kp[COLS];
+        float qp[COLS];
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+          float4 s = st[c];
+          s.x *= gate;
+          s.y *= gate;
+          s.z *= gate;
+          s.w *= gate;
+          st[c] = s;
+          kp[c] = fmaf(s.x, kf.x, fmaf(s.y, kf.y, fmaf(s.z, kf.z, s.w * kf.w)));
+          qp[c] = fmaf(s.x, qf.x, fmaf(s.y, qf.y, fmaf(s.z, qf.z, s.w * qf.w)));
+        }
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+          const float kdot = tsuki_v2_warp_sum(kp[c]);
+          const float qdot = tsuki_v2_warp_sum(qp[c]);
+          const int cc = warp * COLS + c;
+          const float d = (sv[i * C_TILE + cc] - kdot) * bt;
+          float4 s = st[c];
+          s.x = fmaf(kf.x, d, s.x);
+          s.y = fmaf(kf.y, d, s.y);
+          s.z = fmaf(kf.z, d, s.z);
+          s.w = fmaf(kf.w, d, s.w);
+          st[c] = s;
+          if (lane == 0 && (col_base + c) < V) {
+            so[i * C_TILE + cc] = __float2half(fmaf(d, kq, qdot));
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    // Cooperatively flush output tile (parallel across all threads instead of
+    // lane==0 scalar stores during the recurrence).
+    for (int idx = tid; idx < len * C_TILE; idx += NTHREADS) {
+      const int i = idx / C_TILE;
+      const int cc = idx % C_TILE;
+      const int gc = cta_col_base + cc;
+      if (gc < V) {
+        const int64_t tok = tok_offset + t0 + i;
+        output[(tok * v_heads + hv) * V + gc] = so[idx];
+      }
+    }
+    if (t0 + BT < seq_end) {
+      __syncthreads();
+    }
+  }
+
+  if (inplace_update && has_state && col_base < V) {
+    state_t* write_base = const_cast<state_t*>(initial_state);
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      const int col = col_base + c;
+      if (col < V) {
+        const int64_t state_index =
+            slot * state_slot_stride +
+            (static_cast<int64_t>(hv) * V + col) * K + lane * 4;
+        tsuki_v2_store_state4(write_base, state_index, st[c]);
+      }
+    }
+  }
+}
+
+template <typename state_t, int COLS, int CPB, int BT, bool USE_QK_L2NORM, bool IS_VARLEN>
+__global__ __launch_bounds__(CPB * 32, 2)
+void tsuki_v2_w16_smem_kernel(
+    const __half* __restrict__ q,
+    const __half* __restrict__ k,
+    const __half* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const state_t* __restrict__ initial_state,
+    const int32_t* __restrict__ indices_i32,
+    const int64_t* __restrict__ indices_i64,
+    int64_t state_slot_stride,
+    int64_t state_pool_size,
+    const int32_t* __restrict__ cu_i32,
+    const int64_t* __restrict__ cu_i64,
+    __half* __restrict__ output,
+    float* __restrict__ track_state,
+    const int32_t* __restrict__ track_chunk_i32,
+    const int64_t* __restrict__ track_chunk_i64,
+    int64_t track_slot_stride,
+    int tokens,
+    int q_heads,
+    int v_heads,
+    float scale,
+    int inplace_update) {
+  constexpr int K = 128;
+  constexpr int V = 128;
+  constexpr int C_TILE = CPB * 2 * COLS;
+  constexpr int NTHREADS = CPB * 32;
+
+  const int hv = blockIdx.x;
+  const int n = blockIdx.y;
+  const int sub = threadIdx.x >> 4;
+  const int lane = threadIdx.x & 15;
+  const int warp = threadIdx.y;
+  const int tid = warp * 32 + threadIdx.x;
+  const int cta_col_base = blockIdx.z * C_TILE;
+  const int local_col = (warp * 2 + sub) * COLS;
+  const int col_base = cta_col_base + local_col;
+  const int hq = hv / (v_heads / q_heads);
+
+  int seq_start = 0;
+  int seq_end = tokens;
+  if constexpr (IS_VARLEN) {
+    seq_start = static_cast<int>(tsuki_luna_load_index(cu_i32, cu_i64, n));
+    seq_end = static_cast<int>(tsuki_luna_load_index(cu_i32, cu_i64, n + 1));
+  }
+  if (seq_start >= seq_end) {
+    return;
+  }
+  const int64_t tok_offset =
+      IS_VARLEN ? int64_t{0} : (static_cast<int64_t>(n) * tokens);
+
+  int64_t slot = -1;
+  if (initial_state != nullptr) {
+    if (indices_i32 != nullptr || indices_i64 != nullptr) {
+      slot = tsuki_luna_load_index(indices_i32, indices_i64, n);
+    } else {
+      slot = static_cast<int64_t>(n);
+    }
+  }
+  const bool has_state =
+      (initial_state != nullptr) && (slot >= 0) && (slot < state_pool_size);
+
+  int64_t track_token = -1;
+  if (track_state != nullptr &&
+      (track_chunk_i32 != nullptr || track_chunk_i64 != nullptr)) {
+    const int64_t tc =
+        tsuki_luna_load_index(track_chunk_i32, track_chunk_i64, n);
+    if (tc >= 0) {
+      track_token = static_cast<int64_t>(seq_start) + tc * 64;
+    }
+  }
+
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  float* sq = reinterpret_cast<float*>(smem_raw);
+  float* sk = sq + BT * K;
+  float* sg = sk + BT * K;
+  float* sgb = sg + BT;
+  float* skq = sgb + BT;
+  float* sb_raw = skq + BT;
+  float* sv = sb_raw + BT;
+  __half* so = reinterpret_cast<__half*>(sv + BT * C_TILE);
+
+  float st[COLS][8];
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    const int col = col_base + c;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      if (has_state && col < V) {
+        const int64_t state_index =
+            slot * state_slot_stride +
+            (static_cast<int64_t>(hv) * V + col) * K + r * 16 + lane;
+        st[c][r] = tsuki_luna_load_state(initial_state, state_index);
+      } else {
+        st[c][r] = 0.0F;
+      }
+    }
+  }
+
+  for (int t0 = seq_start; t0 < seq_end; t0 += BT) {
+    const int len = (seq_end - t0 < BT) ? (seq_end - t0) : BT;
+    for (int i = warp; i < len; i += CPB) {
+      const int64_t tok = tok_offset + t0 + i;
+      const int64_t vh = tok * v_heads + hv;
+      const int l = threadIdx.x;
+      const int64_t qkh = (tok * q_heads + hq) * K + l * 4;
+      float4 qf = tsuki_v2_load_half4(q + qkh);
+      float4 kf = tsuki_v2_load_half4(k + qkh);
+      float kq;
+      if constexpr (USE_QK_L2NORM) {
+        float qs = tsuki_v2_warp_sum(
+            qf.x * qf.x + qf.y * qf.y + qf.z * qf.z + qf.w * qf.w);
+        float ks = tsuki_v2_warp_sum(
+            kf.x * kf.x + kf.y * kf.y + kf.z * kf.z + kf.w * kf.w);
+        float kqp = tsuki_v2_warp_sum(
+            qf.x * kf.x + qf.y * kf.y + qf.z * kf.z + qf.w * kf.w);
+        const float qinv = rsqrtf(qs + 1.0e-6F) * scale;
+        const float kinv = rsqrtf(ks + 1.0e-6F);
+        qf.x *= qinv;
+        qf.y *= qinv;
+        qf.z *= qinv;
+        qf.w *= qinv;
+        kf.x *= kinv;
+        kf.y *= kinv;
+        kf.z *= kinv;
+        kf.w *= kinv;
+        kq = kqp * (qinv * kinv);
+      } else {
+        qf.x *= scale;
+        qf.y *= scale;
+        qf.z *= scale;
+        qf.w *= scale;
+        kq = tsuki_v2_warp_sum(
+            qf.x * kf.x + qf.y * kf.y + qf.z * kf.z + qf.w * kf.w);
+      }
+      *reinterpret_cast<float4*>(sq + i * K + l * 4) = qf;
+      *reinterpret_cast<float4*>(sk + i * K + l * 4) = kf;
+      if (l == 0) {
+        const float gt = __expf(g[vh]);
+        const float bt = beta[vh];
+        sg[i] = gt;
+        sgb[i] = gt * bt;
+        sb_raw[i] = bt;
+        skq[i] = kq;
+      }
+    }
+    for (int idx = tid; idx < len * C_TILE; idx += NTHREADS) {
+      const int i = idx / C_TILE;
+      const int cc = idx % C_TILE;
+      const int gc = cta_col_base + cc;
+      if (gc < V) {
+        const int64_t tok = tok_offset + t0 + i;
+        sv[idx] = __half2float(v[(tok * v_heads + hv) * V + gc]);
+      } else {
+        sv[idx] = 0.0F;
+      }
+    }
+    __syncthreads();
+
+    if (col_base < V) {
+      for (int i = 0; i < len; ++i) {
+        if (track_state != nullptr && static_cast<int64_t>(t0 + i) == track_token) {
+#pragma unroll
+          for (int c = 0; c < COLS; ++c) {
+            const int col = col_base + c;
+            if (col < V) {
+#pragma unroll
+              for (int r = 0; r < 8; ++r) {
+                const int row = r * 16 + lane;
+                const int64_t ts_idx =
+                    static_cast<int64_t>(n) * track_slot_stride +
+                    (static_cast<int64_t>(hv) * V + col) * K + row;
+                track_state[ts_idx] = st[c][r];
+              }
+            }
+          }
+        }
+        const float gate = sg[i];
+        const float g_b = sgb[i];
+        const float bt = sb_raw[i];
+        const float kq = skq[i];
+        float qr[8];
+        float kr[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          qr[r] = sq[i * K + r * 16 + lane];
+          kr[r] = sk[i * K + r * 16 + lane];
+        }
+        float kp[COLS];
+        float qp[COLS];
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+          kp[c] = 0.0F;
+          qp[c] = 0.0F;
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+#pragma unroll
+          for (int c = 0; c < COLS; ++c) {
+            kp[c] = fmaf(st[c][r], kr[r], kp[c]);
+            qp[c] = fmaf(st[c][r], qr[r], qp[c]);
+          }
+        }
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+          const float kdot = tsuki_v2_sub16_sum(kp[c]);
+          const float qdot = tsuki_v2_sub16_sum(qp[c]);
+          const float d = fmaf(-g_b, kdot, sv[i * C_TILE + local_col + c] * bt);
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            st[c][r] = fmaf(gate, st[c][r], kr[r] * d);
+          }
+          if (lane == 0 && (col_base + c) < V) {
+            so[i * C_TILE + local_col + c] =
+                __float2half(fmaf(d, kq, gate * qdot));
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < len * C_TILE; idx += NTHREADS) {
+      const int i = idx / C_TILE;
+      const int cc = idx % C_TILE;
+      const int gc = cta_col_base + cc;
+      if (gc < V) {
+        const int64_t tok = tok_offset + t0 + i;
+        output[(tok * v_heads + hv) * V + gc] = so[idx];
+      }
+    }
+    if (t0 + BT < seq_end) {
+      __syncthreads();
+    }
+  }
+
+  if (inplace_update && has_state && col_base < V) {
+    state_t* write_base = const_cast<state_t*>(initial_state);
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      const int col = col_base + c;
+      if (col < V) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          const int row = r * 16 + lane;
+          const int64_t state_index =
+              slot * state_slot_stride +
+              (static_cast<int64_t>(hv) * V + col) * K + row;
+          tsuki_luna_store_state(write_base, state_index, st[c][r]);
+        }
+      }
+    }
+  }
+}
+
+template <typename state_t>
+void tsuki_v2_launch_half(
+    const __half* q,
+    const __half* k,
+    const __half* v,
+    const float* g,
+    const float* beta,
+    const state_t* initial_state,
+    const int32_t* indices_i32,
+    const int64_t* indices_i64,
+    int64_t state_slot_stride,
+    int64_t state_pool_size,
+    const int32_t* cu_i32,
+    const int64_t* cu_i64,
+    __half* output,
+    float* track_state,
+    const int32_t* track_chunk_i32,
+    const int64_t* track_chunk_i64,
+    int64_t track_slot_stride,
+    int tokens,
+    int q_heads,
+    int v_heads,
+    float scale,
+    bool use_qk_l2norm_in_kernel,
+    bool inplace_update,
+    bool is_varlen,
+    int num_sequences,
+    cudaStream_t stream) {
+  constexpr int K = 128;
+  constexpr int V = 128;
+  const int64_t head_units = static_cast<int64_t>(v_heads) * num_sequences;
+  const int iu = inplace_update ? 1 : 0;
+
+  auto launch_w32 = [&](auto cols_t, auto cpb_t, auto bt_t) {
+    constexpr int COLS = decltype(cols_t)::value;
+    constexpr int CPB = decltype(cpb_t)::value;
+    constexpr int BT = decltype(bt_t)::value;
+    constexpr int C_TILE = CPB * COLS;
+    constexpr size_t smem =
+        (BT * K * 2 + BT * 3 + BT * C_TILE) * sizeof(float) +
+        BT * C_TILE * sizeof(__half);
+    const dim3 block(32, CPB);
+    const dim3 grid(static_cast<unsigned>(v_heads),
+                    static_cast<unsigned>(num_sequences),
+                    static_cast<unsigned>((V + C_TILE - 1) / C_TILE));
+    if (is_varlen) {
+      if (use_qk_l2norm_in_kernel) {
+        tsuki_v2_w32_smem_kernel<state_t, COLS, CPB, BT, true, true>
+            <<<grid, block, smem, stream>>>(
+                q, k, v, g, beta, initial_state, indices_i32, indices_i64,
+                state_slot_stride, state_pool_size, cu_i32, cu_i64, output,
+                track_state, track_chunk_i32, track_chunk_i64,
+                track_slot_stride, tokens, q_heads, v_heads, scale, iu);
+      } else {
+        tsuki_v2_w32_smem_kernel<state_t, COLS, CPB, BT, false, true>
+            <<<grid, block, smem, stream>>>(
+                q, k, v, g, beta, initial_state, indices_i32, indices_i64,
+                state_slot_stride, state_pool_size, cu_i32, cu_i64, output,
+                track_state, track_chunk_i32, track_chunk_i64,
+                track_slot_stride, tokens, q_heads, v_heads, scale, iu);
+      }
+    } else {
+      if (use_qk_l2norm_in_kernel) {
+        tsuki_v2_w32_smem_kernel<state_t, COLS, CPB, BT, true, false>
+            <<<grid, block, smem, stream>>>(
+                q, k, v, g, beta, initial_state, indices_i32, indices_i64,
+                state_slot_stride, state_pool_size, cu_i32, cu_i64, output,
+                track_state, track_chunk_i32, track_chunk_i64,
+                track_slot_stride, tokens, q_heads, v_heads, scale, iu);
+      } else {
+        tsuki_v2_w32_smem_kernel<state_t, COLS, CPB, BT, false, false>
+            <<<grid, block, smem, stream>>>(
+                q, k, v, g, beta, initial_state, indices_i32, indices_i64,
+                state_slot_stride, state_pool_size, cu_i32, cu_i64, output,
+                track_state, track_chunk_i32, track_chunk_i64,
+                track_slot_stride, tokens, q_heads, v_heads, scale, iu);
+      }
+    }
+  };
+
+  auto launch_w16 = [&](auto cols_t, auto cpb_t, auto bt_t) {
+    constexpr int COLS = decltype(cols_t)::value;
+    constexpr int CPB = decltype(cpb_t)::value;
+    constexpr int BT = decltype(bt_t)::value;
+    constexpr int C_TILE = CPB * 2 * COLS;
+    constexpr size_t smem =
+        (BT * K * 2 + BT * 4 + BT * C_TILE) * sizeof(float) +
+        BT * C_TILE * sizeof(__half);
+    const dim3 block(32, CPB);
+    const dim3 grid(static_cast<unsigned>(v_heads),
+                    static_cast<unsigned>(num_sequences),
+                    static_cast<unsigned>((V + C_TILE - 1) / C_TILE));
+    if (is_varlen) {
+      if (use_qk_l2norm_in_kernel) {
+        tsuki_v2_w16_smem_kernel<state_t, COLS, CPB, BT, true, true>
+            <<<grid, block, smem, stream>>>(
+                q, k, v, g, beta, initial_state, indices_i32, indices_i64,
+                state_slot_stride, state_pool_size, cu_i32, cu_i64, output,
+                track_state, track_chunk_i32, track_chunk_i64,
+                track_slot_stride, tokens, q_heads, v_heads, scale, iu);
+      } else {
+        tsuki_v2_w16_smem_kernel<state_t, COLS, CPB, BT, false, true>
+            <<<grid, block, smem, stream>>>(
+                q, k, v, g, beta, initial_state, indices_i32, indices_i64,
+                state_slot_stride, state_pool_size, cu_i32, cu_i64, output,
+                track_state, track_chunk_i32, track_chunk_i64,
+                track_slot_stride, tokens, q_heads, v_heads, scale, iu);
+      }
+    } else {
+      if (use_qk_l2norm_in_kernel) {
+        tsuki_v2_w16_smem_kernel<state_t, COLS, CPB, BT, true, false>
+            <<<grid, block, smem, stream>>>(
+                q, k, v, g, beta, initial_state, indices_i32, indices_i64,
+                state_slot_stride, state_pool_size, cu_i32, cu_i64, output,
+                track_state, track_chunk_i32, track_chunk_i64,
+                track_slot_stride, tokens, q_heads, v_heads, scale, iu);
+      } else {
+        tsuki_v2_w16_smem_kernel<state_t, COLS, CPB, BT, false, false>
+            <<<grid, block, smem, stream>>>(
+                q, k, v, g, beta, initial_state, indices_i32, indices_i64,
+                state_slot_stride, state_pool_size, cu_i32, cu_i64, output,
+                track_state, track_chunk_i32, track_chunk_i64,
+                track_slot_stride, tokens, q_heads, v_heads, scale, iu);
+      }
+    }
+  };
+
+  // Qwen4 TP4 (Hv=8, N=1..3) stays on WIDTH=32 for peak single-sequence speed
+  // AND bit-exact determinism across N=1,2,3 (test_sm70_gdn_prefill).
+  if (head_units <= 8 || (v_heads == 8 && num_sequences <= 3)) {
+    launch_w32(std::integral_constant<int, 1>{},
+               std::integral_constant<int, 16>{},
+               std::integral_constant<int, 32>{});
+  } else if (head_units <= 16) {
+    launch_w16(std::integral_constant<int, 1>{},
+               std::integral_constant<int, 8>{},
+               std::integral_constant<int, 32>{});
+  } else if (head_units <= 32) {
+    launch_w16(std::integral_constant<int, 2>{},
+               std::integral_constant<int, 8>{},
+               std::integral_constant<int, 16>{});
+  } else {
+    launch_w16(std::integral_constant<int, 4>{},
+               std::integral_constant<int, 8>{},
+               std::integral_constant<int, 16>{});
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <typename scalar_t, typename state_t>
 void tsuki_luna_launch_chunk_prefill(
     const scalar_t* q,
@@ -535,6 +1251,46 @@ void tsuki_luna_launch_chunk_prefill(
   constexpr int V = 128;
   constexpr int width = 16;
   constexpr int groups_per_warp = 32 / width;
+  const char* raw_cpb = std::getenv("SGLANG_TSUKI_SM70_GDN_CHUNK_COLUMN_GROUPS_PER_BLOCK");
+  const bool cpb_forced = (raw_cpb != nullptr && raw_cpb[0] != '\0');
+  if constexpr (std::is_same<scalar_t, at::Half>::value) {
+    if (!cpb_forced && tsuki_v2_enabled()) {
+      const uintptr_t qk_align =
+          reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k);
+      const uintptr_t state_align =
+          (initial_state == nullptr)
+              ? uintptr_t{0}
+              : reinterpret_cast<uintptr_t>(initial_state);
+      const bool state_ok =
+          !std::is_same<state_t, float>::value ||
+          (((state_align & 15u) == 0u) && ((state_slot_stride & 3) == 0));
+      const bool track_ok =
+          (track_state == nullptr) ||
+          (((reinterpret_cast<uintptr_t>(track_state) & 15u) == 0u) &&
+           ((track_slot_stride & 3) == 0));
+      if (((qk_align & 7u) == 0u) && state_ok && track_ok) {
+        using cuda_state_t = typename std::conditional<
+            std::is_same<state_t, at::Half>::value, __half,
+            typename std::conditional<
+                std::is_same<state_t, at::BFloat16>::value,
+                __nv_bfloat16, state_t>::type>::type;
+        tsuki_v2_launch_half<cuda_state_t>(
+            reinterpret_cast<const __half*>(q),
+            reinterpret_cast<const __half*>(k),
+            reinterpret_cast<const __half*>(v),
+            g, beta,
+            initial_state == nullptr
+                ? nullptr
+                : reinterpret_cast<const cuda_state_t*>(initial_state),
+            indices_i32, indices_i64, state_slot_stride, state_pool_size,
+            cu_i32, cu_i64, reinterpret_cast<__half*>(output), track_state,
+            track_chunk_i32, track_chunk_i64, track_slot_stride, tokens,
+            q_heads, v_heads, scale, use_qk_l2norm_in_kernel, inplace_update,
+            is_varlen, num_sequences, stream);
+        return;
+      }
+    }
+  }
   const tsuki_launch_config launch_config =
       tsuki_select_launch_config(v_heads, num_sequences);
   const int cols = launch_config.cols;
@@ -583,7 +1339,9 @@ void tsuki_luna_launch_chunk_prefill(
       }
     }
   };
-  if (cols == 2) {
+  if (cols == 1) {
+    tsuki_launch_with_cols(std::integral_constant<int, 1>{});
+  } else if (cols == 2) {
     tsuki_launch_with_cols(std::integral_constant<int, 2>{});
   } else {
     tsuki_launch_with_cols(std::integral_constant<int, 4>{});

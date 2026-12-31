@@ -84,11 +84,7 @@ def should_use_zmq() -> bool:
     the file on its own node.  The env var ``SGLANG_LOAD_SNAPSHOT_USE_ZMQ``
     forces zmq mode for testing.
     """
-    return (
-        get_parallel().attn_dp_enabled
-        and get_parallel().nnodes > 1
-        and not envs.SGLANG_RUST_SERVER.get()
-    ) or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
+    return envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
 
 
 _LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
@@ -255,6 +251,11 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     utilization: float = 0.0
     # cumulative counters
     total_prefill_uncached_tokens: int = 0
+    # Causal query-key pairs those prefill tokens attended: per chunk,
+    # extend * prefix + extend * (extend + 1) / 2, summed over requests.
+    # Every layer is priced as full attention, so a model with sliding-window
+    # layers (which attend at most their window) is overstated.
+    total_prefill_attention_pairs: int = 0
     total_prefill_busy_us: int = 0
     # Generation requests, and their input tokens, the scheduler has taken in
     # from its frontend (see ``IntakeCounter``)
@@ -281,6 +282,16 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     total_prefetch_reqs: int = 0
     # Decode step-time moment sums
     decode_moments: Optional[list[float]] = None
+    # The same sums [n, ΣB, Σt_us, ΣB², ΣB·t] for the attention-DP ranks,
+    # which step in lockstep; attention-DP rank 0 (DP gather slot 0) only. A
+    # sample is a step that rank launches (its own decode, or the idle batch
+    # it runs while the others decode) in which every rank decodes, idles or
+    # runs a prebuilt batch: B the requests summed over the ranks (> 0), t the
+    # interval since its previous launch. The two launches before it must be
+    # such steps too: the interval times the step one launch back, two under
+    # the overlap schedule (so t and B are up to two steps apart, as in
+    # decode_moments). Not reported under PP.
+    decode_moments_gang: Optional[list[float]] = None
 
     memory: Optional[MemoryMetrics] = None
     speculative: Optional[SpeculativeMetrics] = None

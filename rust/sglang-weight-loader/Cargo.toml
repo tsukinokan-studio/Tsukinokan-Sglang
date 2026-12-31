@@ -1,0 +1,26 @@
+[package]
+name = "sglang-weight-loader"
+description = "Pure Rust mmap + rayon safetensors & SM70 weight repack engine for Tsukinokan-Sglang V100"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.sglang]
+python-module = "sglang.srt.model_loader._weight_loader"
+debug = false
+features = ["python-extension"]
+
+[lib]
+name = "sglang_weight_loader"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python-extension = ["dep:pyo3"]
+
+[dependencies]
+libc = "0.2"
+pyo3 = { workspace = true, optional = true }
+rayon = "1.10"
+serde_json = { workspace = true }

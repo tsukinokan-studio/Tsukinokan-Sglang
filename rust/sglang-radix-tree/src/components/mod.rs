@@ -79,6 +79,12 @@ pub trait TreeComponent<K: ChildKeyType> {
         false
     }
 
+    // Modified by Tsukinokan Studio (2026): expose window size for readonly parallel probe.
+    /// Sliding window size for window components; `None` for non-window components.
+    fn sliding_window_size(&self) -> Option<usize> {
+        None
+    }
+
     /// Return the node's lock-segment UUID, minting and storing one when absent.
     fn get_or_fill_uuid(
         &self,

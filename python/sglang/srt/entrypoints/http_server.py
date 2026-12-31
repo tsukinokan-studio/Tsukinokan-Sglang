@@ -73,7 +73,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import SkipValidation, ValidationError
+from pydantic import BaseModel, SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import (
@@ -162,7 +162,6 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
-    AbortReq,
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
     CheckpointReqOutput,
@@ -716,6 +715,21 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
     return ORJSONResponse(content=error.model_dump(), status_code=exc.status_code)
 
 
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Starlette's default 500, plus ``Connection: close``.
+
+    Starlette re-raises after sending this and uvicorn then closes the socket. A
+    pooling proxy that is not told can reuse it and fail another client's request.
+    """
+    return Response(
+        "Internal Server Error",
+        status_code=500,
+        media_type="text/plain",
+        headers={"Connection": "close"},
+    )
+
+
 # Custom exception handlers to change validation error status codes
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -889,16 +903,6 @@ async def health_generate(request: Request) -> Response:
     return Response(status_code=503)
 
 
-@app.get("/get_model_info")
-async def get_model_info():
-    """Get the model information (deprecated - use /model_info instead)."""
-    logger.warning(
-        "Endpoint '/get_model_info' is deprecated and will be removed in a future version. "
-        "Please use '/model_info' instead."
-    )
-    return await model_info()
-
-
 @app.get("/model_info")
 async def model_info():
     """Get the model information."""
@@ -926,19 +930,10 @@ async def model_info():
         **build_model_info_fields(
             _global_state.tokenizer_manager.model_config,
             _global_state.tokenizer_manager.server_args,
+            mm_processor=_global_state.tokenizer_manager.mm_processor,
         ),
     }
     return msgspec_to_builtins(result)
-
-
-@app.get("/get_server_info")
-async def get_server_info(request: Request):
-    """Get the server information (deprecated - use /server_info instead)."""
-    logger.warning(
-        "Endpoint '/get_server_info' is deprecated and will be removed in a future version. "
-        "Please use '/server_info' instead."
-    )
-    return await server_info(request)
 
 
 @app.get("/server_info")
@@ -1453,16 +1448,6 @@ async def send_weights_to_remote_instance(
         return ORJSONResponse(content, status_code=HTTPStatus.BAD_REQUEST)
 
 
-@app.get("/get_remote_instance_transfer_engine_info")
-async def get_remote_instance_transfer_engine_info(rank: int = None):
-    """Get the server information (deprecated - use /remote_instance_transfer_engine_info instead)."""
-    logger.warning(
-        "Endpoint '/get_remote_instance_transfer_engine_info' is deprecated and will be removed in a future version. "
-        "Please use '/remote_instance_transfer_engine_info' instead."
-    )
-    return await remote_instance_transfer_engine_info(rank=rank)
-
-
 @app.get("/remote_instance_transfer_engine_info")
 async def remote_instance_transfer_engine_info(rank: int = None):
     if rank is None or rank < 0:
@@ -1805,12 +1790,17 @@ async def configure_logging(
     return Response(status_code=200)
 
 
+class AbortRequest(BaseModel, extra="forbid"):
+    rid: Optional[str] = None
+    abort_all: bool = False
+
+
 @app.post("/abort_request")
-async def abort_request(obj: Annotated[AbortReq, Body()], request: Request):
+async def abort_request(obj: Annotated[AbortRequest, Body()], request: Request):
     """Abort a request."""
     try:
         _global_state.tokenizer_manager.abort_request(
-            rid=obj.rid, abort_all=obj.abort_all
+            rid=obj.rid or "", abort_all=obj.abort_all
         )
         return Response(status_code=200)
     except Exception as e:
@@ -3284,9 +3274,8 @@ def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
     connect() never picks an explicitly bound port as its source port, so the
     load cannot take it; until uvicorn listens, clients are refused at once.
     """
-    if server_args.node_rank >= 1 or envs.SGLANG_RUST_SERVER.get():
-        # Those serve host:port from another process.
-        return None
+    # Rust server always serves host:port from the scheduler process on v100.
+    return None
     try:
         version = ipaddress.ip_address(server_args.host).version
     except ValueError:
@@ -3637,61 +3626,40 @@ def launch_server(
             # _launch_subprocesses already blocked until the schedulers exited.
             return
 
-        if envs.SGLANG_RUST_SERVER.get():
-            # The Rust server serves api-server, tokenizer, and detokenizer, so the
-            # main process has no Python HTTP server / tokenizer manager to run.
-            # Each Rust listener runs its own startup warmup and keeps /health at
-            # 503 until it succeeds, so the main process does not warm up here. A
-            # failed warmup signals this process as a crashed scheduler does.
-            from sglang.srt.rust_server.server import drain_notify_name
-            from sglang.srt.rust_server.shutdown import RustServerSigtermDrain
+        # The Rust server always serves api-server, tokenizer, and detokenizer
+        # on v100. Each listener runs its own startup warmup and keeps /health
+        # at 503 until it succeeds.
+        from sglang.srt.rust_server.server import drain_notify_name
+        from sglang.srt.rust_server.shutdown import RustServerSigtermDrain
 
-            drain = None
-            # Without a local listener (the DP controller starts the schedulers),
-            # SIGTERM keeps its previous effect. Installed before the sidecar
-            # block, so SIGTERM stops the sidecar first and then reaches the drain.
-            if scheduler_init_result.rust_listener_procs:
-                drain = RustServerSigtermDrain(
-                    scheduler_init_result.scheduler_procs,
-                    scheduler_init_result.rust_listener_procs,
-                    subprocess_watchdog,
-                    drain_notify_name(port_args.instance_id),
-                )
-                drain.install()
-            # Every listener is bound before its scheduler reports ready, so the
-            # sidecar can connect at once.
-            obs = get_observability()
-            with ExitStack() as metrics_stack:
-                if obs.enable_metrics and obs.metrics_server_port is not None:
-                    metrics_sock = reserved_metrics_socket
-                    reserved_metrics_socket = None
-                    metrics_stack.enter_context(
-                        dedicated_metrics_server(
-                            get_serving().host,
-                            obs.metrics_server_port,
-                            reserved_socket=metrics_sock,
-                        )
-                    )
-                with rust_server_sidecar(node_hosts_rust_server()):
-                    if launch_callback is not None:
-                        launch_callback()
-                    if drain is not None:
-                        drain.wait()
-                    else:
-                        scheduler_init_result.block_until_scheduler_exits()
-        else:
-            _setup_and_run_http_server(
-                server_args,
-                tokenizer_manager,
-                template_manager,
-                port_args,
-                scheduler_init_result.scheduler_infos,
+        drain = None
+        if scheduler_init_result.rust_listener_procs:
+            drain = RustServerSigtermDrain(
+                scheduler_init_result.scheduler_procs,
+                scheduler_init_result.rust_listener_procs,
                 subprocess_watchdog,
-                execute_warmup_func=execute_warmup_func,
-                launch_callback=launch_callback,
-                reserved_socket=reserved_socket,
-                reserved_metrics_socket=reserved_metrics_socket,
+                drain_notify_name(port_args.instance_id),
             )
+            drain.install()
+        obs = get_observability()
+        with ExitStack() as metrics_stack:
+            if obs.enable_metrics and obs.metrics_server_port is not None:
+                metrics_sock = reserved_metrics_socket
+                reserved_metrics_socket = None
+                metrics_stack.enter_context(
+                    dedicated_metrics_server(
+                        get_serving().host,
+                        obs.metrics_server_port,
+                        reserved_socket=metrics_sock,
+                    )
+                )
+            with rust_server_sidecar(node_hosts_rust_server()):
+                if launch_callback is not None:
+                    launch_callback()
+                if drain is not None:
+                    drain.wait()
+                else:
+                    scheduler_init_result.block_until_scheduler_exits()
     finally:
         if reserved_socket is not None:
             reserved_socket.close()
