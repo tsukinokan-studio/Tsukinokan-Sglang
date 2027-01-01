@@ -2685,6 +2685,11 @@ def aiter_mxfp8_gfx1250_block_fp8_linear(
     return output.view(*output_shape)
 
 
+@lru_cache(maxsize=16)
+def _is_pre_sm89_cuda_device(device_index: Optional[int]) -> bool:
+    return tuple(get_device_capability(device_index)) < (8, 9)
+
+
 def triton_w8a8_block_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2695,6 +2700,29 @@ def triton_w8a8_block_fp8_linear(
     act_scale_ue8m0: bool = False,
     weight_bf16: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if _is_cuda and input.is_cuda and _is_pre_sm89_cuda_device(input.device.index):
+        # Triton rejects fp8e4nv tensor pointers below SM89 (e.g. V100 SM70).
+        if input_scale is None:
+            output_dtype = input.dtype
+            weight_dequant = block_quant_dequant(
+                weight, weight_scale, block_size, output_dtype
+            )
+            return torch.nn.functional.linear(input, weight_dequant, bias)
+        cap = tuple(get_device_capability(input.device.index))
+        output_dtype = torch.float16 if cap < (8, 0) else torch.bfloat16
+        output_shape = [*input.shape[:-1], weight.shape[0]]
+        x_dequant = block_quant_dequant(
+            input.view(-1, input.shape[-1]),
+            input_scale,
+            [1, block_size[1]],
+            output_dtype,
+        )
+        weight_dequant = block_quant_dequant(
+            weight, weight_scale, block_size, output_dtype
+        )
+        return torch.nn.functional.linear(x_dequant, weight_dequant, bias).view(
+            *output_shape
+        )
     if (
         _is_gfx942_supported
         and weight_bf16 is not None

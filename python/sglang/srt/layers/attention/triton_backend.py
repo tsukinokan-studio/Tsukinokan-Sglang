@@ -2334,7 +2334,12 @@ class TritonAttnBackend(AttentionBackend):
                 kv_indices is not None
                 and kv_indices.numel() == total_prefix
                 and all(
-                    p + s <= (131072 if hkv <= 4 else 65536)
+                    p + s
+                    <= (
+                        262144
+                        if (hkv <= 4 and hd == 128 and hq == hkv * 16)
+                        else (131072 if hkv <= 4 else 65536)
+                    )
                     or (sliding_window_size > 0 and s >= 1024)
                     for p, s in zip(eff_prefixes, forward_batch.extend_seq_lens_cpu)
                 )

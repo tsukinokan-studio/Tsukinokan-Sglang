@@ -1111,6 +1111,23 @@ def sm70_mqa_prefill(
     group = heads // kv_heads
     prefix = kv_indices.numel()
     if prefix:
+        if sliding_window_size <= 0 and length >= 256 and dim == 128 and group == 16 and prefix >= 2048:
+            from sglang.kernels.ops.attention.tsuki_sm70_long_extend import (
+                try_tsuki_sm70_fp8_long_extend,
+            )
+
+            if try_tsuki_sm70_fp8_long_extend(
+                q,
+                k,
+                v,
+                out,
+                k_buffer,
+                v_buffer,
+                kv_indices,
+                scale=scale,
+                sliding_window_size=sliding_window_size,
+            ):
+                return
         k_pref = k_buffer.index_select(0, kv_indices)
         v_pref = v_buffer.index_select(0, kv_indices)
         if k_pref.dtype != k.dtype:
