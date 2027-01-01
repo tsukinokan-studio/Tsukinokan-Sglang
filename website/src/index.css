@@ -966,6 +966,99 @@ pre {
   margin-top: 20px;
 }
 
+.selector-note {
+  margin: 0 0 10px;
+  font-size: 0.86rem;
+  color: var(--text-soft);
+  opacity: 0.9;
+}
+
+.rust-callout {
+  margin: 14px 0 18px;
+  padding: 13px 16px;
+  border-left: 3px solid var(--gold);
+  border-radius: 10px;
+  background: rgba(250, 204, 21, 0.08);
+  color: var(--text-soft);
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+
+:root[data-theme="light"] .rust-callout {
+  background: rgba(234, 88, 12, 0.07);
+}
+
+.doc-table-wrap {
+  margin: 14px 0 8px;
+}
+
+.flag-table th,
+.flag-table td {
+  vertical-align: top;
+}
+
+.flag-name-col {
+  min-width: 260px;
+  white-space: normal !important;
+}
+
+.flag-desc-col {
+  min-width: 280px;
+  white-space: normal !important;
+  line-height: 1.6;
+}
+
+.flag-code {
+  color: var(--accent);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.flag-default {
+  color: var(--text-soft);
+  font-size: 12px;
+}
+
+.flag-alias {
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.scope-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.scope-badge--rust {
+  border: 1px solid rgba(250, 204, 21, 0.45);
+  background: rgba(250, 204, 21, 0.14);
+  color: #fde047;
+}
+
+:root[data-theme="light"] .scope-badge--rust {
+  border-color: rgba(234, 88, 12, 0.35);
+  background: rgba(234, 88, 12, 0.1);
+  color: #c2410c;
+}
+
+.scope-badge--all {
+  border: 1px solid rgba(147, 197, 253, 0.35);
+  background: rgba(96, 165, 250, 0.12);
+  color: var(--accent);
+}
+
+.doc-table-note {
+  margin: 8px 0 0 !important;
+  color: var(--text-muted);
+  font-size: 12.5px !important;
+}
+
 /* Standalone deployment guide (#doc/<slug>) */
 .guide-layout {
   display: flex;

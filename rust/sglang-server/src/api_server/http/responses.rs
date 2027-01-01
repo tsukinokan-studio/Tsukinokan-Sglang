@@ -1,3 +1,6 @@
+//! Modified by Tsukinokan Studio (2026): SSE keepalive on the `/v1/responses`
+//! stream (`--Tsukinokan-Sglang-sse-keepalive-interval-sec`).
+//!
 //! OpenAI Responses routes over the shared `api_server::responses` adapter.
 //! `POST /v1/responses` plans the chat request and sends it back through
 //! the router to `/v1/chat/completions`, so the served model's own chat
@@ -15,10 +18,7 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     extract::{Path, Request, State},
     http::{StatusCode, Uri, header},
-    response::{
-        IntoResponse, Response,
-        sse::{Event, Sse},
-    },
+    response::{IntoResponse, Response, sse::Event},
     routing::{get, post},
 };
 use futures::{Stream, StreamExt};
@@ -30,6 +30,7 @@ use tower::ServiceExt;
 use super::app::AppState;
 use crate::api_server::http::auth::DeclaredRoute;
 use crate::api_server::responses::{Responses, ResponsesFailure};
+use crate::utils::response::sse_response_with_keepalive;
 
 /// The store-backed routes, mounted with the state router.
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -100,6 +101,16 @@ async fn create(inner: Router, state: Arc<AppState>, request: Request) -> Respon
         Ok(bytes) => bytes,
         Err(error) => return failure(&ResponsesFailure::bad_request(error.to_string())),
     };
+    // Modified by Tsukinokan Studio (2026): reject malformed non-boolean external_web_access
+    // only when `--Tsukinokan-Sglang-ignore-unsupported-web-tools` is enabled.
+    if state
+        .server_args
+        .tsukinokan_sglang_ignore_unsupported_web_tools
+    {
+        if let Err(error) = crate::api_server::responses::validate_raw_responses_tools(&bytes) {
+            return failure(&error);
+        }
+    }
     let request: api::OpenAiResponsesRequest = match serde_json::from_slice(&bytes) {
         Ok(request) => request,
         Err(error) => return failure(&ResponsesFailure::bad_request(error.to_string())),
@@ -151,10 +162,12 @@ async fn create(inner: Router, state: Arc<AppState>, request: Request) -> Respon
         };
     }
     let events = plan.events(sse_frames(response.into_body()));
-    let mut response = Sse::new(events.map(|(kind, payload)| {
-        Ok::<_, Infallible>(Event::default().event(kind).data(payload.to_string()))
-    }))
-    .into_response();
+    let mut response = sse_response_with_keepalive(
+        events.map(|(kind, payload)| {
+            Ok::<_, Infallible>(Event::default().event(kind).data(payload.to_string()))
+        }),
+        state.server_args.tsukinokan_sglang_sse_keepalive_interval_sec,
+    );
     response
         .headers_mut()
         .insert("cache-control", "no-cache".parse().expect("static header"));
@@ -419,5 +432,29 @@ mod tests {
         assert_eq!(done["output"][0]["content"][0]["text"], "ok");
         assert!(done["usage"]["total_tokens"].is_number());
         assert!(!text.contains("[DONE]"));
+    }
+
+    #[tokio::test]
+    async fn create_rejects_non_boolean_external_web_access() {
+        let mut sa = (*answering_app_state().server_args).clone();
+        sa.tsukinokan_sglang_ignore_unsupported_web_tools = true;
+        let model = sa.served_model_name.clone();
+        let formatter =
+            sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
+        let state = crate::api_server::http::openai::test_utils::answering_app_state_with(
+            Arc::new(sa),
+            formatter,
+            None,
+            "ok",
+        );
+        let app = app(state);
+        let body = serde_json::json!({
+            "model": model,
+            "input": "hi",
+            "tools": [{"type": "web_search", "external_web_access": "yes"}],
+        })
+        .to_string();
+        let (status, bytes) = post_json(&app, "/v1/responses", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&bytes));
     }
 }

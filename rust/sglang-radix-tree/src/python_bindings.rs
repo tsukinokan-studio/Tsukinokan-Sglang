@@ -234,6 +234,109 @@ pub fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<V
     buffer.to_vec(py)
 }
 
+// Modified by Tsukinokan Studio (2026): zero-copy C-contiguous int64 buffer borrow
+// for read-only prefix matching without cloning the token array into a Vec<i64>.
+#[derive(Copy, Clone)]
+pub struct SendI64Slice {
+    ptr: *const i64,
+    len: usize,
+}
+
+// SAFETY: Only constructed from a stack-pinned C-contiguous aligned PyBuffer<i64>
+// (or owned Vec<i64>) whose owner strictly outlives the `py.detach(...)` closure.
+unsafe impl Send for SendI64Slice {}
+unsafe impl Sync for SendI64Slice {}
+
+impl SendI64Slice {
+    #[inline]
+    pub unsafe fn as_slice<'a>(self) -> &'a [i64] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+pub enum BorrowedI64Key {
+    Empty,
+    Borrowed {
+        buffer: PyBuffer<i64>,
+        ptr: *const i64,
+        len: usize,
+    },
+    Owned(Vec<i64>),
+}
+
+impl BorrowedI64Key {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Borrowed { len, .. } => *len,
+            Self::Owned(vec) => vec.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn send_slice(&self) -> SendI64Slice {
+        match self {
+            Self::Empty => SendI64Slice {
+                ptr: std::ptr::null(),
+                len: 0,
+            },
+            Self::Borrowed { ptr, len, .. } => SendI64Slice {
+                ptr: *ptr,
+                len: *len,
+            },
+            Self::Owned(vec) => SendI64Slice {
+                ptr: vec.as_ptr(),
+                len: vec.len(),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn release(self, _py: Python<'_>) {
+        // pyo3 0.29 moved release() onto PyUntypedBuffer by value; dropping
+        // PyBuffer<T> releases the underlying Py_buffer while GIL is held.
+        if let Self::Borrowed { buffer, .. } = self {
+            drop(buffer);
+        }
+    }
+}
+
+pub fn borrow_py_i64_key(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<BorrowedI64Key> {
+    if key.len().map(|n| n == 0).unwrap_or(false) {
+        return Ok(BorrowedI64Key::Empty);
+    }
+    let buffer = key.extract::<PyBuffer<i64>>()?;
+    if !buffer.is_c_contiguous() {
+        drop(buffer);
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "Unexpected key received, expected a C-contiguous int64 buffer \
+             (e.g. array.array('q'))",
+        ));
+    }
+    let len = buffer.item_count();
+    if len == 0 {
+        drop(buffer);
+        return Ok(BorrowedI64Key::Empty);
+    }
+    let ptr = buffer.buf_ptr() as *const i64;
+    if (ptr as usize) % std::mem::align_of::<i64>() != 0 {
+        let owned = buffer.to_vec(py)?;
+        drop(buffer);
+        return Ok(BorrowedI64Key::Owned(owned));
+    }
+    Ok(BorrowedI64Key::Borrowed { buffer, ptr, len })
+}
+
 mod cache_action;
 
 /// Convert cache actions into a Python list of tagged tuples.
@@ -1170,6 +1273,142 @@ macro_rules! __tree_core_methods {
             /// Drop the entire tree and reinitialize empty state.
             fn reset(&self, py: Python<'_>) {
                 py.detach(|| self.core().reset());
+            }
+
+            /// Current monotonic structural mutation counter.
+            fn mutation_epoch(&self, py: Python<'_>) -> u64 {
+                self.core_attached(py).mutation_epoch()
+            }
+
+            /// Match a key directly from a C-contiguous int64 buffer without copying.
+            fn match_prefix_raw(
+                &self,
+                py: Python<'_>,
+                key: &Bound<'_, PyAny>,
+                extra_key: Option<String>,
+                cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
+            ) -> PyResult<MatchResultBinding> {
+                let borrowed = borrow_py_i64_key(py, key)?;
+                if let Err(err) = validate_media_boundaries(&media_boundaries, borrowed.len()) {
+                    borrowed.release(py);
+                    return Err(err);
+                }
+                let send_slice = borrowed.send_slice();
+                let result = py.detach(|| {
+                    let slice = unsafe { send_slice.as_slice() };
+                    let key = K::query_key(slice, &media_boundaries);
+                    let params = MatchPrefixParams {
+                        key: &key,
+                        namespace: KeyNamespaceRef::new(
+                            extra_key.as_deref(),
+                            cache_salt.as_deref(),
+                        ),
+                    };
+                    self.core().match_prefix(&params)
+                });
+                borrowed.release(py);
+                MatchResultBinding::from_match_result(py, result)
+            }
+
+            /// Read-only FULL-device match directly from a C-contiguous int64 buffer.
+            fn match_full_device_prefix_raw(
+                &self,
+                py: Python<'_>,
+                key: &Bound<'_, PyAny>,
+                extra_key: Option<String>,
+                cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
+            ) -> PyResult<(usize, NodeId, usize)> {
+                let borrowed = borrow_py_i64_key(py, key)?;
+                if let Err(err) = validate_media_boundaries(&media_boundaries, borrowed.len()) {
+                    borrowed.release(py);
+                    return Err(err);
+                }
+                let send_slice = borrowed.send_slice();
+                let result = py.detach(|| {
+                    let slice = unsafe { send_slice.as_slice() };
+                    let key = K::query_key(slice, &media_boundaries);
+                    let namespace =
+                        KeyNamespaceRef::new(extra_key.as_deref(), cache_salt.as_deref());
+                    self.core().match_full_device_prefix(&key, namespace)
+                });
+                borrowed.release(py);
+                Ok(result)
+            }
+
+            // Modified by Tsukinokan Studio (2026): multi-threaded readonly batch probe.
+            fn probe_prefix_batch_raw(
+                &self,
+                py: Python<'_>,
+                keys: Vec<Bound<'_, PyAny>>,
+                extra_keys: Vec<Option<String>>,
+                cache_salts: Vec<Option<String>>,
+                media_boundaries: Vec<Vec<(usize, [u8; 32])>>,
+                num_threads: usize,
+            ) -> PyResult<Vec<(usize, usize, usize, NodeId, NodeId, NodeId, usize, Option<usize>, bool)>> {
+                let count = keys.len();
+                if extra_keys.len() != count
+                    || cache_salts.len() != count
+                    || media_boundaries.len() != count
+                {
+                    return Err(PyValueError::new_err(
+                        "probe_prefix_batch_raw inputs must have equal lengths",
+                    ));
+                }
+                let mut borrowed_keys: Vec<BorrowedI64Key> = Vec::with_capacity(count);
+                for (i, key) in keys.iter().enumerate() {
+                    let borrowed = match borrow_py_i64_key(py, key) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            for prev in borrowed_keys {
+                                prev.release(py);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if let Err(err) = validate_media_boundaries(&media_boundaries[i], borrowed.len()) {
+                        borrowed.release(py);
+                        for prev in borrowed_keys {
+                            prev.release(py);
+                        }
+                        return Err(err);
+                    }
+                    borrowed_keys.push(borrowed);
+                }
+                let send_slices: Vec<SendI64Slice> =
+                    borrowed_keys.iter().map(BorrowedI64Key::send_slice).collect();
+                let results = py.detach(|| {
+                    let core = self.core();
+                    core.probe_prefix_batch_readonly(count, num_threads, |i| {
+                        let slice = unsafe { send_slices[i].as_slice() };
+                        let query = K::query_key(slice, &media_boundaries[i]);
+                        let namespace = KeyNamespaceRef::new(
+                            extra_keys[i].as_deref(),
+                            cache_salts[i].as_deref(),
+                        );
+                        (query, namespace)
+                    })
+                });
+                for borrowed in borrowed_keys {
+                    borrowed.release(py);
+                }
+                Ok(results
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.device_prefix_len,
+                            r.host_hit_length,
+                            r.full_kv_hit_length,
+                            r.last_device_node_id,
+                            r.last_host_node_id,
+                            r.best_match_node_id,
+                            r.swa_host_hit_length,
+                            r.swa_branching_seqlen,
+                            r.needs_exact_match,
+                        )
+                    })
+                    .collect())
             }
 
             /// Match a key against the tree.
@@ -2926,6 +3165,70 @@ macro_rules! tree_core_binding {
                 })
             }
 
+            /// Current monotonic structural mutation counter.
+            fn mutation_epoch(&self, py: Python<'_>) -> PyResult<u64> {
+                catch_native_panic(|| Ok(self.inner.mutation_epoch(py)))
+            }
+
+            /// Match a key directly from a C-contiguous int64 buffer without copying.
+            #[pyo3(signature = (key, extra_key = None, cache_salt = None, media_boundaries = Vec::new()))]
+            fn match_prefix_raw(
+                &self,
+                py: Python<'_>,
+                key: &Bound<'_, PyAny>,
+                extra_key: Option<String>,
+                cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
+            ) -> PyResult<MatchResultBinding> {
+                catch_native_panic(|| {
+                    self.inner
+                        .match_prefix_raw(py, key, extra_key, cache_salt, media_boundaries)
+                })
+            }
+
+            /// Read-only FULL-device match directly from a C-contiguous int64 buffer.
+            #[pyo3(signature = (key, extra_key = None, cache_salt = None, media_boundaries = Vec::new()))]
+            fn match_full_device_prefix_raw(
+                &self,
+                py: Python<'_>,
+                key: &Bound<'_, PyAny>,
+                extra_key: Option<String>,
+                cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
+            ) -> PyResult<(usize, NodeId, usize)> {
+                catch_native_panic(|| {
+                    self.inner.match_full_device_prefix_raw(
+                        py,
+                        key,
+                        extra_key,
+                        cache_salt,
+                        media_boundaries,
+                    )
+                })
+            }
+
+            // Modified by Tsukinokan Studio (2026): multi-threaded readonly batch probe.
+            fn probe_prefix_batch_raw(
+                &self,
+                py: Python<'_>,
+                keys: Vec<Bound<'_, PyAny>>,
+                extra_keys: Vec<Option<String>>,
+                cache_salts: Vec<Option<String>>,
+                media_boundaries: Vec<Vec<(usize, [u8; 32])>>,
+                num_threads: usize,
+            ) -> PyResult<Vec<(usize, usize, usize, NodeId, NodeId, NodeId, usize, Option<usize>, bool)>> {
+                catch_native_panic(|| {
+                    self.inner.probe_prefix_batch_raw(
+                        py,
+                        keys,
+                        extra_keys,
+                        cache_salts,
+                        media_boundaries,
+                        num_threads,
+                    )
+                })
+            }
+
             /// Match a key against the tree.
             fn match_prefix(
                 &self,
@@ -4318,6 +4621,8 @@ fn register_mem_cache_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustBigramUnifiedTreeCoreBinding>()?;
     m.add_class::<RustMediaUnifiedTreeCoreBinding>()?;
     m.add_class::<RustMediaBigramUnifiedTreeCoreBinding>()?;
+    m.add_class::<crate::shm_transport::RustShmTagExchange>()?;
+    m.add_class::<crate::shm_transport::RustShmPayloadChannel>()?;
     Ok(())
 }
 

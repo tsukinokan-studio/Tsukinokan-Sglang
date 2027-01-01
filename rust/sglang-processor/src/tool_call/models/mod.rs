@@ -2,6 +2,7 @@
 //! differently. Every other name goes to Dynamo.
 
 mod kimi_k3;
+mod muse;
 mod qwen3_coder;
 
 use serde_json::Value;
@@ -10,9 +11,11 @@ use super::ToolDetector;
 
 /// The detector a `--tool-call-parser` name selects, over the request's tools.
 pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dyn ToolDetector>> {
-    Some(match tool_parser {
+    Some(match tool_parser.to_ascii_lowercase().as_str() {
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
+        // Modified by Tsukinokan Studio (2026): Muse Glimmer ATEM tool-call detector.
+        "muse" => Box::new(muse::MuseGlimmerToolDetector::new(tools)),
         // Typed argument values follow the tool schemas.
         "qwen3_coder" => Box::new(qwen3_coder::Qwen3CoderDetector::new(tools.to_vec())),
         _ => return None,

@@ -11,6 +11,7 @@ use std::pin::Pin;
 
 use axum::http::StatusCode;
 use futures::{Stream, StreamExt};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sglang_api_types::api::v1 as api;
 use sglang_processor::dynamo_protocols::types::{
@@ -23,8 +24,8 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt, served_chat_model,
-    starts_in_reasoning, unary_chat_response,
+    BorrowedValue, OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt,
+    resolve_chat_reasoning_state, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
 use super::http::openai::{ChatFormatter, unix_seconds_u32};
@@ -496,9 +497,40 @@ fn encode_reasoning_state(trace: &str) -> String {
     )
 }
 
+/// Validate raw Responses `tools[].external_web_access` before protobuf/serde
+/// drops unknown fields (`--Tsukinokan-Sglang-ignore-unsupported-web-tools`).
+pub(crate) fn validate_raw_responses_tools(bytes: &[u8]) -> Result<(), ResponsesFailure> {
+    if !bytes
+        .windows(b"external_web_access".len())
+        .any(|window| window == b"external_web_access")
+    {
+        return Ok(());
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Ok(());
+    };
+    let Some(tools) = value.get("tools").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for tool in tools {
+        if let Some(flag) = tool.get("external_web_access")
+            && !flag.is_boolean()
+            && !flag.is_null()
+        {
+            return Err(ResponsesFailure::bad_request(
+                "tools[].external_web_access must be a boolean",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Python's `_normalize_response_message_for_chat`: one input item as a
 /// chat message, or `None` for a reasoning item with nothing to carry.
-fn chat_message(item: &Value) -> Result<Option<Value>, ResponsesFailure> {
+fn chat_message(
+    item: &Value,
+    ignore_unsupported_web_tools: bool,
+) -> Result<Option<Value>, ResponsesFailure> {
     let Some(object) = item.as_object() else {
         return Err(ResponsesFailure::invalid(
             "Unsupported Responses API input item: expected an object None",
@@ -614,6 +646,7 @@ fn chat_message(item: &Value) -> Result<Option<Value>, ResponsesFailure> {
             }
             Ok(Some(Value::Object(message)))
         }
+        Some("web_search_call") if ignore_unsupported_web_tools => Ok(None),
         Some(other) => Err(ResponsesFailure::invalid(format!(
             "Unsupported Responses API input item type: {other:?} None"
         ))),
@@ -705,6 +738,7 @@ fn merge_consecutive_assistant(messages: Vec<Value>) -> Vec<Value> {
 fn chat_messages(
     input: Option<&str>,
     instructions: Option<&str>,
+    ignore_unsupported_web_tools: bool,
 ) -> Result<Vec<Value>, ResponsesFailure> {
     let mut messages: Vec<Value> = Vec::new();
     if let Some(instructions) = instructions.filter(|i| !i.is_empty()) {
@@ -721,7 +755,7 @@ fn chat_messages(
         Value::String(text) => messages.push(json!({"role": "user", "content": text})),
         Value::Array(items) => {
             for item in &items {
-                if let Some(message) = chat_message(item)? {
+                if let Some(message) = chat_message(item, ignore_unsupported_web_tools)? {
                     messages.push(message);
                 }
             }
@@ -807,7 +841,6 @@ pub(crate) struct Plan {
     reasoning_summary: bool,
     encrypted_reasoning: bool,
     json_schema: Option<String>,
-    kwargs: Map<String, Value>,
 }
 
 /// One submitted chat generation and what its reply shaping needs.
@@ -819,7 +852,7 @@ struct Submitted {
 
 /// The chat request's own fields, for the typed request; the body also
 /// carries SGLang extensions the chat route reads from the raw JSON.
-const CHAT_REQUEST_KEYS: [&str; 16] = [
+const CHAT_REQUEST_KEYS: [&str; 15] = [
     "model",
     "messages",
     "stream",
@@ -835,7 +868,6 @@ const CHAT_REQUEST_KEYS: [&str; 16] = [
     "logprobs",
     "top_logprobs",
     "response_format",
-    "reasoning_effort",
 ];
 
 impl Responses<'_> {
@@ -914,7 +946,11 @@ impl Responses<'_> {
             .iter()
             .any(|include| include == "reasoning.encrypted_content");
 
-        let messages = chat_messages(request.input.as_deref(), request.instructions.as_deref())?;
+        let messages = chat_messages(
+            request.input.as_deref(),
+            request.instructions.as_deref(),
+            self.server_args.tsukinokan_sglang_ignore_unsupported_web_tools,
+        )?;
         let (text_echo, json_schema) = json_schema_from_text(request.text.as_deref())?;
         // Python passes `reasoning.effort` only when `reasoning` was sent;
         // its default is then "medium".
@@ -1062,7 +1098,7 @@ impl Responses<'_> {
             kwargs.entry("enable_thinking").or_insert(json!(false));
         }
         if !kwargs.is_empty() {
-            chat_body["chat_template_kwargs"] = Value::Object(kwargs.clone());
+            chat_body["chat_template_kwargs"] = Value::Object(kwargs);
         }
         let echo = Echo {
             id,
@@ -1100,7 +1136,6 @@ impl Responses<'_> {
             reasoning_summary,
             encrypted_reasoning,
             json_schema,
-            kwargs,
         })
     }
 
@@ -1118,22 +1153,19 @@ impl Responses<'_> {
             ));
         };
         let plan = self.plan(request, stream)?;
-        let mut typed = Map::new();
-        for key in CHAT_REQUEST_KEYS {
-            if let Some(value) = plan.chat_body.get(key).filter(|v| !v.is_null()) {
-                typed.insert(key.into(), value.clone());
-            }
-        }
-        let mut chat_request: CreateChatCompletionRequest =
-            serde_json::from_value(Value::Object(typed.clone()))
-                .map_err(|error| ResponsesFailure::invalid(format!("{error} None")))?;
-        let mut body = Value::Object(typed);
-        if !plan.kwargs.is_empty() {
-            body["chat_template_kwargs"] = Value::Object(plan.kwargs.clone());
-        }
+        let entries = CHAT_REQUEST_KEYS.iter().filter_map(|&key| {
+            plan.chat_body
+                .get(key)
+                .filter(|v| !v.is_null())
+                .map(|value| (key, BorrowedValue(value)))
+        });
+        let mut chat_request = CreateChatCompletionRequest::deserialize(
+            serde::de::value::MapDeserializer::new(entries),
+        )
+        .map_err(|error| ResponsesFailure::invalid(format!("{error} None")))?;
         let rendered: RenderedChat = prepare_chat_prompt(
             formatter,
-            body,
+            &plan.chat_body,
             &mut chat_request,
             &self.server_args.default_chat_template_kwargs,
         )
@@ -1178,13 +1210,13 @@ impl Responses<'_> {
         if let Some(schema) = plan.json_schema.clone() {
             sampling.json_schema = Some(schema);
         }
-        if served_chat_model(Some(formatter), self.server_args)
-            .keeps_special_tokens(reasoning_parser.as_deref())
-        {
-            sampling.skip_special_tokens = false;
-        }
-        let starts_in_reasoning =
-            starts_in_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
+        let force_reasoning = resolve_chat_reasoning_state(
+            Some(formatter),
+            self.server_args,
+            &plan.chat_body,
+            rendered.prompt.as_str(),
+            &mut sampling,
+        );
         let routing = PDRoutingFields {
             bootstrap_host: request.bootstrap_host.clone(),
             bootstrap_port: request.bootstrap_port.clone(),
@@ -1194,6 +1226,10 @@ impl Responses<'_> {
         }
         .normalize(1, 1)
         .map_err(|error| ResponsesFailure::invalid(error.to_string()))?;
+        let commentary_is_reasoning = sampling.json_schema.is_some()
+            || sampling.regex.is_some()
+            || sampling.ebnf.is_some()
+            || sampling.structural_tag.is_some();
         let native = GenerateRequest {
             rid: Rid::from_client(&plan.echo.id),
             chat_prompt: Some(Box::new(rendered)),
@@ -1216,7 +1252,7 @@ impl Responses<'_> {
             routed_dp_rank: routing.routed_dp_rank,
             disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
             // The grammar starts after the open reasoning, as on the chat route.
-            require_reasoning: starts_in_reasoning,
+            require_reasoning: force_reasoning == Some(true),
             ..Default::default()
         };
         let call = self
@@ -1230,7 +1266,9 @@ impl Responses<'_> {
             parsing: OutputParsing::Text {
                 reasoning_parser,
                 reasoning_options: ReasoningOptions {
-                    force_reasoning: starts_in_reasoning.then_some(true),
+                    force_reasoning,
+                    tool_call_parser_active: parser.is_some(),
+                    commentary_is_reasoning,
                     ..Default::default()
                 },
                 tool_parser: parser,
@@ -2017,7 +2055,7 @@ mod tests {
     /// item type is refused with Python's message.
     #[test]
     fn input_items_convert_like_python() {
-        let messages = chat_messages(Some(r#""hi""#), Some("be brief")).unwrap();
+        let messages = chat_messages(Some(r#""hi""#), Some("be brief"), false).unwrap();
         assert_eq!(
             messages,
             vec![
@@ -2034,7 +2072,7 @@ mod tests {
             {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{\"x\": 1}"},
             {"type": "function_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "42"}]}
         ]);
-        let messages = chat_messages(Some(&input.to_string()), None).unwrap();
+        let messages = chat_messages(Some(&input.to_string()), None, false).unwrap();
         assert_eq!(
             messages[0],
             json!({"role": "system", "content": "Developer instructions:\ndev rules"})
@@ -2059,10 +2097,26 @@ mod tests {
             messages[3],
             json!({"role": "tool", "tool_call_id": "call_1", "content": "42"})
         );
-        let error = chat_messages(Some(r#"[{"type": "web_search_call"}]"#), None).unwrap_err();
+        let error =
+            chat_messages(Some(r#"[{"type": "web_search_call"}]"#), None, false).unwrap_err();
         assert_eq!(
             error.message,
             "Unsupported Responses API input item type: \"web_search_call\" None"
+        );
+        let ignored =
+            chat_messages(Some(r#"[{"type": "web_search_call"}]"#), None, true).unwrap();
+        assert!(ignored.is_empty());
+        assert!(
+            validate_raw_responses_tools(
+                br#"{"tools":[{"type":"web_search","external_web_access":false}]}"#
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_raw_responses_tools(
+                br#"{"tools":[{"type":"web_search","external_web_access":"yes"}]}"#
+            )
+            .is_err()
         );
     }
 
@@ -2116,5 +2170,67 @@ mod tests {
         assert!(encoded.starts_with(ENCRYPTED_REASONING_PREFIX));
         assert_eq!(decode_reasoning_state(&encoded).as_deref(), Some("why not"));
         assert_eq!(decode_reasoning_state("nope"), None);
+    }
+
+    async fn submit_and_capture(
+        responses: &Responses<'_>,
+        rx: &flume::Receiver<crate::tokenizer_manager::wiring::TmEvent>,
+        payload: serde_json::Value,
+    ) -> (Option<bool>, Box<GenerateRequest>) {
+        use crate::message::request::RequestKind;
+        use crate::tokenizer_manager::wiring::TmEvent;
+
+        let req: api::OpenAiResponsesRequest = serde_json::from_value(payload).unwrap();
+        let submitted = responses.submit(&req, false).await.unwrap();
+        let OutputParsing::Text {
+            reasoning_options, ..
+        } = submitted.parsing
+        else {
+            panic!("expected text output parsing");
+        };
+        let TmEvent::Intake { request, .. } = rx.try_recv().unwrap() else {
+            panic!("expected generation intake");
+        };
+        let RequestKind::Generate(generate) = request.kind else {
+            panic!("expected generate request");
+        };
+        (reasoning_options.force_reasoning, generate)
+    }
+
+    #[tokio::test]
+    async fn submit_resolves_reasoning_state_and_special_tokens() {
+        use crate::api_server::http::openai::test_utils::intake_core_handle;
+
+        let server_args = ServerArgs {
+            reasoning_parser: Some("kimi_k3".into()),
+            served_model_name: "m".into(),
+            ..Default::default()
+        };
+        let (core, rx) = intake_core_handle(&server_args);
+        let responses = Responses {
+            core: &core,
+            chat_formatter: Some(&ChatFormatter::KimiK3),
+            server_args: &server_args,
+        };
+        for (reasoning, expected_force, expected_require) in [
+            (Some(json!({"effort": "none"})), Some(false), false),
+            (Some(json!({"effort": "off"})), Some(false), false),
+            (None, Some(true), true),
+        ] {
+            let mut payload =
+                json!({"model": "m", "store": false, "input": [{"role": "user", "content": "hi"}]});
+            if let Some(r) = reasoning {
+                payload["reasoning"] = r;
+            }
+            let (force, generate) = submit_and_capture(&responses, &rx, payload).await;
+            assert_eq!(
+                (
+                    force,
+                    generate.require_reasoning,
+                    generate.sampling_params.skip_special_tokens
+                ),
+                (expected_force, expected_require, false),
+            );
+        }
     }
 }

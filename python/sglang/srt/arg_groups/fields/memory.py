@@ -130,6 +130,71 @@ class Memory(msgspec.Struct):
             resolvable=True,
         ),
     ] = 0
+    # Modified by Tsukinokan Studio (2026): --Tsukinokan-Sglang-* canonical name with lowercase alias.
+    hicache_load_back_retry_limit: A[
+        int,
+        Arg(
+            cli_name="--Tsukinokan-Sglang-hicache-load-back-retry-limit",
+            aliases=["--tsukinokan-sglang-hicache-load-back-retry-limit"],
+            help="Maximum retries when a HiCache host-to-device load-back is temporarily refused before falling back to device-prefix recomputation. 0 disables retries (upstream default).",
+        ),
+    ] = 0
+    tsukinokan_sglang_hicache_write_back_drain_timeout_ms: A[
+        int,
+        Arg(
+            cli_name="--Tsukinokan-Sglang-hicache-write-back-drain-timeout-ms",
+            aliases=["--tsukinokan-sglang-hicache-write-back-drain-timeout-ms"],
+            help=(
+                "Bounded timeout in milliseconds to drain in-flight HiCache "
+                "load-back/L3-backup acks and host-slot releases before dropping "
+                "an unbacked subtree during write_back L1 eviction (pp_size == 1, "
+                "cache mode). 0 disables (upstream default)."
+            ),
+        ),
+    ] = 0
+    tsukinokan_sglang_hicache_write_back_kv_only_fallback: A[
+        bool,
+        Arg(
+            cli_name="--Tsukinokan-Sglang-hicache-write-back-kv-only-fallback",
+            aliases=["--tsukinokan-sglang-hicache-write-back-kv-only-fallback"],
+            help=(
+                "When a write_back L1->L2 backup fails because an auxiliary host "
+                "pool (e.g. SWA/draft) is full while Full KV host space is "
+                "available, fall back to backing up Full KV only instead of "
+                "dropping the entire subtree. Disabled by default (upstream "
+                "behavior)."
+            ),
+        ),
+    ] = False
+    tsukinokan_sglang_hicache_l3_prefetch_retry_on_admission: A[
+        bool,
+        Arg(
+            cli_name="--Tsukinokan-Sglang-hicache-l3-prefetch-retry-on-admission",
+            aliases=["--tsukinokan-sglang-hicache-l3-prefetch-retry-on-admission"],
+            help=(
+                "Advance HiCache L3 storage prefetch retry counters only on "
+                "scheduling passes that can actually admit waiting prefill "
+                "requests, preventing decode and chunked-prefill steps from "
+                "exhausting retry attempts. Disabled by default (upstream "
+                "behavior)."
+            ),
+        ),
+    ] = False
+    tsukinokan_sglang_flashinfer_compact_cg_buffers: A[
+        bool,
+        Arg(
+            cli_name="--Tsukinokan-Sglang-flashinfer-compact-cg-buffers",
+            aliases=["--tsukinokan-sglang-flashinfer-compact-cg-buffers"],
+            help=(
+                "Size FlashInfer CUDA graph paged-KV index buffers by max_bs "
+                "(and sliding-window bound for SWA wrapper 0) and lazily allocate "
+                "cuda_graph_custom_mask only when a prefill wrapper requests "
+                "use_custom_mask=True, reclaiming GPU VRAM on speculative "
+                "decoding and hybrid SWA models. Disabled by default (upstream "
+                "behavior)."
+            ),
+        ),
+    ] = False
     hicache_host_memory_fraction: A[
         Optional[float],
         "Fraction of the available host memory, bounded by visible cgroup memory.max/memory.high or v1 memory limits (after a 10 GiB reserve) that the HiCache host pools of all ranks on this machine may use. Applies only when neither --hicache-ratio nor --hicache-size is set: the default ratio is then reduced until the pools fit. Lower it when several engines share a memory cgroup.",
@@ -163,13 +228,27 @@ class Memory(msgspec.Struct):
             ],
         ),
     ] = "page_first"
+    hicache_mamba_dtype: A[
+        str,
+        Arg(
+            help=(
+                "Storage dtype for Mamba/GDN temporal state in HiCache host "
+                "memory and L3 storage. 'auto' keeps the active device dtype; "
+                "'int8' applies per-(head, k-channel) symmetric int8 "
+                "quantization (~3.6x smaller for FP32 GDN states) on D2H and "
+                "dequantizes back on H2D."
+            ),
+            choices=["auto", "int8"],
+        ),
+    ] = "auto"
     hicache_storage_backend: A[
         Optional[str],
         Arg(
-            help="The storage backend for hierarchical KV cache. Built-in backends: file, fast_file, mooncake, kvcr, npu_memcache, hf3fs, nixl, aibrix, tensorcast, seaweedfs. For dynamic backend, use --hicache-storage-backend-extra-config to specify: backend_name (custom name), module_path (Python module path), class_name (backend class name).",
+            help="The storage backend for hierarchical KV cache. Built-in backends: file, fast_file, tsuki_l3, mooncake, kvcr, npu_memcache, hf3fs, nixl, aibrix, tensorcast, seaweedfs. For dynamic backend, use --hicache-storage-backend-extra-config to specify: backend_name (custom name), module_path (Python module path), class_name (backend class name).",
             choices=[
                 "file",
                 "fast_file",
+                "tsuki_l3",
                 "sim",
                 "mooncake",
                 "kvcr",
@@ -233,12 +312,14 @@ class Memory(msgspec.Struct):
                 "'unified': keys carry topology-free grid coordinates (a "
                 "namespace digest plus absolute layer and head-group indices), "
                 "so any topology whose shards tile the same grid shares one "
-                "cache. Implies --hicache-mem-layout page_unified and "
-                "--hicache-io-backend kernel. For dense MHA/MLA, the file and "
-                "mooncake backends store one object per head/layer chunk. "
+                "cache. HiCache uses page_unified and kernel I/O. For dense "
+                "MHA/MLA, the file and Mooncake backends store one object per "
+                "head/layer chunk. "
                 "Ordinary DSA KV + indexer and DeepSeek V4/V4.1 native pools "
                 "require the file backend and store complete pages per global "
-                "owner layer. These pools require CP=1, DCP=1 and no draft sidecars."
+                "owner layer. These pools require CP=1, DCP=1 and no draft sidecars. "
+                "The Mooncake and Mori direct linkers support dense MHA/MLA. "
+                "Only Mooncake supports multiple MHA head groups per rank."
             ),
             choices=["rank-suffix", "unified"],
         ),

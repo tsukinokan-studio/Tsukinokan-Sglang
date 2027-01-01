@@ -30,10 +30,20 @@ on:
       - 'proto/**'
       - '.dockerignore'
   workflow_dispatch:
+    inputs:
+      build_sm86:
+        description: "Build and push optional slim SM80/SM86 image (Dockerfile.sm86)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-push:
@@ -67,6 +77,17 @@ jobs:
             python/sglang/srt/model_executor/model_runner_components/load_model_utils.py \
             python/sglang/srt/models/gemma4_causal.py \
             python/sglang/srt/models/gemma4_mm.py \
+            python/sglang/srt/distributed/device_communicators/tsuki_sm8x_p2p_allreduce.py \
+            python/sglang/srt/distributed/device_communicators/tsuki_sm8x_p2p_allreduce_tp4.py \
+            python/sglang/srt/distributed/device_communicators/tsuki_sm8x_p2p_allreduce_tp4_kernels.py \
+            python/sglang/kernels/ops/layernorm/tsuki_sm8x_muse_fused.py \
+            python/sglang/kernels/ops/attention/tsuki_sm8x_verify_mqa.py \
+            python/sglang/kernels/ops/attention/dsa/tsuki_sm8x_mqa_logits.py \
+            python/sglang/kernels/ops/attention/dsa/sparse_mqa_indexer.py \
+            python/sglang/kernels/ops/attention/dsa/triton_sparse_mqa.py \
+            python/sglang/srt/models/mistral_large_5_indexer.py \
+            python/sglang/srt/arg_groups/nemotron_shortcut_hook.py \
+            python/sglang/srt/managers/scheduler_components/shm_tag_exchange.py \
             scripts/preflight_check.py
           python3 python/sglang/srt/utils/tsukinokan_topology.py
           python3 scripts/preflight_check.py --self-test
@@ -111,6 +132,22 @@ jobs:
             type=ref,event=branch
             type=ref,event=tag
 
+      - name: Set cache ref
+        id: cache
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            NAME="${{ github.base_ref }}"
+            WRITE=""
+          elif [ "${{ github.ref_type }}" = "branch" ]; then
+            NAME="${{ github.ref_name }}"
+            WRITE="type=registry,ref=ghcr.io/tsukinokan-studio/tsukinokan-sglang:buildcache-${NAME},mode=min"
+          else
+            NAME="main"
+            WRITE=""
+          fi
+          echo "from=type=registry,ref=ghcr.io/tsukinokan-studio/tsukinokan-sglang:buildcache-${NAME}" >> "$GITHUB_OUTPUT"
+          echo "to=${WRITE}" >> "$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -121,4 +158,50 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: ${{ steps.cache.outputs.from }}
+          cache-to: ${{ steps.cache.outputs.to }}
+          provenance: false
+
+  # Optional manual build for slim RTX 30-series / Ampere (SM80/SM86) image.
+  build-sm86:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_sm86 == true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871  # pinned to current main SHA (was @main)
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push sm86-slim
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.sm86
+          platforms: linux/amd64
+          build-args: |
+            TSUKINOKAN_BUILD_COMMIT=${{ github.sha }}
+            RUST_LTO=${{ github.ref_type == 'tag' && 'fat' || 'thin' }}
+          push: true
+          tags: ghcr.io/tsukinokan-studio/tsukinokan-sglang:sm86-slim
+          cache-from: type=registry,ref=ghcr.io/tsukinokan-studio/tsukinokan-sglang:buildcache-sm86-slim
+          cache-to: type=registry,ref=ghcr.io/tsukinokan-studio/tsukinokan-sglang:buildcache-sm86-slim,mode=max
           provenance: false

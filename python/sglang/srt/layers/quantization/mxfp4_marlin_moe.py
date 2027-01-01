@@ -169,12 +169,10 @@ class Mxfp4MarlinMoEMethod:
         if getattr(layer, "_mega_moe_weights_built", False):
             return
 
+        # Modified by Tsukinokan Studio (2026): Marlin MXFP4 W4A16 supports CUDA SM80+.
         platform = get_platform()
-        if get_moe_runner_backend().is_lora_marlin():
-            if not (platform.is_sm90 or platform.is_sm100 or platform.is_sm120):
-                raise RuntimeError("MXFP4 Marlin requires SM90, SM100 or SM120.")
-        elif not platform.is_sm90 and not platform.is_sm120:
-            raise RuntimeError("MXFP4 Marlin requires SM90 or SM120.")
+        if not (platform.is_cuda and platform.device_sm >= 80):
+            raise RuntimeError("MXFP4 Marlin requires CUDA SM80+.")
 
         if not check_moe_marlin_supports_layer(
             layer,

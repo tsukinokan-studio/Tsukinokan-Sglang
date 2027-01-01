@@ -410,6 +410,16 @@ class ServerArgs:
 
         add_cli_args_from_dataclass(parser, ServerArgs)
 
+        # Keep the positive flag as store_true so existing YAML configs still
+        # treat false as omission (auto). Both flags set the same tri-state field.
+        parser.add_argument(
+            "--no-enable-lean-attention",
+            action="store_false",
+            dest="enable_lean_attention",
+            default=argparse.SUPPRESS,
+            help="Always use standard Triton decode.",
+        )
+
         # --- Fields with dynamic choices (computed at add_cli_args time) ---
         sampling_backend_choices = set(SAMPLING_BACKEND_CHOICES)
         if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
@@ -518,6 +528,25 @@ class ServerArgs:
             default=argparse.SUPPRESS,
             help="Deprecated. Use --device-lora-eviction-policy instead.",
         )
+        # Modified by Tsukinokan Studio (2026): backward-compatible legacy CLI/YAML aliases.
+        parser.add_argument(
+            "--speculative-adaptive-max-bs",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--Tsukinokan-Sglang-speculative-adaptive-max-bs",
+            dest="speculative_adaptive_max_bs",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --Tsukinokan-Sglang-speculative-adaptive-max-bs instead.",
+        )
+        parser.add_argument(
+            "--hicache-load-back-retry-limit",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--Tsukinokan-Sglang-hicache-load-back-retry-limit",
+            dest="hicache_load_back_retry_limit",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --Tsukinokan-Sglang-hicache-load-back-retry-limit instead.",
+        )
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace):
@@ -533,7 +562,8 @@ class ServerArgs:
         return TokenizerManager
 
     def url(self, port: int | None = None):
-        scheme = "https" if self.ssl_certfile else "http"
+        # With --ssl-port the TLS listener is beside a plaintext --port.
+        scheme = "https" if self.ssl_certfile and self.ssl_port is None else "http"
         # When binding to all interfaces, use loopback for internal requests.
         host = self.host
         if not host or host == "0.0.0.0":

@@ -332,6 +332,7 @@ def _apply_nccl_defaults(
     multi_gpu: bool = True,
     single_node: bool = True,
     pcie_attn_dp: bool = False,
+    allow_cross_island_pcie_p2p: bool = False,
 ) -> List[str]:
     """``setdefault`` the Tsukinokan NCCL knobs; return what was applied.
 
@@ -339,7 +340,9 @@ def _apply_nccl_defaults(
     DP-Attention (``pcie_attn_dp=True`` and ``not has_nvlink``): NVLink machines
     need P2P alive, and CUMEM ownership otherwise belongs to the engine's
     symm-mem decision (``entrypoints/engine.py``). ``NCCL_P2P_LEVEL`` is only
-    set on NVLink hosts; pure-PCIe machines keep NCCL's auto-detect.
+    set on NVLink hosts when the TP group stays within one NVLink island or
+    spans NUMA nodes; same-NUMA cross-island TP leaves it unset so NCCL can
+    use PCIe P2P instead of falling back to SHM.
     """
     applied: List[str] = []
     if not multi_gpu:
@@ -348,7 +351,7 @@ def _apply_nccl_defaults(
     knobs: List = []
     if single_node:
         knobs += list(_SINGLE_NODE_DEFAULTS)
-    if has_nvlink:
+    if has_nvlink and not allow_cross_island_pcie_p2p:
         knobs += list(_NVLINK_DEFAULTS)
     if cross_numa:
         knobs += list(_CROSS_NUMA_DEFAULTS)
@@ -456,12 +459,29 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
         single_node = (getattr(server_args, "nnodes", 1) or 1) == 1
         attn_dp_size = getattr(server_args, "attn_dp_size", 1) or 1
         pcie_attn_dp = (not has_nvlink) and attn_dp_size > 1
+        tp_size = server_args.tp_size or 1
+        largest_block = max(
+            (len(comp) for comp in topology["components"] if len(comp) >= 2),
+            default=0,
+        )
+        allow_cross_island_pcie_p2p = (
+            has_nvlink and tp_size > largest_block and not cross_numa
+        )
+        if allow_cross_island_pcie_p2p and "NCCL_P2P_LEVEL" not in os.environ:
+            logger.info(
+                "[Tsukinokan-Sglang] Auto-topology: leaving NCCL_P2P_LEVEL unset "
+                "for same-NUMA cross-island TP (tp_size=%s, largest NVLink block=%s) "
+                "so cross-pair hops can use PCIe P2P.",
+                tp_size,
+                largest_block,
+            )
         applied = _apply_nccl_defaults(
             has_nvlink=has_nvlink,
             cross_numa=cross_numa,
             multi_gpu=(n >= 2 and classification != "unknown"),
             single_node=single_node,
             pcie_attn_dp=pcie_attn_dp,
+            allow_cross_island_pcie_p2p=allow_cross_island_pcie_p2p,
         )
         if applied:
             logger.info(
@@ -470,12 +490,8 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
             )
 
         # 3) Disable custom all-reduce when the TP group exceeds the largest
-        #    NVLink block, or on PCIe-only machines with tp_size > 2.
-        tp_size = getattr(server_args, "tp_size", 1) or 1
-        largest_block = max(
-            (len(comp) for comp in topology["components"] if len(comp) >= 2),
-            default=0,
-        )
+        #    NVLink block, or on PCIe-only machines with tp_size > 2, unless
+        #    the opt-in SM8x P2P AllReduce flag is enabled for TP=2 or TP=4.
         explicit = any(
             arg == "--disable-custom-all-reduce"
             or arg.startswith("--disable-custom-all-reduce=")
@@ -488,7 +504,15 @@ def apply_tsukinokan_topology_tuning(server_args) -> None:
         if getattr(server_args, "dtype", None) in ("float16", "half"):
             os.environ.setdefault("SGLANG_MAMBA_CONV_DTYPE", "float16")
 
-        if (
+        sm8x_p2p_opt_in = bool(server_args.tsukinokan_sglang_sm8x_p2p_allreduce)
+        if should_disable and sm8x_p2p_opt_in and tp_size in (2, 4):
+            logger.info(
+                "[Tsukinokan-Sglang] Auto-topology: keeping custom all-reduce enabled "
+                "for opt-in SM8x P2P AllReduce (tp_size=%s, classification=%s).",
+                tp_size,
+                classification,
+            )
+        elif (
             should_disable
             and not explicit
             and not getattr(server_args, "disable_custom_all_reduce", False)
@@ -695,7 +719,16 @@ def run_self_test() -> int:
     # sets P2P_DISABLE=1 & CUMEM_ENABLE=0 (respecting user overrides), while
     # pairwise NVLink + attn_dp_size=2 leaves P2P alive.
     class _DummyArgs:
-        def __init__(self, *, tp_size=2, pp_size=1, dp_size=1, attn_dp_size=1, nnodes=1):
+        def __init__(
+            self,
+            *,
+            tp_size=2,
+            pp_size=1,
+            dp_size=1,
+            attn_dp_size=1,
+            nnodes=1,
+            tsukinokan_sglang_sm8x_p2p_allreduce=False,
+        ):
             self.tp_size = tp_size
             self.pp_size = pp_size
             self.dp_size = dp_size
@@ -703,6 +736,9 @@ def run_self_test() -> int:
             self.nnodes = nnodes
             self.disable_custom_all_reduce = False
             self.dtype = "bfloat16"
+            self.tsukinokan_sglang_sm8x_p2p_allreduce = (
+                tsukinokan_sglang_sm8x_p2p_allreduce
+            )
 
     saved = dict(os.environ)
     orig_run = globals()["_run_nvidia_smi_topo"]
@@ -761,6 +797,54 @@ def run_self_test() -> int:
         apply_tsukinokan_topology_tuning(_DummyArgs(tp_size=2, attn_dp_size=2, nnodes=1))
         assert "NCCL_P2P_DISABLE" not in os.environ
         assert "NCCL_CUMEM_ENABLE" not in os.environ
+
+        # 2x2 NVLink same-NUMA TP=4: skip NCCL_P2P_LEVEL=NVL; opt-in flag keeps custom AR on.
+        os.environ.pop("NCCL_P2P_LEVEL", None)
+        args_default = _DummyArgs(tp_size=4, attn_dp_size=1, nnodes=1)
+        apply_tsukinokan_topology_tuning(args_default)
+        assert "NCCL_P2P_LEVEL" not in os.environ
+        assert args_default.disable_custom_all_reduce is True
+
+        os.environ.pop("NCCL_P2P_LEVEL", None)
+        args_opt_in = _DummyArgs(
+            tp_size=4,
+            attn_dp_size=1,
+            nnodes=1,
+            tsukinokan_sglang_sm8x_p2p_allreduce=True,
+        )
+        apply_tsukinokan_topology_tuning(args_opt_in)
+        assert "NCCL_P2P_LEVEL" not in os.environ
+        assert args_opt_in.disable_custom_all_reduce is False
+
+        # 2x2 NVLink cross-NUMA TP=4: keep NCCL_P2P_LEVEL=NVL.
+        cross_numa_2x2 = "\n".join(
+            [
+                "\tGPU0\tGPU1\tGPU2\tGPU3",
+                "GPU0\tX\tSYS\tNV4\tSYS",
+                "GPU1\tSYS\tX\tSYS\tNV4",
+                "GPU2\tNV4\tSYS\tX\tSYS",
+                "GPU3\tSYS\tNV4\tSYS\tX",
+            ]
+        )
+        os.environ.pop("NCCL_P2P_LEVEL", None)
+        globals()["_run_nvidia_smi_topo"] = lambda timeout=3.0: cross_numa_2x2
+        apply_tsukinokan_topology_tuning(_DummyArgs(tp_size=4, attn_dp_size=1, nnodes=1))
+        assert os.environ["NCCL_P2P_LEVEL"] == "NVL"
+
+        # Pure PCIe TP=4: default disables custom AR; opt-in flag keeps it enabled.
+        globals()["_run_nvidia_smi_topo"] = lambda timeout=3.0: pcie_4
+        pcie_default = _DummyArgs(tp_size=4, attn_dp_size=1, nnodes=1)
+        apply_tsukinokan_topology_tuning(pcie_default)
+        assert pcie_default.disable_custom_all_reduce is True
+
+        pcie_opt_in = _DummyArgs(
+            tp_size=4,
+            attn_dp_size=1,
+            nnodes=1,
+            tsukinokan_sglang_sm8x_p2p_allreduce=True,
+        )
+        apply_tsukinokan_topology_tuning(pcie_opt_in)
+        assert pcie_opt_in.disable_custom_all_reduce is False
     finally:
         globals()["_run_nvidia_smi_topo"] = orig_run
         globals()["_cuda_is_initialized"] = orig_init

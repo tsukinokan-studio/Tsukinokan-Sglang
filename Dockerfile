@@ -1,15 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# Toolchain base: verified dev image (linux/amd64, CUDA 13.4.1, Rust + uv,
-# SGLANG_BUILD_COMMIT=2e64d25d13, flashinfer 0.7.7, editable sglang install).
-ARG BASE_IMAGE=lmsysorg/sglang:dev@sha256:04b1f2ec123df7d081be35d6bc333cc01bf75668b47d7fd5029cd20c7b9dd2d1
+# Toolchain base: latest upstream nightly dev image (lmsysorg/sglang-nightly:dev,
+# nightly-dev-20261227-27d4cdf4; linux/amd64, CUDA 13.4.1, Rust + uv, flashinfer 0.7.8).
+ARG BASE_IMAGE=lmsysorg/sglang-nightly:dev@sha256:693125be474141922d0c757ae3722913a5254db027bc2aadf24d187a21759203
 FROM ${BASE_IMAGE}
-
-# Build provenance; CI injects the commit under test via --build-arg.
-ARG TSUKINOKAN_BUILD_COMMIT=unknown
-ENV SGLANG_BUILD_COMMIT=${TSUKINOKAN_BUILD_COMMIT} \
-    SGLANG_BUILD_URL="" \
-    SGLANG_IMAGE_TAG=""
 
 # flashinfer pin that python/pyproject.toml must declare; drift fails the build.
 ENV FLASHINFER_VERSION=0.7.8
@@ -30,65 +24,150 @@ WORKDIR /sgl-workspace/sglang
 # Drop the base image's stale editable sglang (2e64d25d13) and its source
 # trees first: its RECORD points into the old tree, so uninstalling before
 # COPY can never remove files from the new tree.
-# Replace the base image's stale sgl-nvidia-mega (9a9e6a16, which read removed
-# cfg.enable_nvidia_megakernel after upstream #53202) with a pinned compatible
-# commit so one image supports both < SM89 (inert) and SM103 (--enable-megakernel).
 RUN uv pip uninstall sglang && \
-    rm -rf /sgl-workspace/sglang/python /sgl-workspace/sglang/rust /sgl-workspace/sglang/proto \
-           /sgl-workspace/sgl-nvidia-mega /sgl-workspace/sgl-nvidia-mega.commit && \
-    mkdir -p /sgl-workspace/sgl-nvidia-mega && \
-    git -C /sgl-workspace/sgl-nvidia-mega init && \
-    git -C /sgl-workspace/sgl-nvidia-mega remote add origin "${SGL_NVIDIA_MEGA_REPO}" && \
-    git -C /sgl-workspace/sgl-nvidia-mega fetch --depth 1 origin "${SGL_NVIDIA_MEGA_COMMIT}" && \
-    git -C /sgl-workspace/sgl-nvidia-mega checkout --detach FETCH_HEAD && \
-    git -C /sgl-workspace/sgl-nvidia-mega rev-parse HEAD > /sgl-workspace/sgl-nvidia-mega.commit && \
-    uv pip install --no-deps -e /sgl-workspace/sgl-nvidia-mega
+    rm -rf /sgl-workspace/sglang/python /sgl-workspace/sglang/rust /sgl-workspace/sglang/proto
 
-# Replace the base checkout with the full python/rust/proto trees plus the
-# version helper and the license/readme files the build metadata needs.
-COPY python/ /sgl-workspace/sglang/python/
+# Build the Rust extensions in their own cacheable layer before copying the
+# full python/ tree, so normal Python-only edits reuse the compiled .so files
+# from GHCR buildcache instead of spending ~20 min recompiling with LTO.
 COPY rust/ /sgl-workspace/sglang/rust/
 COPY proto/ /sgl-workspace/sglang/proto/
 COPY scripts/release/get_version_tag.py /sgl-workspace/sglang/scripts/release/get_version_tag.py
 COPY LICENSE /sgl-workspace/sglang/LICENSE
+COPY NOTICE /sgl-workspace/sglang/NOTICE
 COPY README.md /sgl-workspace/sglang/README.md
+COPY python/pyproject.toml python/setup.py /sgl-workspace/sglang/python/
+COPY python/sglang/srt/rust_extensions/torch_build.py /sgl-workspace/sglang/python/sglang/srt/rust_extensions/torch_build.py
 
-# Drift gate: python/pyproject.toml must pin exactly the expected
-# flashinfer_python[cu13] version (0.7.7 -> 0.7.8 relative to the base image).
-RUN set -eux; \
-    grep -F "\"flashinfer_python[cu13]==${FLASHINFER_VERSION}\"" python/pyproject.toml; \
-    # setuptools resolves readme/license relative to python/; mirror root copies.
-    cp LICENSE python/LICENSE; \
-    cp README.md python/README.md
-
-# Rebuild every Rust extension (sglang-bench, sglang-mm, sglang-server,
-# sglang-radix-tree) against the image's installed torch: no build isolation,
-# no dependency churn, same torch as runtime. Cargo target dirs are
-# cache-mounted to keep image layers small; CARGO_BUILD_JOBS=2 caps memory.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/sgl-workspace/sglang/rust/target \
     --mount=type=cache,target=/sgl-workspace/sglang/rust/sglang-radix-tree/target \
     set -eux; \
+    cp LICENSE python/LICENSE; \
+    cp NOTICE python/NOTICE; \
+    cp README.md python/README.md; \
+    mkdir -p \
+      python/sglang/srt/rust_extensions \
+      python/sglang/srt/mem_cache/rust_tree_core \
+      python/sglang/srt/mem_cache/storage/tsuki_l3; \
     uv pip install "setuptools>=61" "setuptools-rust>=1.11" "setuptools-scm>=8" wheel; \
-    CARGO_BUILD_JOBS=2 uv pip install --no-build-isolation --no-deps --reinstall-package sglang -e ./python; \
-    # Align flashinfer with the pyproject pin. flashinfer-python resolves from
-    # the default index (as in the base image); cubin is CUDA-version-agnostic
-    # and comes from the flashinfer index.
-    uv pip install --no-deps "flashinfer-python[cu13]==${FLASHINFER_VERSION}"; \
-    uv pip install --no-deps "flashinfer-cubin==${FLASHINFER_VERSION}" --index-url https://flashinfer.ai/whl; \
-    # jit-cache is CUDA-specific: align the meta-package and every preinstalled
-    # per-arch flashinfer-jit-cache-sm* provider to FLASHINFER_VERSION so the
-    # runtime loader does not reject mismatched 0.7.7+cu134 wheels.
-    JIT_PKGS=$(python3 -c 'import os; from importlib.metadata import distributions; ver = os.environ["FLASHINFER_VERSION"]; names = sorted({(d.metadata["Name"] or "").lower().replace("_", "-") for d in distributions()}); print(" ".join(f"{n}=={ver}" for n in names if n == "flashinfer-jit-cache" or n.startswith("flashinfer-jit-cache-sm")))'); \
+    (cd python && CARGO_BUILD_JOBS=2 python3 setup.py build_rust --inplace); \
+    mkdir -p /sgl-workspace/rust-so; \
+    find python/sglang -name '*.so' -exec cp --parents {} /sgl-workspace/rust-so/ \; ; \
+    test "$(find /sgl-workspace/rust-so -name '*.so' | wc -l)" -ge 5
+
+# Ensure sgl-nvidia-mega matches the pinned compatible commit so one image
+# supports both < SM89 (inert) and SM103 (--enable-megakernel).
+# Skip delete+reinstall when the base image already ships this exact commit.
+RUN set -eux; \
+    CUR="$(git -C /sgl-workspace/sgl-nvidia-mega rev-parse HEAD 2>/dev/null || true)"; \
+    if [ "${CUR}" = "${SGL_NVIDIA_MEGA_COMMIT}" ] && uv pip show sgl-nvidia-mega >/dev/null 2>&1; then \
+        echo "sgl-nvidia-mega already at ${SGL_NVIDIA_MEGA_COMMIT}; skipping reinstall"; \
+        printf '%s\n' "${CUR}" > /sgl-workspace/sgl-nvidia-mega.commit; \
+    else \
+        rm -rf /sgl-workspace/sgl-nvidia-mega /sgl-workspace/sgl-nvidia-mega.commit; \
+        mkdir -p /sgl-workspace/sgl-nvidia-mega; \
+        git -C /sgl-workspace/sgl-nvidia-mega init; \
+        git -C /sgl-workspace/sgl-nvidia-mega remote add origin "${SGL_NVIDIA_MEGA_REPO}"; \
+        git -C /sgl-workspace/sgl-nvidia-mega fetch --depth 1 origin "${SGL_NVIDIA_MEGA_COMMIT}"; \
+        git -C /sgl-workspace/sgl-nvidia-mega checkout --detach FETCH_HEAD; \
+        git -C /sgl-workspace/sgl-nvidia-mega rev-parse HEAD > /sgl-workspace/sgl-nvidia-mega.commit; \
+        uv pip install --no-deps -e /sgl-workspace/sgl-nvidia-mega; \
+    fi
+
+# Align flashinfer and optional foundry-core BEFORE COPY python/ so Python-only
+# edits never invalidate heavy FlashInfer layers; skip installs when versions
+# already match FLASHINFER_VERSION to avoid duplicate overlay layers.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    set -eux; \
+    MISSING_FI="$(python3 - <<'PY'
+import os
+from importlib.metadata import PackageNotFoundError, distributions, version
+
+ver = os.environ["FLASHINFER_VERSION"]
+
+def ok(v: str) -> bool:
+    return v == ver or v.startswith(ver + "+")
+
+def check(pkg: str, spec: str, out: list[str]) -> None:
+    try:
+        cur = version(pkg)
+    except PackageNotFoundError:
+        out.append(spec)
+        return
+    if not ok(cur):
+        out.append(spec)
+
+py_pkgs: list[str] = []
+cubin_pkgs: list[str] = []
+jit_pkgs: list[str] = []
+
+check("flashinfer-python", f"flashinfer-python[cu13]=={ver}", py_pkgs)
+check("flashinfer-cubin", f"flashinfer-cubin=={ver}", cubin_pkgs)
+
+seen_jit = set()
+for dist in distributions():
+    raw_name = dist.metadata["Name"] or ""
+    name = raw_name.lower().replace("_", "-")
+    if name == "flashinfer-jit-cache" or name.startswith("flashinfer-jit-cache-sm"):
+        if name in seen_jit:
+            continue
+        seen_jit.add(name)
+        if not ok(dist.version):
+            jit_pkgs.append(f"{name}=={ver}")
+
+print(f"PY={' '.join(py_pkgs)}")
+print(f"CUBIN={' '.join(cubin_pkgs)}")
+print(f"JIT={' '.join(sorted(jit_pkgs))}")
+PY
+)"; \
+    PY_PKGS="$(printf '%s\n' "${MISSING_FI}" | sed -n 's/^PY=//p')"; \
+    CUBIN_PKGS="$(printf '%s\n' "${MISSING_FI}" | sed -n 's/^CUBIN=//p')"; \
+    JIT_PKGS="$(printf '%s\n' "${MISSING_FI}" | sed -n 's/^JIT=//p')"; \
+    if [ -n "${PY_PKGS}" ]; then \
+        uv pip install --no-deps ${PY_PKGS}; \
+    fi; \
+    if [ -n "${CUBIN_PKGS}" ]; then \
+        uv pip install --no-deps ${CUBIN_PKGS} --index-url https://flashinfer.ai/whl; \
+    fi; \
     if [ -n "${JIT_PKGS}" ]; then \
         uv pip install --no-deps ${JIT_PKGS} --index-url https://flashinfer.ai/whl/cu134; \
     fi; \
-    # foundry-core is an optional dependency; only re-pin when installed.
+    # foundry-core is an optional dependency; only re-pin when installed and out of range.
     if uv pip show foundry-core >/dev/null 2>&1; then \
-        uv pip install --no-deps "foundry-core>=0.1,<0.2"; \
+        if ! python3 -c 'from importlib.metadata import version; v = version("foundry-core").split("+", 1)[0]; p = [int(x) for x in v.split(".")[:2]]; raise SystemExit(0 if (0, 1) <= tuple(p) < (0, 2) else 1)'; then \
+            uv pip install --no-deps "foundry-core>=0.1,<0.2"; \
+        fi; \
     fi
+
+# Copy the full python/ tree after the cached Rust and FlashInfer layers.
+COPY python/ /sgl-workspace/sglang/python/
+
+# Drift gate: python/pyproject.toml must pin exactly the expected
+# flashinfer_python[cu13] version.
+RUN set -eux; \
+    grep -F "\"flashinfer_python[cu13]==${FLASHINFER_VERSION}\"" python/pyproject.toml; \
+    # setuptools resolves readme/license/notice relative to python/; mirror root copies.
+    cp LICENSE python/LICENSE; \
+    cp NOTICE python/NOTICE; \
+    cp README.md python/README.md
+
+# Install editable sglang reusing the prebuilt Rust extensions (no rebuild).
+RUN --mount=type=cache,target=/root/.cache/uv \
+    set -eux; \
+    SGLANG_BUILD_RUST_EXTS=none uv pip install --no-build-isolation --no-deps --reinstall-package sglang -e ./python; \
+    cp -a /sgl-workspace/rust-so/python/. /sgl-workspace/sglang/python/; \
+    rm -rf /sgl-workspace/rust-so
+
+# Build provenance; CI injects the commit under test via --build-arg.
+# Declared after the heavy build layers so changing the commit SHA does not
+# invalidate the cached Rust extensions or FlashInfer layers in GHCR buildcache.
+ARG TSUKINOKAN_BUILD_COMMIT=unknown
+ENV SGLANG_BUILD_COMMIT=${TSUKINOKAN_BUILD_COMMIT} \
+    SGLANG_BUILD_URL="" \
+    SGLANG_IMAGE_TAG=""
 
 # Build-time verification (CPU only; no GPU, no model download, no service):
 # - sglang resolves from the freshly copied tree
@@ -178,6 +257,7 @@ rust_extensions = [
     "sglang.srt.rust_extensions._multimodal",
     "sglang.srt.rust_extensions._server",
     "sglang.srt.mem_cache.rust_tree_core.mem_cache",
+    "sglang.srt.mem_cache.storage.tsuki_l3._core",
 ]
 for name in rust_extensions:
     __import__(name)
@@ -212,5 +292,16 @@ RUN chmod +x /usr/local/bin/tsukinokan-preflight && \
       /sgl-workspace/sglang/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py \
       /sgl-workspace/sglang/python/sglang/srt/models/gemma4_causal.py \
       /sgl-workspace/sglang/python/sglang/srt/models/gemma4_mm.py \
+      /sgl-workspace/sglang/python/sglang/srt/distributed/device_communicators/tsuki_sm8x_p2p_allreduce.py \
+      /sgl-workspace/sglang/python/sglang/srt/distributed/device_communicators/tsuki_sm8x_p2p_allreduce_tp4.py \
+      /sgl-workspace/sglang/python/sglang/srt/distributed/device_communicators/tsuki_sm8x_p2p_allreduce_tp4_kernels.py \
+      /sgl-workspace/sglang/python/sglang/kernels/ops/layernorm/tsuki_sm8x_muse_fused.py \
+      /sgl-workspace/sglang/python/sglang/kernels/ops/attention/tsuki_sm8x_verify_mqa.py \
+      /sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/tsuki_sm8x_mqa_logits.py \
+      /sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/sparse_mqa_indexer.py \
+      /sgl-workspace/sglang/python/sglang/kernels/ops/attention/dsa/triton_sparse_mqa.py \
+      /sgl-workspace/sglang/python/sglang/srt/models/mistral_large_5_indexer.py \
+      /sgl-workspace/sglang/python/sglang/srt/arg_groups/nemotron_shortcut_hook.py \
+      /sgl-workspace/sglang/python/sglang/srt/managers/scheduler_components/shm_tag_exchange.py \
       /usr/local/bin/tsukinokan-preflight && \
     /usr/local/bin/tsukinokan-preflight --self-test

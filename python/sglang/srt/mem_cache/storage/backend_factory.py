@@ -178,6 +178,7 @@ class StorageBackendFactory:
             return backend_class(storage_config)
         if backend_name in (
             "fast_file",
+            "tsuki_l3",
             "mooncake",
             "kvcr",
             "npu_memcache",
@@ -216,6 +217,7 @@ class StorageBackendFactory:
 for _name, _module, _cls in (
     ("file", "hicache_storage", "HiCacheFile"),
     ("fast_file", "storage.fast_file.fast_file_store", "HiCacheFastFile"),
+    ("tsuki_l3", "storage.tsuki_l3.tsuki_l3_store", "TsukiL3Storage"),
     ("sim", "storage.sim_storage", "SimHiCacheStorage"),
     ("nixl", "storage.nixl.hicache_nixl", "HiCacheNixl"),
     ("mooncake", "storage.mooncake_store.mooncake_store", "MooncakeStore"),

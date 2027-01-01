@@ -164,6 +164,51 @@ class Serving(msgspec.Struct):
         bool,
         "Enable automatic SSL certificate hot-reloading when cert/key files change on disk. Requires --ssl-certfile and --ssl-keyfile.",
     ] = False
+    ssl_port: A[
+        Optional[int],
+        "Serve every route over TLS on this port, beside --port, which stays "
+        "plaintext. Every --ssl-* flag configures this listener: --ssl-certfile "
+        "and --ssl-keyfile (which may name one PEM holding both), "
+        "--enable-ssl-refresh, and --ssl-client-auth with --ssl-ca-certs and "
+        "--ssl-allowed-client-identities. Like --port, a DP rank's listener adds "
+        "its port offset. Rust frontend (SGLANG_RUST_SERVER=1) only for now: the "
+        "Python frontend keeps its legacy TLS on --port from --ssl-certfile and "
+        "--ssl-keyfile, and the Rust frontend refuses those without --ssl-port.",
+    ] = None
+    ssl_client_auth: A[
+        str,
+        Arg(
+            help="The client certificate --ssl-port asks for. 'none': plain "
+            "HTTPS, no client certificate requested. 'required': every client "
+            "must present a certificate that chains to --ssl-ca-certs and "
+            "carries one of --ssl-allowed-client-identities. Rust frontend "
+            "only for now.",
+            choices=["none", "required"],
+        ),
+    ] = "none"
+    ssl_allowed_client_identities: A[
+        Optional[List[str]],
+        "The client identities --ssl-client-auth required accepts, compared "
+        "exactly, and needs. By default a client certificate's identities are "
+        "its URI SANs without their query; a model package may read them its "
+        "own way. Engines that call each other's TLS listeners present their "
+        "own --ssl-certfile, so list their identities too. The single value "
+        "'*' accepts any client certificate that chains to --ssl-ca-certs: use "
+        "it only with a private CA that signs nothing but your serving fleet, "
+        "since with a company-wide CA it admits any holder of a certificate.",
+    ] = None
+    plaintext_listener_routes: A[
+        str,
+        Arg(
+            help="What the plaintext --port listener serves to peers on other "
+            "hosts. 'all': every route. 'probe' (requires --ssl-port with "
+            "--ssl-client-auth required, refuses --grpc-port): only health "
+            "probes, /metrics, the PD bootstrap registry and the DP relay; "
+            "every other route answers 403 and is served on --ssl-port. Peers "
+            "on this host (loopback) get every route either way.",
+            choices=["all", "probe"],
+        ),
+    ] = "all"
 
     # -------------------------------------------------------------------------
     # API related
@@ -265,7 +310,7 @@ class Serving(msgspec.Struct):
     preferred_sampling_params: A[
         Optional[str],
         Arg(
-            help="json-formatted sampling settings that will be returned in /get_model_info",
+            help="json-formatted sampling settings that will be returned in /model_info",
             type_parser=json.loads,
         ),
     ] = None
@@ -296,6 +341,60 @@ class Serving(msgspec.Struct):
     enable_streaming_session: A[
         bool, "Enable streaming session mode and StreamingSession wrapper."
     ] = False
+    # Modified by Tsukinokan Studio (2026): opt-in SSE keepalive heartbeat interval.
+    tsukinokan_sglang_sse_keepalive_interval_sec: A[
+        float,
+        Arg(
+            cli_name="--Tsukinokan-Sglang-sse-keepalive-interval-sec",
+            aliases=["--tsukinokan-sglang-sse-keepalive-interval-sec"],
+            help=(
+                "Rust HTTP frontend only (SGLANG_RUST_SERVER=1). Interval in "
+                "seconds to emit SSE keepalive heartbeats while a streaming "
+                "response is waiting for tokens (': keep-alive' for OpenAI / "
+                "native endpoints, 'event: ping' for Anthropic /v1/messages). "
+                "0 disables keepalive heartbeats (upstream default)."
+            ),
+        ),
+    ] = 0.0
+    # Modified by Tsukinokan Studio (2026): opt-in Rust server web-tool ignore and multi-core worker sizing.
+    tsukinokan_sglang_ignore_unsupported_web_tools: A[
+        bool,
+        Arg(
+            cli_name="--Tsukinokan-Sglang-ignore-unsupported-web-tools",
+            aliases=["--tsukinokan-sglang-ignore-unsupported-web-tools"],
+            help=(
+                "Silently ignore unsupported web-search tools and "
+                "external_web_access flags in the Rust frontend instead of "
+                "returning HTTP 400 (never issues outbound network calls). "
+                "Malformed non-boolean external_web_access still returns 400. "
+                "Disabled by default (upstream behavior)."
+            ),
+        ),
+    ] = False
+    tsukinokan_sglang_rust_server_auto_workers: A[
+        bool,
+        Arg(
+            cli_name="--Tsukinokan-Sglang-rust-server-auto-workers",
+            aliases=["--tsukinokan-sglang-rust-server-auto-workers"],
+            help=(
+                "Automatically size Rust frontend HTTP/tokenizer/detokenizer "
+                "worker pools from cgroup-aware available CPUs while reserving "
+                "tp_size + 2 cores for schedulers. Disabled by default "
+                "(upstream behavior)."
+            ),
+        ),
+    ] = False
+    tsukinokan_sglang_rust_server_http_workers: A[
+        int,
+        Arg(
+            cli_name="--Tsukinokan-Sglang-rust-server-http-workers",
+            aliases=["--tsukinokan-sglang-rust-server-http-workers"],
+            help=(
+                "Explicit Tokio HTTP worker thread count for the Rust frontend. "
+                "0 keeps the upstream/derived default."
+            ),
+        ),
+    ] = 0
 
     # -------------------------------------------------------------------------
     # Constrained decoding

@@ -194,6 +194,14 @@ class ReqKvInfo:
     # sub-pool)) are freed; every window keeps its own cursor, by sub-pool name.
     window_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
     window_evicted_seqlens: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Window rows the request still owns below a window's cursor: the window
+    # behind each interior resume point of an unpublished span.
+    # Per sub-pool, ascending disjoint
+    # half-open [start, end) row positions; they go to the tree with the point
+    # or back to the allocator (`UnifiedRadixCache`), never by the cursor.
+    retained_windows: dict[str, list[tuple[int, int]]] = dataclasses.field(
+        default_factory=dict
+    )
 
     # Host-side KV backup the request holds across a retraction (unified cache).
     retraction_backup: Optional[RetractionBackup] = None
@@ -265,9 +273,38 @@ class ReqKvInfo:
         for sub_pool, cursor in self.window_evicted_seqlens.items():
             self.window_evicted_seqlens[sub_pool] = min(cursor, length)
 
+    def retained_window_ranges(self, sub_pool: str) -> list[tuple[int, int]]:
+        return list(self.retained_windows.get(sub_pool, ()))
+
+    def add_retained_window(self, sub_pool: str, start: int, end: int) -> None:
+        """Hold [start, end); a range abutting a held one joins it."""
+        ranges = self.retained_windows.setdefault(sub_pool, [])
+        assert all(e <= start or end <= s for s, e in ranges), (
+            f"retained window [{start}, {end}) overlaps {ranges}"
+        )
+        for i, (s, e) in enumerate(ranges):
+            if e == start:
+                start = s
+                ranges.pop(i)
+                break
+        for i, (s, e) in enumerate(ranges):
+            if s == end:
+                end = e
+                ranges.pop(i)
+                break
+        ranges.append((start, end))
+        ranges.sort()
+
+    def drop_retained_window(self, sub_pool: str, start: int, end: int) -> None:
+        self.retained_windows[sub_pool].remove((start, end))
+
     def mark_kv_released(self) -> None:
+        assert not any(self.retained_windows.values()), (
+            f"releasing a row that still owns retained windows {self.retained_windows}"
+        )
         self.kv_allocated_len = 0
         self.window_evicted_seqlens.clear()
+        self.retained_windows.clear()
 
     def set_row_len(self, end: int) -> None:
         """The row holds exactly [0, end), all of it committed."""
@@ -319,6 +356,9 @@ class ReqKvInfo:
         """The row keeps at most [0, end): every length past end drops to it."""
         self.kv_allocated_len = min(self.kv_allocated_len, end)
         self.kv_committed_len = min(self.kv_committed_len, end)
+        assert all(e <= end for r in self.retained_windows.values() for _, e in r), (
+            f"truncating to {end} below retained windows {self.retained_windows}"
+        )
         self.clamp_evicted_seqlens(end)
 
     def protect_prefix(self, length: int) -> None:
@@ -582,6 +622,15 @@ class Req(ReqDllmMixin):
         self.mamba_host_hit_length = 0
         # See LOAD_BACK_REFUSAL_LIMIT; a load or a retraction starts it over.
         self.load_back_refusals = 0
+        # Modified by Tsukinokan Studio (2026): independent counter for opt-in
+        # --Tsukinokan-Sglang-hicache-load-back-retry-limit so retrying a refused
+        # H->D load-back never wipes device L1 prefix hits.
+        self.hicache_load_back_retries = 0
+        # Modified by Tsukinokan Studio (2026): tree-epoch cache for opt-in
+        # --Tsukinokan-Sglang-lpm-match-cache ranking probes.
+        self._lpm_cached_tree_epoch: int = -1
+        self._lpm_cached_key_len: int = -1
+        self._lpm_cached_pass: int = -1
         # PP external linker: the prefix PP0 found restorable on every stage,
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None
@@ -820,6 +869,9 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
+        # Monotonic seconds, agreed by the attention group, of the first pass that ranked it
+        # under the shortest-prefill-first age caps; None until then.
+        self.prefill_queue_clock: Optional[float] = None
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""
@@ -874,6 +926,12 @@ class Req(ReqDllmMixin):
 
     def reprefill_action(self) -> RetractionAction:
         if self.eviction_request is not None:
+            return RetractionAction.ABORT
+        from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
+
+        if ring_swa_requested():
+            # The ring keeps only the window, so a re-prefill would have to
+            # rebuild it; abort instead of resuming with stale KV.
             return RetractionAction.ABORT
         # Only prompt tokens have embedding rows for replay.
         if self.input_embeds is None:
@@ -1808,6 +1866,8 @@ class Req(ReqDllmMixin):
         self.extend_end = None
         self.is_retracted = True
         self.retracted_stain = True
+        # A retracted request's age caps count from its return, not its first stay.
+        self.prefill_queue_clock = None
         self.input_token_logprobs = None
         self.temp_input_top_logprobs_val = None
         self.temp_input_top_logprobs_idx = None
@@ -1817,6 +1877,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
         self.load_back_refusals = 0
+        self.hicache_load_back_retries = 0
         self.already_computed = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None
@@ -1933,6 +1994,7 @@ class Req(ReqDllmMixin):
             )
         self.bidir_prefix_len = -1
         self.return_logprob = False
+        self.return_sampling_mask = False
         self.logprob_start_len = -1
         # Positions in, and the layout of, the prompt that the one token replaced.
         if self.eviction_request is not None:

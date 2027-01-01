@@ -20,6 +20,8 @@ import {
   DEFAULT_BRANCH_RELEASES,
   DEPLOY_GUIDE,
   DEPLOY_GUIDE_SLUG,
+  RUST_FRONTEND_SLUG,
+  TSUKI_L3_SLUG,
   TSUKINOKAN_DEFAULTS_SLUG,
   DeployMode,
   DOC_SECTIONS,
@@ -224,6 +226,110 @@ function GuideView({
   );
 }
 
+function DocExtras({
+  section,
+  contentIsZh,
+  strings,
+}: {
+  section: (typeof DOC_SECTIONS)[number];
+  contentIsZh: boolean;
+  strings: (typeof UI_STRINGS)[Lang];
+}) {
+  const callout = contentIsZh ? section.calloutZh : section.calloutEn;
+  const flagsNote = contentIsZh ? section.flagsNoteZh : section.flagsNoteEn;
+
+  return (
+    <>
+      {callout && (
+        <div className="rust-callout" role="note">
+          {callout}
+        </div>
+      )}
+      {section.flagsTable && (
+        <div className="table-wrap doc-table-wrap">
+          <table className="bench-table flag-table">
+            <thead>
+              <tr>
+                <th>{strings.flagColName}</th>
+                <th>{strings.flagColScope}</th>
+                <th>{strings.flagColDefault}</th>
+                <th>{strings.flagColDesc}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {section.flagsTable.map((item) => (
+                <tr key={item.flag}>
+                  <td className="flag-name-col">
+                    <code className="flag-code">{item.flag}</code>
+                    {item.legacyAlias && (
+                      <div className="flag-alias">
+                        {contentIsZh ? "旧别名：" : "Legacy: "}
+                        <code>{item.legacyAlias}</code>
+                      </div>
+                    )}
+                  </td>
+                  <td>
+                    <span
+                      className={`scope-badge ${
+                        item.scope === "rust-only"
+                          ? "scope-badge--rust"
+                          : "scope-badge--all"
+                      }`}
+                    >
+                      {item.scope === "rust-only"
+                        ? strings.rustOnlyBadge
+                        : strings.allFrontendsBadge}
+                    </span>
+                  </td>
+                  <td>
+                    <code className="flag-default">{item.defaultValue}</code>
+                  </td>
+                  <td className="flag-desc-col">
+                    {contentIsZh ? item.descZh : item.descEn}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {flagsNote && <p className="doc-table-note">{flagsNote}</p>}
+      {section.kvTable && (
+        <div className="table-wrap doc-table-wrap">
+          <table className="bench-table flag-table">
+            <thead>
+              <tr>
+                <th>{strings.kvColKey}</th>
+                <th>{strings.kvColType}</th>
+                <th>{strings.kvColDefault}</th>
+                <th>{strings.kvColDesc}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {section.kvTable.map((item) => (
+                <tr key={item.key}>
+                  <td>
+                    <code className="flag-code">{item.key}</code>
+                  </td>
+                  <td>
+                    <code className="flag-default">{item.type}</code>
+                  </td>
+                  <td>
+                    <code className="flag-default">{item.defaultValue}</code>
+                  </td>
+                  <td className="flag-desc-col">
+                    {contentIsZh ? item.descZh : item.descEn}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
+  );
+}
+
 function DocArticleView({
   section,
   contentIsZh,
@@ -257,6 +363,7 @@ function DocArticleView({
         {(contentIsZh ? section.bodyZh : section.bodyEn).map((para, idx) => (
           <p key={idx}>{para}</p>
         ))}
+        <DocExtras section={section} contentIsZh={contentIsZh} strings={strings} />
         {secCode && (
           <CodeBlock
             text={secCode}
@@ -676,7 +783,7 @@ export default function App() {
               <div>
                 <div className="hero-eyebrow">
                   <span className="eyebrow-dot" />
-                  TSUKINOKAN · SGLANG SM86
+                  TSUKINOKAN · RUST HTTP · SM80+ / SM86
                 </div>
                 <h1 className="hero-title">{t.heroTitle}</h1>
                 <p className="hero-subtitle">{t.heroSubtitle}</p>
@@ -819,16 +926,10 @@ export default function App() {
                 )}
 
                 <div className="command-divider" />
-                <p
-                  style={{
-                    margin: "0 0 10px",
-                    fontSize: "0.86rem",
-                    opacity: 0.85,
-                  }}
-                >
+                <p className="selector-note">
                   {contentIsZh
-                    ? "提示：当前 Qwen4 模型请使用 dev 分支（Build 选择 dev / -b dev / :dev 镜像）。"
-                    : "Note: Qwen4 currently requires the dev branch (select Build: dev / -b dev / :dev image)."}
+                    ? "提示：以后仅维护 Rust HTTP 入口（SGLANG_RUST_SERVER=1）；dev 面向 SM80+ 并包含 tsuki_l3，SM70 请选 v100。"
+                    : "Note: Only the Rust HTTP frontend (SGLANG_RUST_SERVER=1) is maintained; dev targets SM80+ with tsuki_l3, and SM70 uses v100."}
                 </p>
                 <CodeBlock
                   text={command}
@@ -855,19 +956,19 @@ export default function App() {
 
               <div className="features-grid">
                 <div className="feature-card">
-                  <span className="feature-tag">qwen4_exp.py</span>
+                  <span className="feature-tag">SGLANG_RUST_SERVER=1</span>
                   <h3>{t.feat1Title}</h3>
                   <p>{t.feat1Desc}</p>
                 </div>
 
                 <div className="feature-card">
-                  <span className="feature-tag">3.96× – 4.87×</span>
+                  <span className="feature-tag">SM80+ / &lt; SM89</span>
                   <h3>{t.feat2Title}</h3>
                   <p>{t.feat2Desc}</p>
                 </div>
 
                 <div className="feature-card">
-                  <span className="feature-tag">19,244 tok/s</span>
+                  <span className="feature-tag">tsuki_l3 · Rust</span>
                   <h3>{t.feat3Title}</h3>
                   <p>{t.feat3Desc}</p>
                 </div>
@@ -876,7 +977,7 @@ export default function App() {
           </section>
 
           <div className="container ad-home-wrap">
-            <AdBanner label={t.adLabel} slotKey="home-mid" />
+            <AdBanner label={t.adLabel} slotKey="home-bottom" />
           </div>
         </main>
       ) : tab === "doc" && guideSlug === DEPLOY_GUIDE_SLUG ? (
@@ -920,8 +1021,28 @@ export default function App() {
                 onClick={() => openGuide(TSUKINOKAN_DEFAULTS_SLUG)}
               >
                 {contentIsZh
-                  ? "Tsukinokan 额外参数与修改的默认行为总览"
-                  : "Tsukinokan Custom Flags & Modified Defaults"}
+                  ? "13 个自定义参数与默认行为总览"
+                  : "All 13 Custom Flags & Defaults"}
+                <ArrowRight size={15} />
+              </button>
+              <button
+                type="button"
+                className="doc-link-btn"
+                onClick={() => openGuide(RUST_FRONTEND_SLUG)}
+              >
+                {contentIsZh
+                  ? "仅 Rust HTTP 入口可用参数"
+                  : "Rust-Only HTTP Frontend Flags"}
+                <ArrowRight size={15} />
+              </button>
+              <button
+                type="button"
+                className="doc-link-btn"
+                onClick={() => openGuide(TSUKI_L3_SLUG)}
+              >
+                {contentIsZh
+                  ? "纯 Rust tsuki_l3 存储引擎"
+                  : "Pure Rust tsuki_l3 Engine"}
                 <ArrowRight size={15} />
               </button>
               <button
@@ -930,8 +1051,8 @@ export default function App() {
                 onClick={() => openGuide(DEPLOY_GUIDE_SLUG)}
               >
                 {contentIsZh
-                  ? "阅读 Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE 完整部署指南"
-                  : "Read the full Qwen4-35B-A3B-W4A16-AutoRound-FP8PLE Deployment Guide"}
+                  ? "Qwen4 部署指南"
+                  : "Qwen4 Deployment Guide"}
                 <ArrowRight size={15} />
               </button>
             </div>
@@ -957,6 +1078,7 @@ export default function App() {
                   {(contentIsZh ? sec.bodyZh : sec.bodyEn).map((para, idx) => (
                     <p key={idx}>{para}</p>
                   ))}
+                  <DocExtras section={sec} contentIsZh={contentIsZh} strings={t} />
                   {secCode && (
                     <CodeBlock
                       text={secCode}
@@ -988,8 +1110,8 @@ export default function App() {
             </div>
             <p>
               {contentIsZh
-                ? "面向 < SM89 老架构的 SGLang 推理优化与可复现基准。"
-                : "SGLang inference optimizations and reproducible benchmarks for legacy NVIDIA GPUs."}
+                ? "面向 SM80+ / < SM89 的 SGLang 优化发行版（Rust HTTP 入口 + 纯 Rust tsuki_l3 引擎）。"
+                : "Optimized SGLang distribution for SM80+ / < SM89 GPUs (Rust HTTP frontend + pure Rust tsuki_l3)."}
             </p>
           </div>
 

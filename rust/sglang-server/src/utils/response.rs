@@ -1,3 +1,7 @@
+//! Modified by Tsukinokan Studio (2026): SSE keepalive helpers
+//! (`sse_response_with_keepalive` / `sse_response_anthropic_with_keepalive`)
+//! for `--Tsukinokan-Sglang-sse-keepalive-interval-sec`.
+//!
 //! Shared HTTP error-response shaping for the api-server endpoint modules.
 //!
 //! Two mechanics live here; the WIRE SHAPES stay owned by their endpoints:
@@ -9,13 +13,14 @@
 //! plain-text bodies are protocol-owned and deliberately not unified here.
 
 use std::convert::Infallible;
+use std::time::Duration;
 
 use axum::{
     Json,
     http::{HeaderValue, StatusCode, header::CONTENT_TYPE},
     response::{
         IntoResponse, Response,
-        sse::{Event, Sse},
+        sse::{Event, KeepAlive, Sse},
     },
 };
 use futures::Stream;
@@ -28,7 +33,67 @@ pub const SSE_CONTENT_TYPE: &str = "text/event-stream; charset=utf-8";
 pub fn sse_response(
     events: impl Stream<Item = Result<Event, Infallible>> + Send + 'static,
 ) -> Response {
-    let mut response = Sse::new(events).into_response();
+    sse_response_with_keep_alive(events, None)
+}
+
+/// An SSE response over `events`, with Python's content type, plus an OpenAI
+/// keepalive heartbeat (`: keep-alive`) after `interval_sec` of idle silence.
+///
+/// When `interval_sec` is `<= 0.0` or non-finite no keepalive is attached and
+/// the response is exactly [`sse_response`]. Axum's keepalive polls (never
+/// cancels) the source stream while it pends, so a heartbeat does not interrupt
+/// an in-flight chunk.
+pub fn sse_response_with_keepalive(
+    events: impl Stream<Item = Result<Event, Infallible>> + Send + 'static,
+    interval_sec: f64,
+) -> Response {
+    sse_response_with_keep_alive(
+        events,
+        keepalive_interval(interval_sec).map(|interval| {
+            KeepAlive::new()
+                .interval(interval)
+                .text("keep-alive")
+        }),
+    )
+}
+
+/// The Anthropic `/v1/messages` form of [`sse_response_with_keepalive`]:
+/// heartbeats are `event: ping` frames with `data: {"type": "ping"}`,
+/// not comment lines. Disabled
+/// (`<= 0.0` or non-finite) exactly as for the OpenAI form.
+pub fn sse_response_anthropic_with_keepalive(
+    events: impl Stream<Item = Result<Event, Infallible>> + Send + 'static,
+    interval_sec: f64,
+) -> Response {
+    sse_response_with_keep_alive(
+        events,
+        keepalive_interval(interval_sec).map(|interval| {
+            KeepAlive::new()
+                .interval(interval)
+                .event(Event::default().event("ping").data(r#"{"type": "ping"}"#))
+        }),
+    )
+}
+
+/// `Some(interval)` only for a finite, positive keepalive interval; `<= 0.0`
+/// or non-finite (NaN / infinities) disables heartbeats. Checked before
+/// `Duration::from_secs_f64`, which panics on non-finite or negative input.
+fn keepalive_interval(interval_sec: f64) -> Option<Duration> {
+    if interval_sec.is_finite() && interval_sec > 0.0 {
+        Some(Duration::from_secs_f64(interval_sec))
+    } else {
+        None
+    }
+}
+
+fn sse_response_with_keep_alive(
+    events: impl Stream<Item = Result<Event, Infallible>> + Send + 'static,
+    keep_alive: Option<KeepAlive>,
+) -> Response {
+    let mut response = match keep_alive {
+        Some(keep_alive) => Sse::new(events).keep_alive(keep_alive).into_response(),
+        None => Sse::new(events).into_response(),
+    };
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(SSE_CONTENT_TYPE));
@@ -109,6 +174,81 @@ mod tests {
         assert!(
             text.trim_end().ends_with("data: [DONE]"),
             "terminated: {text}"
+        );
+    }
+
+    /// One event that only becomes ready after `delay`: the stream is idle
+    /// (pending) for that whole window, so a keepalive timer can fire.
+    fn delayed_event(delay: Duration) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
+        futures::stream::once(async move {
+            tokio::time::sleep(delay).await;
+            Ok::<_, Infallible>(Event::default().data("hello"))
+        })
+    }
+
+    async fn body_text(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// (a) Disabled intervals emit no heartbeat on an idle stream, for both
+    /// the OpenAI and Anthropic forms: only the delayed event arrives.
+    #[tokio::test]
+    async fn keepalive_disabled_intervals_emit_no_heartbeat() {
+        for interval in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let text = body_text(sse_response_with_keepalive(
+                delayed_event(Duration::from_millis(30)),
+                interval,
+            ))
+            .await;
+            assert_eq!(text, "data: hello\n\n", "interval {interval}");
+            let text = body_text(sse_response_anthropic_with_keepalive(
+                delayed_event(Duration::from_millis(30)),
+                interval,
+            ))
+            .await;
+            assert_eq!(text, "data: hello\n\n", "interval {interval}");
+        }
+    }
+
+    /// (b) A positive interval emits `: keep-alive` during idle silence and
+    /// still delivers the source stream's event afterwards (not cancelled).
+    #[tokio::test]
+    async fn keepalive_openai_emits_comment_and_preserves_stream() {
+        let text = body_text(sse_response_with_keepalive(
+            delayed_event(Duration::from_millis(60)),
+            0.01,
+        ))
+        .await;
+        assert!(
+            text.starts_with(": keep-alive\n\n"),
+            "heartbeat first, during the idle window: {text:?}"
+        );
+        assert!(
+            text.ends_with("data: hello\n\n"),
+            "source event still delivered after heartbeats: {text:?}"
+        );
+        assert!(text.contains(": keep-alive\n\n"), "{text:?}");
+    }
+
+    /// (c) A positive interval emits the Anthropic ping event on an idle
+    /// stream and still delivers the source stream's event afterwards.
+    #[tokio::test]
+    async fn keepalive_anthropic_emits_ping_and_preserves_stream() {
+        let text = body_text(sse_response_anthropic_with_keepalive(
+            delayed_event(Duration::from_millis(60)),
+            0.01,
+        ))
+        .await;
+        assert!(
+            text.starts_with("event: ping\ndata: {\"type\": \"ping\"}\n\n"),
+            "ping first, during the idle window: {text:?}"
+        );
+        assert!(
+            text.ends_with("data: hello\n\n"),
+            "source event still delivered after pings: {text:?}"
         );
     }
 }

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/device_communicators/custom_all_reduce.py
+# Copyright (c) 2026-2027 Tsukinokan Studio for operator modifications.
+# https://tsukinokan-sglang.tsukinokan.com/
 
 import ctypes
 import logging
@@ -22,6 +24,7 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.utils import (
     get_bool_env_var,
     is_cuda,
@@ -73,22 +76,31 @@ class CustomAllreduce:
         self.disabled = True  # This can be modified in-place by context manager in piecewise cuda graph runner
         self.original_disabled = True  # To store the original state
         self.use_amd_deterministic_impl = _use_amd_deterministic_impl()
+        self._tsuki_p2p_ar = None
+        self._ptr = 0
+
+        if isinstance(device, int):
+            device = torch.device(f"cuda:{device}")
+        elif isinstance(device, str):
+            device = torch.device(device)
+        assert isinstance(device, torch.device)
+        self.device = device
+        self.group = group
+        self.rank = dist.get_rank(group=group)
+        self.world_size = dist.get_world_size(group=group)
+        self.max_size = max_size
+        self.full_nvlink = False
+
+        sm8x_p2p_enabled, sm8x_p2p_i8 = _tsuki_sm8x_p2p_flags()
+        if sm8x_p2p_enabled and _is_cuda and self.world_size in (2, 4):
+            if self._tsuki_init_sm8x_p2p_ar(group, device, use_i8=sm8x_p2p_i8):
+                return
 
         if not ops.IS_CUSTOM_AR_AVAILABLE:
             # disable because of missing custom allreduce library
             # e.g. in a non-cuda environment
             return
 
-        rank = dist.get_rank(group=group)
-        world_size = dist.get_world_size(group=group)
-
-        if isinstance(device, int):
-            device = torch.device(f"cuda:{device}")
-        elif isinstance(device, str):
-            device = torch.device(device)
-        # now `device` is a `torch.device` object
-        assert isinstance(device, torch.device)
-        self.device = device
         full_nvlink = can_use_custom_all_reduce_with_nvlink(
             group=group,
             device=device,
@@ -98,11 +110,9 @@ class CustomAllreduce:
         if full_nvlink is None:
             return  # fail to get nvlink status
 
-        self.group = group
-        self.max_size = max_size
-        self.rank = rank
-        self.world_size = world_size
         self.full_nvlink = full_nvlink
+        rank = self.rank
+        world_size = self.world_size
         # Only the ROCm path takes its IPC staging buffer from the caching
         # allocator; the CUDA path uses cudaMalloc and does not check it.
         expandable_segments = False
@@ -199,6 +209,202 @@ class CustomAllreduce:
         lib = CudaRTLibrary()
         lib.cudaFree(ctypes.c_void_p(pointers[rank]))
 
+    def _tsuki_consensus_active(self, group: ProcessGroup, local_ok: bool) -> bool:
+        try:
+            dev = (
+                self.device
+                if dist.get_backend(group) == "nccl"
+                else torch.device("cpu")
+            )
+            flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=dev)
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+            return int(flag.item()) == 1
+        except Exception as exc:
+            logger.warning("[AR] Tsuki SM8x P2P allreduce consensus failed: %s", exc)
+            return False
+
+    def _tsuki_probe_nvlink_matrix(
+        self, group: ProcessGroup, phys_ids: List[int]
+    ) -> List[List[bool]]:
+        n = len(phys_ids)
+        matrix = [[False] * n for _ in range(n)]
+        ranks = sorted(dist.get_process_group_ranks(group=group))
+        if self.rank == 0:
+            try:
+                import pynvml
+
+                pynvml.nvmlInit()
+                try:
+                    handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in phys_ids]
+                    for i in range(n):
+                        for j in range(i + 1, n):
+                            try:
+                                status = pynvml.nvmlDeviceGetP2PStatus(
+                                    handles[i],
+                                    handles[j],
+                                    pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+                                )
+                                ok = status == pynvml.NVML_P2P_STATUS_OK
+                            except pynvml.NVMLError:
+                                ok = False
+                            matrix[i][j] = ok
+                            matrix[j][i] = ok
+                finally:
+                    pynvml.nvmlShutdown()
+            except Exception as exc:
+                logger.warning(
+                    "[AR] SM8x P2P NVLink probe failed (%s); treating as PCIe-only.",
+                    exc,
+                )
+        slot = [matrix] if self.rank == 0 else [None]
+        dist.broadcast_object_list(slot, src=ranks[0], group=group, device="cpu")
+        return slot[0]
+
+    def _tsuki_init_sm8x_p2p_ar(
+        self, group: ProcessGroup, device: torch.device, *, use_i8: bool
+    ) -> bool:
+        """Initialize opt-in SM80/SM86 P2P AllReduce for TP=2 or non-full-NVLink TP=4."""
+        if not _is_cuda or self.use_amd_deterministic_impl or self.world_size not in (2, 4):
+            return False
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+        from sglang.srt.utils.cuda_vmm_utils import resolve_physical_device_index
+
+        same_node = all(in_the_same_node_as(group, source_rank=0))
+        if not self._tsuki_consensus_active(group, same_node):
+            return False
+        local_cap_ok = (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability(device) in ((8, 0), (8, 6))
+            and torch.cuda.device_count() >= self.world_size
+        )
+        if not self._tsuki_consensus_active(group, local_cap_ok):
+            return False
+
+        from .tsuki_sm8x_p2p_allreduce import _gather_group_objects
+
+        local_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        try:
+            phys_idx = int(resolve_physical_device_index(device))
+        except Exception as exc:
+            logger.warning("[AR] SM8x P2P physical GPU index probe failed: %s", exc)
+            phys_idx = -1
+        if not self._tsuki_consensus_active(group, phys_idx >= 0):
+            return False
+
+        gathered = _gather_group_objects(group, self.rank, (local_idx, phys_idx))
+        all_local_idx = [int(item[0]) for item in gathered]
+        all_phys_idx = [int(item[1]) for item in gathered]
+        nv_matrix = self._tsuki_probe_nvlink_matrix(group, all_phys_idx)
+        w = self.world_size
+        if all(
+            nv_matrix[i][j] and nv_matrix[j][i]
+            for i in range(w)
+            for j in range(w)
+            if i != j
+        ):
+            return False
+
+        if w == 2:
+            from .tsuki_sm8x_p2p_allreduce import (
+                TsukiSm8xP2pAllreduce,
+                warmup_tsuki_sm8x_p2p_allreduce,
+            )
+
+            if not self._tsuki_consensus_active(
+                group, warmup_tsuki_sm8x_p2p_allreduce(device)
+            ):
+                return False
+            peer_idx = all_local_idx[1 - self.rank]
+            local_p2p_ok = (
+                peer_idx != local_idx
+                and 0 <= peer_idx < torch.cuda.device_count()
+                and torch.cuda.can_device_access_peer(local_idx, peer_idx)
+            )
+            if not self._tsuki_consensus_active(group, local_p2p_ok):
+                return False
+            comm = None
+            init_ok = False
+            try:
+                comm = TsukiSm8xP2pAllreduce(group, device, use_i8=use_i8)
+                init_ok = True
+            except Exception as exc:
+                logger.warning("[AR] SM8x P2P TP=2 allreduce init failed: %s", exc)
+            if not self._tsuki_consensus_active(group, init_ok):
+                if comm is not None:
+                    comm.close()
+                return False
+        else:
+            from .tsuki_sm8x_p2p_allreduce_tp4 import (
+                TsukiSm8xP2pAllreduceTp4,
+                classify_tp4_topology,
+                warmup_tsuki_sm8x_p2p_allreduce_tp4,
+            )
+
+            if not self._tsuki_consensus_active(
+                group, warmup_tsuki_sm8x_p2p_allreduce_tp4(device)
+            ):
+                return False
+            dev_count = torch.cuda.device_count()
+            p2p_row = [
+                (
+                    i == self.rank
+                    or (
+                        all_local_idx[i] != local_idx
+                        and 0 <= all_local_idx[i] < dev_count
+                        and torch.cuda.can_device_access_peer(
+                            local_idx, all_local_idx[i]
+                        )
+                    )
+                )
+                for i in range(4)
+            ]
+            p2p_matrix = _gather_group_objects(group, self.rank, p2p_row)
+            mode, logical_order = classify_tp4_topology(nv_matrix, p2p_matrix)
+            if mode in ("full_nvlink", "unsupported") or logical_order is None:
+                log_info_on_rank0(
+                    logger,
+                    f"[AR] Skipping opt-in Tsuki SM8x P2P TP=4 allreduce "
+                    f"(classified mode={mode}); falling back.",
+                )
+                return False
+            comm = None
+            init_ok = False
+            try:
+                comm = TsukiSm8xP2pAllreduceTp4(
+                    group,
+                    device,
+                    mode=mode,
+                    logical_to_group_rank=logical_order,
+                    all_local_idx=all_local_idx,
+                    use_i8=use_i8,
+                )
+                init_ok = True
+            except Exception as exc:
+                logger.warning(
+                    "[AR] SM8x P2P TP=4 allreduce init failed (mode=%s): %s",
+                    mode,
+                    exc,
+                )
+            if not self._tsuki_consensus_active(group, init_ok):
+                if comm is not None:
+                    comm.close()
+                return False
+
+        self._tsuki_p2p_ar = comm
+        self.disabled = False
+        self.original_disabled = False
+        self._ptr = 0
+        self.enable_register_for_capturing = False
+        log_info_on_rank0(
+            logger,
+            f"[AR] Using opt-in Tsuki SM8x P2P allreduce (mode={comm.mode}, "
+            f"i8={use_i8}, ring={comm.max_bytes // 1024} KiB, "
+            f"max={comm.max_ar_bytes // (1024 * 1024)} MiB)",
+        )
+        return True
+
     @contextmanager
     def capture(self):
         """
@@ -211,7 +417,7 @@ class CustomAllreduce:
             yield
         finally:
             self._IS_CAPTURING = False
-            if not self.disabled:
+            if not self.disabled and self._ptr:
                 self.register_graph_buffers()
 
     def _get_ipc_meta(self, inp: torch.Tensor):
@@ -289,6 +495,11 @@ class CustomAllreduce:
             return False
         if not is_weak_contiguous(inp):
             return False
+        if self._tsuki_p2p_ar is not None:
+            is_capturing = torch.cuda.is_current_stream_capturing() or (
+                self._IS_CAPTURING and not is_in_tc_piecewise_cuda_graph()
+            )
+            return self._tsuki_p2p_ar.can_all_reduce(inp, is_capturing=is_capturing)
         # for 4 or more non NVLink-capable GPUs, custom allreduce provides
         # little performance improvement over NCCL.
         if not _is_hip:
@@ -363,6 +574,14 @@ class CustomAllreduce:
         # When custom allreduce is disabled, this will be None.
         if self.disabled or not self.should_custom_ar(input):
             return None
+        if self._tsuki_p2p_ar is not None:
+            if (
+                self._IS_CAPTURING
+                and not torch.cuda.is_current_stream_capturing()
+                and not is_in_tc_piecewise_cuda_graph()
+            ):
+                return torch.zeros_like(input)
+            return self._tsuki_p2p_ar.all_reduce(input)
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
                 return self._all_reduce_impl(
@@ -383,6 +602,9 @@ class CustomAllreduce:
             return self._all_reduce_impl(input, registered=False)
 
     def close(self):
+        if self._tsuki_p2p_ar is not None:
+            self._tsuki_p2p_ar.close()
+            self._tsuki_p2p_ar = None
         if not self.disabled and self._ptr:
             if ops is not None:
                 ops.dispose(self._ptr)
@@ -393,6 +615,16 @@ class CustomAllreduce:
 
     def __del__(self):
         self.close()
+
+
+def _tsuki_sm8x_p2p_flags() -> tuple[bool, bool]:
+    if not get_context().is_config_namespace_published("exec"):
+        return False, False
+    comm = get_exec().comm
+    return (
+        bool(comm.tsukinokan_sglang_sm8x_p2p_allreduce),
+        bool(comm.tsukinokan_sglang_sm8x_p2p_allreduce_i8),
+    )
 
 
 def dispatch_custom_allreduce(

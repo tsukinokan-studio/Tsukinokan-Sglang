@@ -45,6 +45,23 @@ _TAG_MASK = (1 << _TAG_BITS) - 1
 _VAL_MASK = (1 << _VAL_BITS) - 1
 
 
+def _load_rust_shm_classes():
+    # Modified by Tsukinokan Studio (2026): delegate SHM sync/payload ops to pure
+    # Rust atomics & GIL-free memcpy when the `mem_cache` extension is available.
+    try:
+        from sglang.srt.mem_cache.rust_tree_core.mem_cache import (
+            RustShmPayloadChannel,
+            RustShmTagExchange,
+        )
+
+        return RustShmTagExchange, RustShmPayloadChannel
+    except ImportError:
+        return None, None
+
+
+_RUST_SHM_TAG_EXCHANGE, _RUST_SHM_PAYLOAD_CHANNEL = _load_rust_shm_classes()
+
+
 class ShmTagExchange:
     def __init__(
         self,
@@ -61,7 +78,7 @@ class ShmTagExchange:
         self.width = width
         # One row per rank for allgather; publish_rows / read_rows may use any row count.
         self.rows = self.world if rows is None else rows
-        self.seq = 0
+        self._seq = 0
         self.timeout_s = float(
             os.environ.get("TORCH_DISTRIBUTED_DEFAULT_TIMEOUT", "1800")
         )
@@ -82,33 +99,61 @@ class ShmTagExchange:
                 "multiprocessing.resource_tracker.register", lambda *a, **k: None
             ):
                 self.shm = shared_memory.SharedMemory(name=recv[0])
-        self.table = (ctypes.c_int64 * (2 * self.rows * width)).from_buffer(
-            self.shm.buf
-        )
+        if _RUST_SHM_TAG_EXCHANGE is not None:
+            self._rust_exchange = _RUST_SHM_TAG_EXCHANGE(
+                self.shm.buf, self.rows, self.width, self.rank, self.timeout_s
+            )
+            self.table = None
+        else:
+            self._rust_exchange = None
+            self.table = (ctypes.c_int64 * (2 * self.rows * width)).from_buffer(
+                self.shm.buf
+            )
         dist.barrier(group=group)
+
+    @property
+    def seq(self) -> int:
+        if self._rust_exchange is not None:
+            return self._rust_exchange.seq
+        return self._seq
+
+    @seq.setter
+    def seq(self, value: int) -> None:
+        if self._rust_exchange is not None:
+            self._rust_exchange.seq = value
+        else:
+            self._seq = value
 
     def allgather(self, values: Sequence[int]) -> List[List[int]]:
         """Every rank passes the same number of values, each in [0, 2**40)."""
+        if self._rust_exchange is not None:
+            assert len(values) <= self.width and self.rows == self.world
+            return self._rust_exchange.allgather(list(values))
         n = len(values)
         assert n <= self.width and self.rows == self.world
-        self.seq += 1
-        tag = self.seq & _TAG_MASK
-        base = (self.seq & 1) * self.rows * self.width
+        self._seq += 1
+        tag = self._seq & _TAG_MASK
+        base = (self._seq & 1) * self.rows * self.width
         self._store(base + self.rank * self.width, values, tag)
         return self._wait_rows(base, n, tag)
 
     def publish_rows(self, table: Sequence[Sequence[int]]) -> None:
         """Single writer: stores every row of this call; the other ranks call read_rows."""
-        self.seq += 1
-        tag = self.seq & _TAG_MASK
-        base = (self.seq & 1) * self.rows * self.width
+        if self._rust_exchange is not None:
+            self._rust_exchange.publish_rows([list(row) for row in table])
+            return
+        self._seq += 1
+        tag = self._seq & _TAG_MASK
+        base = (self._seq & 1) * self.rows * self.width
         for r, row in enumerate(table):
             self._store(base + r * self.width, row, tag)
 
     def read_rows(self, n: int) -> List[List[int]]:
-        self.seq += 1
-        tag = self.seq & _TAG_MASK
-        return self._wait_rows((self.seq & 1) * self.rows * self.width, n, tag)
+        if self._rust_exchange is not None:
+            return self._rust_exchange.read_rows(n)
+        self._seq += 1
+        tag = self._seq & _TAG_MASK
+        return self._wait_rows((self._seq & 1) * self.rows * self.width, n, tag)
 
     def _store(self, start: int, values: Sequence[int], tag: int) -> None:
         tagged = tag << _VAL_BITS
@@ -142,7 +187,12 @@ class ShmTagExchange:
 
     def close(self):
         try:
-            del self.table
+            if self._rust_exchange is not None:
+                self._rust_exchange.close()
+                self._rust_exchange = None
+            if self.table is not None:
+                del self.table
+                self.table = None
             self.shm.close()
             if self._creator:
                 self.shm.unlink()
@@ -259,6 +309,137 @@ class HierTagExchange:
 
 
 _EXCHANGES: Dict[tuple, object] = {}
+_PAYLOAD_CHANNELS: Dict[tuple, Optional["ShmPayloadChannel"]] = {}
+_DEFAULT_SHM_PAYLOAD_SLOT_BYTES = 64 * 1024 * 1024
+
+
+# Modified by Tsukinokan Studio (2026): double-buffered POSIX shared-memory
+# payload channel paired with ShmTagExchange for zero-TCP single-node TP broadcasts.
+class ShmPayloadChannel:
+    __slots__ = ("group", "slot_bytes", "_creator", "shm", "_rust_channel")
+
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        kind: str,
+        slot_bytes: int = _DEFAULT_SHM_PAYLOAD_SLOT_BYTES,
+    ):
+        from sglang.srt.utils.stale_shm_cleanup import make_shm_name
+
+        if slot_bytes <= 0:
+            raise ValueError(f"slot_bytes must be positive, got {slot_bytes}")
+        self.group = group
+        self.slot_bytes = slot_bytes
+        rank = dist.get_rank(group)
+        ranks = dist.get_process_group_ranks(group)
+        self._creator = rank == 0
+        nbytes = 2 * slot_bytes
+        if self._creator:
+            self.shm = shared_memory.SharedMemory(
+                create=True, size=nbytes, name=make_shm_name(f"edgep{kind}")
+            )
+            dist.broadcast_object_list([self.shm.name], src=ranks[0], group=group)
+        else:
+            recv = [None]
+            dist.broadcast_object_list(recv, src=ranks[0], group=group)
+            with patch(
+                "multiprocessing.resource_tracker.register", lambda *a, **k: None
+            ):
+                self.shm = shared_memory.SharedMemory(name=recv[0])
+        self._rust_channel = (
+            _RUST_SHM_PAYLOAD_CHANNEL(self.shm.buf, self.slot_bytes)
+            if _RUST_SHM_PAYLOAD_CHANNEL is not None
+            else None
+        )
+        dist.barrier(group=group)
+
+    def can_fit(self, size: int) -> bool:
+        return 0 < size <= self.slot_bytes
+
+    def write_slot(self, seq: int, payload: bytes | bytearray | memoryview) -> None:
+        size = len(payload)
+        if not self.can_fit(size):
+            raise ValueError(
+                f"shm payload size {size} exceeds slot capacity {self.slot_bytes}"
+            )
+        if self._rust_channel is not None:
+            self._rust_channel.write_slot(seq, payload)
+            return
+        base = (seq & 1) * self.slot_bytes
+        self.shm.buf[base : base + size] = payload
+
+    def read_slot(self, seq: int, size: int) -> memoryview:
+        if not self.can_fit(size):
+            raise ValueError(
+                f"shm payload size {size} exceeds slot capacity {self.slot_bytes}"
+            )
+        if self._rust_channel is not None:
+            # Wrap in memoryview so callers calling `.release()` keep working unchanged.
+            return memoryview(self._rust_channel.read_slot(seq, size))
+        base = (seq & 1) * self.slot_bytes
+        return memoryview(self.shm.buf)[base : base + size]
+
+    def close(self) -> None:
+        try:
+            if self._rust_channel is not None:
+                self._rust_channel.close()
+                self._rust_channel = None
+            self.shm.close()
+            if self._creator:
+                self.shm.unlink()
+        except Exception:
+            pass
+
+
+def get_shm_payload_channel(
+    group: Optional[dist.ProcessGroup],
+    kind: str,
+    *,
+    slot_bytes: int = _DEFAULT_SHM_PAYLOAD_SLOT_BYTES,
+) -> Optional[ShmPayloadChannel]:
+    """Collective on first call per (group, kind): single-node groups only."""
+    if group is None:
+        return None
+    key = (id(group), kind, slot_bytes)
+    if key not in _PAYLOAD_CHANNELS:
+        if get_device().sleep_on_idle or dist.get_world_size(group) <= 1:
+            _PAYLOAD_CHANNELS[key] = None
+        else:
+            from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+            if all(in_the_same_node_as(group, source_rank=0)):
+                # Default Docker /dev/shm is 64 MiB; guard collectively so all
+                # ranks agree before allocating the 2 * slot_bytes buffer.
+                ranks = dist.get_process_group_ranks(group)
+                need = 2 * slot_bytes + 16 * 1024 * 1024
+                can_alloc = [False]
+                if dist.get_rank(group) == 0:
+                    try:
+                        st = os.statvfs("/dev/shm")
+                        can_alloc[0] = (st.f_bavail * st.f_frsize) >= need
+                    except OSError:
+                        can_alloc[0] = False
+                dist.broadcast_object_list(can_alloc, src=ranks[0], group=group)
+                if can_alloc[0]:
+                    _PAYLOAD_CHANNELS[key] = ShmPayloadChannel(group, kind, slot_bytes)
+                    logger.info(
+                        "Shared-memory payload channel '%s' enabled (%d MiB/slot) "
+                        "for a %d-rank group",
+                        kind,
+                        slot_bytes // (1024 * 1024),
+                        dist.get_world_size(group),
+                    )
+                else:
+                    logger.warning(
+                        "Skipping SHM payload channel '%s': /dev/shm lacks "
+                        "%d MiB free (pass --shm-size or --ipc=host to enable)",
+                        kind,
+                        need // (1024 * 1024),
+                    )
+                    _PAYLOAD_CHANNELS[key] = None
+            else:
+                _PAYLOAD_CHANNELS[key] = None
+    return _PAYLOAD_CHANNELS[key]
 
 
 def get_shm_exchange(
@@ -266,6 +447,8 @@ def get_shm_exchange(
     kind: str,
     multihost: bool = False,
     width: int = 8,
+    *,
+    force_enable: bool = False,
 ):
     """Collective on first call per (group, kind): every rank of the group must call it
     at the same point. Returns None (stock path) when disabled, under --sleep-on-idle,
@@ -273,9 +456,9 @@ def get_shm_exchange(
     if group is None:
         return None
     key = (id(group), kind)
-    if key not in _EXCHANGES:
+    if key not in _EXCHANGES or (force_enable and _EXCHANGES[key] is None):
         if (
-            not envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.get()
+            not (force_enable or envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.get())
             # an idle rank 0 sleeps in its poller; the waiting ranks would spin meanwhile
             or get_device().sleep_on_idle
             or dist.get_world_size(group) <= 1
