@@ -38,6 +38,8 @@ COPY NOTICE /sgl-workspace/sglang/NOTICE
 COPY README.md /sgl-workspace/sglang/README.md
 COPY python/pyproject.toml python/setup.py /sgl-workspace/sglang/python/
 COPY python/sglang/srt/rust_extensions/torch_build.py /sgl-workspace/sglang/python/sglang/srt/rust_extensions/torch_build.py
+COPY python/sglang/srt/multimodal/media_networks.json /sgl-workspace/sglang/python/sglang/srt/multimodal/media_networks.json
+COPY python/sglang/srt/utils/auth_levels.json /sgl-workspace/sglang/python/sglang/srt/utils/auth_levels.json
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
@@ -80,34 +82,37 @@ RUN set -eux; \
 # Align flashinfer and optional foundry-core BEFORE COPY python/ so Python-only
 # edits never invalidate heavy FlashInfer layers; skip installs when versions
 # already match FLASHINFER_VERSION to avoid duplicate overlay layers.
-RUN --mount=type=cache,target=/root/.cache/uv \
-    set -eux; \
-    MISSING_FI="$(python3 - <<'PY'
+RUN --mount=type=cache,target=/root/.cache/uv python3 - <<'PY'
 import os
+import re
+import subprocess
 from importlib.metadata import PackageNotFoundError, distributions, version
 
 ver = os.environ["FLASHINFER_VERSION"]
 
+
 def ok(v: str) -> bool:
     return v == ver or v.startswith(ver + "+")
 
-def check(pkg: str, spec: str, out: list[str]) -> None:
+
+def run(cmd: list[str]) -> None:
+    print("+", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True)
+
+
+def missing_spec(pkg: str, spec: str) -> list[str]:
     try:
         cur = version(pkg)
     except PackageNotFoundError:
-        out.append(spec)
-        return
-    if not ok(cur):
-        out.append(spec)
+        return [spec]
+    return [] if ok(cur) else [spec]
 
-py_pkgs: list[str] = []
-cubin_pkgs: list[str] = []
+
+py_pkgs = missing_spec("flashinfer-python", f"flashinfer-python[cu13]=={ver}")
+cubin_pkgs = missing_spec("flashinfer-cubin", f"flashinfer-cubin=={ver}")
+
 jit_pkgs: list[str] = []
-
-check("flashinfer-python", f"flashinfer-python[cu13]=={ver}", py_pkgs)
-check("flashinfer-cubin", f"flashinfer-cubin=={ver}", cubin_pkgs)
-
-seen_jit = set()
+seen_jit: set[str] = set()
 for dist in distributions():
     raw_name = dist.metadata["Name"] or ""
     name = raw_name.lower().replace("_", "-")
@@ -118,29 +123,31 @@ for dist in distributions():
         if not ok(dist.version):
             jit_pkgs.append(f"{name}=={ver}")
 
-print(f"PY={' '.join(py_pkgs)}")
-print(f"CUBIN={' '.join(cubin_pkgs)}")
-print(f"JIT={' '.join(sorted(jit_pkgs))}")
+if py_pkgs:
+    run(["uv", "pip", "install", "--no-deps", *py_pkgs])
+if cubin_pkgs:
+    run([
+        "uv", "pip", "install", "--no-deps", *cubin_pkgs,
+        "--index-url", "https://flashinfer.ai/whl",
+    ])
+if jit_pkgs:
+    run([
+        "uv", "pip", "install", "--no-deps", *sorted(jit_pkgs),
+        "--index-url", "https://flashinfer.ai/whl/cu134",
+    ])
+if not (py_pkgs or cubin_pkgs or jit_pkgs):
+    print(f"flashinfer packages already aligned to {ver}; skipping install")
+
+# foundry-core is an optional dependency; only re-pin when installed and out of range.
+try:
+    fc_ver = version("foundry-core")
+except PackageNotFoundError:
+    fc_ver = None
+if fc_ver is not None:
+    m = re.match(r"^(\d+)\.(\d+)", fc_ver)
+    if m is None or not ((0, 1) <= (int(m.group(1)), int(m.group(2))) < (0, 2)):
+        run(["uv", "pip", "install", "--no-deps", "foundry-core>=0.1,<0.2"])
 PY
-)"; \
-    PY_PKGS="$(printf '%s\n' "${MISSING_FI}" | sed -n 's/^PY=//p')"; \
-    CUBIN_PKGS="$(printf '%s\n' "${MISSING_FI}" | sed -n 's/^CUBIN=//p')"; \
-    JIT_PKGS="$(printf '%s\n' "${MISSING_FI}" | sed -n 's/^JIT=//p')"; \
-    if [ -n "${PY_PKGS}" ]; then \
-        uv pip install --no-deps ${PY_PKGS}; \
-    fi; \
-    if [ -n "${CUBIN_PKGS}" ]; then \
-        uv pip install --no-deps ${CUBIN_PKGS} --index-url https://flashinfer.ai/whl; \
-    fi; \
-    if [ -n "${JIT_PKGS}" ]; then \
-        uv pip install --no-deps ${JIT_PKGS} --index-url https://flashinfer.ai/whl/cu134; \
-    fi; \
-    # foundry-core is an optional dependency; only re-pin when installed and out of range.
-    if uv pip show foundry-core >/dev/null 2>&1; then \
-        if ! python3 -c 'from importlib.metadata import version; v = version("foundry-core").split("+", 1)[0]; p = [int(x) for x in v.split(".")[:2]]; raise SystemExit(0 if (0, 1) <= tuple(p) < (0, 2) else 1)'; then \
-            uv pip install --no-deps "foundry-core>=0.1,<0.2"; \
-        fi; \
-    fi
 
 # Copy the full python/ tree after the cached Rust and FlashInfer layers.
 COPY python/ /sgl-workspace/sglang/python/
