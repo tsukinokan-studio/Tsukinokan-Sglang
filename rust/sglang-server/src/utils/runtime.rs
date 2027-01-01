@@ -432,7 +432,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     let workers = resolve_worker_counts(
         &cfg.server_args,
         cfg.rust_server_args.http_api_worker_num,
-        cpus.as_ref().map(rustix::thread::CpuSet::count),
+        cpus.as_ref().map(|set| set.count() as usize),
         detect_effective_cpus(),
     );
     if cfg.server_args.tsukinokan_sglang_rust_server_auto_workers
