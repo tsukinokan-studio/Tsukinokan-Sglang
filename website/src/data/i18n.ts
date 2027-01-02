@@ -21,6 +21,7 @@ export const LANGUAGES: { code: Lang; label: string }[] = [
 
 export interface UIStrings {
   navHome: string;
+  navLauncher: string;
   navDoc: string;
   navBlog: string;
   heroTitle: string;
@@ -32,8 +33,11 @@ export interface UIStrings {
   step3Title: string;
   step3Desc: string;
   viewDocs: string;
+  openCalculator: string;
+  branchLabel: string;
   pkgLabel: string;
   cudaLabel: string;
+  dockerRecommended: string;
   prefillGraphLabel: string;
   prefillGraphAuto: string;
   prefillGraphOff: string;
@@ -50,7 +54,13 @@ export interface UIStrings {
   feat2Desc: string;
   feat3Title: string;
   feat3Desc: string;
+  feat4Title: string;
+  feat4Desc: string;
   docToc: string;
+  docsSearchPlaceholder: string;
+  calcTitle: string;
+  calcSubtitle: string;
+  calcReset: string;
   blogTitle: string;
   blogSub: string;
   launchCmd: string;
@@ -71,23 +81,27 @@ export interface UIStrings {
 export const UI_STRINGS: Record<Lang, UIStrings> = {
   en: {
     navHome: "Home",
+    navLauncher: "Launcher",
     navDoc: "Docs",
     navBlog: "Blog",
-    heroTitle: "Start an SM80+ / SM86 inference server in seconds",
+    heroTitle: "Launch SGLang on SM80+ / SM86 / SM70 in seconds",
     heroSubtitle:
-      "Choose an installation method and CUDA version to generate a Rust HTTP frontend (SGLANG_RUST_SERVER=1) command for Ampere SM80/SM86 and newer GPUs (SM70 via v100).",
-    step1Title: "Pull the GHCR image or clone the repository",
+      "Docker-first GHCR images synced with real CUDA stacks: dev / sm86-slim / main run CUDA 13.4.1 (cu134), and v100 runs CUDA 12.8.1 JIT + PyTorch cu126.",
+    step1Title: "Pull the matching GHCR image (recommended)",
     step1Desc:
-      "Includes the Rust HTTP frontend, pure Rust tsuki_l3 L3 engine, and SM80/SM86 operator fallbacks.",
-    step2Title: "Launch with SGLANG_RUST_SERVER=1",
+      "Ships prebuilt Rust HTTP frontend, pure Rust tsuki_l3 (dev/sm86-slim), and SM80/SM86 or SM70 optimizations.",
+    step2Title: "Configure topology & opt-in flags",
     step2Desc:
-      "Runs the Rust HTTP server on port 19080 with opt-in --Tsukinokan-Sglang-* flags (all default to upstream behavior).",
+      "Use the interactive Launch Calculator for GPU, NVLink/PCIe topology, TP/EP/DP, and --Tsukinokan-Sglang-* toggles.",
     step3Title: "Connect to the OpenAI / Anthropic compatible API",
     step3Desc:
-      "Listens on port 19080 with optional SSE keepalive heartbeats, tool calling, and reasoning parsers.",
-    viewDocs: "View Documentation",
-    pkgLabel: "Package",
-    cudaLabel: "CUDA Version",
+      "Listens on port 19080 with streaming SSE keepalive, tool calling, and reasoning parsers.",
+    viewDocs: "Browse Docs",
+    openCalculator: "Open Launch Calculator",
+    branchLabel: "Branch",
+    pkgLabel: "Install",
+    cudaLabel: "CUDA Stack",
+    dockerRecommended: "Recommended",
     prefillGraphLabel: "Prefill Graph",
     prefillGraphAuto: "Auto (VRAM)",
     prefillGraphOff: "Off",
@@ -96,22 +110,30 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     runCmd: "Run command",
     copy: "Copy",
     copied: "Copied",
-    featuresTitle: "Rust HTTP frontend, tsuki_l3 & SM80/SM86 kernels",
+    featuresTitle: "Navigate the Tsukinokan-Sglang stack",
     featuresSub:
-      "Opt-in --Tsukinokan-Sglang-* controls with upstream defaults, built for < SM89 and multi-core CPU stability",
-    feat1Title: "Rust HTTP Frontend (SGLANG_RUST_SERVER=1)",
+      "Everything synced with dev / sm86-slim / v100 / main — opt-in flags keep upstream behavior by default",
+    feat1Title: "Launch Command Calculator",
     feat1Desc:
-      "Streams immediately without blocking on first_chunk; unlocks SSE keepalive, web-tool filtering, and cgroup auto-worker sizing.",
-    feat2Title: "Universal SM80/SM86 & QSA Kernels",
+      "Pick GPU, branch image, PCIe / 2x2 NVLink topology, TP/EP/DP, and toggle custom flags with live validation.",
+    feat2Title: "Quick Start & Image Matrix",
     feat2Desc:
-      "Shared FP8 E4M3FN bitwise codec, Marlin MXFP4 SM80+, DSA/GDP < SM90 fallbacks, and fused Split-KV QSA (0.047–0.056 ms/layer).",
-    feat3Title: "Pure Rust tsuki_l3 L3 Engine",
+      "Compare :dev, :sm86-slim, :v100, and :latest Dockerfiles, CUDA/PyTorch stacks, cache mounts, and Rust defaults.",
+    feat3Title: "Complete Custom CLI Reference",
     feat3Desc:
-      "Hard max_gb byte quota, pre-allocated segments, O_DIRECT pread/pwrite, S3-FIFO eviction, BLAKE3 checks, and atomic index.snap.",
+      "Search and copy all 18 dev flags plus v100-py-compat, with Rust-only badges and default-behavior diffs.",
+    feat4Title: "Model Deployment Guides",
+    feat4Desc:
+      "Dedicated recipes for Mistral 5 / DSA, Qwen4-35B-A3B, Gemma 4, Muse Glimmer, and Tesla V100 (SM70).",
     docToc: "Documentation",
+    docsSearchPlaceholder: "Search docs, flags, models...",
+    calcTitle: "Launch Command Calculator",
+    calcSubtitle:
+      "Select your GPU, branch image, interconnect topology, parallelism, and optional --Tsukinokan-Sglang-* flags to generate Docker Run, Python CLI, or Compose configs with live safety checks.",
+    calcReset: "Reset",
     blogTitle: "Blog",
     blogSub:
-      "Release notes for model weights, SM80/SM86 runtime optimizations, Rust frontend parity, and reproducible benchmarks.",
+      "Release notes for branch images, SM80/SM86 kernels, Rust frontend parity, and model deployment recipes.",
     launchCmd: "Launch command",
     adLabel: "ADVERTISEMENT",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
@@ -128,22 +150,27 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
   },
   "zh-CN": {
     navHome: "首页",
+    navLauncher: "启动计算器",
     navDoc: "文档",
     navBlog: "博客",
-    heroTitle: "数秒内启动 SM80+ / SM86 推理服务",
+    heroTitle: "数秒内启动 SM80+ / SM86 / SM70 推理服务",
     heroSubtitle:
-      "选择安装方式与 CUDA 版本，一键生成基于 Rust HTTP 入口（SGLANG_RUST_SERVER=1）的启动命令；dev 面向 SM80+，SM70 请用 v100。",
-    step1Title: "拉取 GHCR 镜像或克隆仓库",
-    step1Desc: "内置 Rust HTTP 入口、纯 Rust tsuki_l3 引擎与 SM80/SM86 通用算子回退。",
-    step2Title: "启用 SGLANG_RUST_SERVER=1 启动",
+      "默认推荐使用 GHCR Docker 镜像：dev / sm86-slim / main 统一为 CUDA 13.4.1 (cu134)，v100 (SM70) 为 CUDA 12.8.1 JIT + PyTorch cu126。",
+    step1Title: "拉取对应分支的 GHCR 镜像（推荐）",
+    step1Desc:
+      "内置预编译 Rust HTTP 入口、纯 Rust tsuki_l3（dev/sm86-slim）及 SM80/SM86 或 SM70 优化。",
+    step2Title: "按显卡与拓扑可视化生成命令",
     step2Desc:
-      "通过 Rust HTTP 前端监听 19080 端口，所有 --Tsukinokan-Sglang-* 开关默认保持上游行为。",
+      "前往启动计算器选择显卡、PCIe / 跨 NUMA / 2×2 NVLink、并行度与全部 --Tsukinokan-Sglang-* 开关。",
     step3Title: "接入 OpenAI / Anthropic 兼容 API",
     step3Desc:
       "默认监听 19080 端口，支持可选 SSE 心跳保活、工具调用与推理标签解析。",
-    viewDocs: "查看完整文档",
+    viewDocs: "浏览分类文档",
+    openCalculator: "打开启动计算器",
+    branchLabel: "分支镜像",
     pkgLabel: "安装方式",
-    cudaLabel: "CUDA 版本",
+    cudaLabel: "CUDA 栈",
+    dockerRecommended: "推荐",
     prefillGraphLabel: "Prefill 图捕获",
     prefillGraphAuto: "自动 (按显存)",
     prefillGraphOff: "关闭",
@@ -152,22 +179,30 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     runCmd: "运行命令",
     copy: "复制",
     copied: "已复制",
-    featuresTitle: "Rust HTTP 入口、tsuki_l3 与 SM80/SM86 算子",
+    featuresTitle: "快速直达核心入口",
     featuresSub:
-      "全部 --Tsukinokan-Sglang-* 开关默认保持上游行为，按需开启多核 Rust 与显存优化",
-    feat1Title: "Rust HTTP 入口（SGLANG_RUST_SERVER=1）",
+      "全面对齐 dev / sm86-slim / v100 / main 实际代码，全部自定义开关默认保持上游行为",
+    feat1Title: "交互式启动命令计算器",
     feat1Desc:
-      "直出 SSE 流不阻塞首包，解锁 SSE 心跳保活、web_search 忽略与 cgroup 多核自动线程池（仅 Rust 入口可用）。",
-    feat2Title: "SM80/SM86 通用算子与 QSA 内核",
+      "自由选择显卡、镜像、PCIe / 2×2 NVLink 拓扑、TP/EP/DP 与可选参数，实时校验并输出 Docker / CLI / Compose。",
+    feat2Title: "快速安装与镜像矩阵",
     feat2Desc:
-      "共享 FP8 E4M3FN 软件编解码、Marlin MXFP4 SM80+、DSA/GDP < SM90 回退及融合 Split-KV QSA（0.047–0.056 ms/层）。",
-    feat3Title: "纯 Rust tsuki_l3 存储引擎",
+      "对比 :dev、:sm86-slim、:v100 与 :latest 的 Dockerfile、CUDA/PyTorch 版本、缓存挂载及 Rust 默认值。",
+    feat3Title: "全部自定义指令大全",
     feat3Desc:
-      "目录级硬配额 max_gb、预分配 Segment、O_DIRECT pread/pwrite、S3-FIFO 原地淘汰、BLAKE3 校验与原子 index.snap。",
-    docToc: "文档目录",
+      "可检索筛选 18 个 dev 参数与 v100 专用参数，标注仅 Rust 入口与默认行为改动。",
+    feat4Title: "模型部署指南案例",
+    feat4Desc:
+      "独立分类汇总 Mistral 5 / DSA、Qwen4-35B-A3B、Gemma 4、Muse Glimmer 与 V100 (SM70) 指南。",
+    docToc: "文档导航",
+    docsSearchPlaceholder: "搜索文档、参数或模型...",
+    calcTitle: "启动命令计算器",
+    calcSubtitle:
+      "可视化选择显卡、分支镜像、互联拓扑（单卡 / PCIe / 跨 NUMA / 2×2 NVLink / 全互联）、并行度与 --Tsukinokan-Sglang-* 参数，实时生成 Docker Run、Python CLI 与 Compose。",
+    calcReset: "重置",
     blogTitle: "博客",
     blogSub:
-      "模型权重、SM80/SM86 运行时优化、Rust 入口同步与可复现基准的发布说明。",
+      "分支镜像、SM80/SM86 算子、Rust 前端同步与模型部署实践的更新说明。",
     launchCmd: "启动命令",
     adLabel: "AD · 广告",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
@@ -184,22 +219,27 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
   },
   "zh-TW": {
     navHome: "首頁",
+    navLauncher: "啟動計算器",
     navDoc: "文件",
     navBlog: "部落格",
-    heroTitle: "數秒內啟動 SM80+ / SM86 推論服務",
+    heroTitle: "數秒內啟動 SM80+ / SM86 / SM70 推論服務",
     heroSubtitle:
-      "選擇安裝方式與 CUDA 版本，一鍵產生基於 Rust HTTP 入口（SGLANG_RUST_SERVER=1）的啟動指令；dev 面向 SM80+，SM70 請用 v100。",
-    step1Title: "拉取 GHCR 映像或複製儲存庫",
-    step1Desc: "內建 Rust HTTP 入口、純 Rust tsuki_l3 引擎與 SM80/SM86 通用算子回退。",
-    step2Title: "啟用 SGLANG_RUST_SERVER=1 啟動",
+      "預設推薦使用 GHCR Docker 映像：dev / sm86-slim / main 統一為 CUDA 13.4.1 (cu134)，v100 (SM70) 為 CUDA 12.8.1 JIT + PyTorch cu126。",
+    step1Title: "拉取對應分支的 GHCR 映像（推薦）",
+    step1Desc:
+      "內建預編譯 Rust HTTP 入口、純 Rust tsuki_l3（dev/sm86-slim）及 SM80/SM86 或 SM70 最佳化。",
+    step2Title: "依顯卡與拓撲視覺化產生指令",
     step2Desc:
-      "透過 Rust HTTP 前端監聽 19080 埠，所有 --Tsukinokan-Sglang-* 開關預設保持上游行為。",
+      "前往啟動計算器選擇顯卡、PCIe / 跨 NUMA / 2×2 NVLink、並行度與全部 --Tsukinokan-Sglang-* 開關。",
     step3Title: "連接 OpenAI / Anthropic 相容 API",
     step3Desc:
       "預設監聽 19080 埠，支援選用 SSE 心跳保活、工具呼叫與推理標籤解析。",
-    viewDocs: "查看完整文件",
+    viewDocs: "瀏覽分類文件",
+    openCalculator: "開啟啟動計算器",
+    branchLabel: "分支映像",
     pkgLabel: "安裝方式",
-    cudaLabel: "CUDA 版本",
+    cudaLabel: "CUDA 堆疊",
+    dockerRecommended: "推薦",
     prefillGraphLabel: "Prefill 圖擷取",
     prefillGraphAuto: "自動 (依顯存)",
     prefillGraphOff: "關閉",
@@ -208,22 +248,30 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     runCmd: "執行指令",
     copy: "複製",
     copied: "已複製",
-    featuresTitle: "Rust HTTP 入口、tsuki_l3 與 SM80/SM86 算子",
+    featuresTitle: "快速直達核心入口",
     featuresSub:
-      "全部 --Tsukinokan-Sglang-* 開關預設保持上游行為，依需求開啟多核 Rust 與顯存最佳化",
-    feat1Title: "Rust HTTP 入口（SGLANG_RUST_SERVER=1）",
+      "全面對齊 dev / sm86-slim / v100 / main 實際程式碼，全部自訂開關預設保持上游行為",
+    feat1Title: "互動式啟動指令計算器",
     feat1Desc:
-      "直出 SSE 串流不阻塞首包，解鎖 SSE 心跳保活、web_search 忽略與 cgroup 多核自動執行緒池（僅 Rust 入口可用）。",
-    feat2Title: "SM80/SM86 通用算子與 QSA 核心",
+      "自由選擇顯卡、映像、PCIe / 2×2 NVLink 拓撲、TP/EP/DP 與選用參數，即時校驗並輸出 Docker / CLI / Compose。",
+    feat2Title: "快速安裝與映像矩陣",
     feat2Desc:
-      "共用 FP8 E4M3FN 軟體編解碼、Marlin MXFP4 SM80+、DSA/GDP < SM90 回退及融合 Split-KV QSA（0.047–0.056 ms/層）。",
-    feat3Title: "純 Rust tsuki_l3 儲存引擎",
+      "對比 :dev、:sm86-slim、:v100 與 :latest 的 Dockerfile、CUDA/PyTorch 版本與快取掛載。",
+    feat3Title: "全部自訂指令大全",
     feat3Desc:
-      "目錄級硬配額 max_gb、預配置 Segment、O_DIRECT pread/pwrite、S3-FIFO 原地淘汰、BLAKE3 校驗與原子 index.snap。",
-    docToc: "文件目錄",
+      "可檢索篩選 18 個 dev 參數與 v100 專用參數，標註僅 Rust 入口與預設行為改動。",
+    feat4Title: "模型部署指南案例",
+    feat4Desc:
+      "獨立分類彙整 Mistral 5 / DSA、Qwen4-35B-A3B、Gemma 4、Muse Glimmer 與 V100 (SM70) 指南。",
+    docToc: "文件導覽",
+    docsSearchPlaceholder: "搜尋文件、參數或模型...",
+    calcTitle: "啟動指令計算器",
+    calcSubtitle:
+      "視覺化選擇顯卡、分支映像、互連拓撲、並行度與 --Tsukinokan-Sglang-* 參數，即時產生 Docker Run、Python CLI 與 Compose。",
+    calcReset: "重設",
     blogTitle: "部落格",
     blogSub:
-      "模型權重、SM80/SM86 執行階段最佳化、Rust 入口同步與可重現基準的發布說明。",
+      "分支映像、SM80/SM86 算子、Rust 前端同步與模型部署實踐的更新說明。",
     launchCmd: "啟動指令",
     adLabel: "AD · 廣告",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
@@ -240,23 +288,27 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
   },
   ja: {
     navHome: "ホーム",
+    navLauncher: "起動計算機",
     navDoc: "ドキュメント",
     navBlog: "ブログ",
-    heroTitle: "数秒で SM80+ / SM86 推論サーバーを起動",
+    heroTitle: "SM80+ / SM86 / SM70 推論サーバーを数秒で起動",
     heroSubtitle:
-      "インストール方法と CUDA バージョンを選択し、Rust HTTP フロントエンド（SGLANG_RUST_SERVER=1）向けの起動コマンドを生成します（SM70 は v100）。",
-    step1Title: "GHCR イメージを取得、またはリポジトリをクローン",
+      "GHCR Docker イメージ推奨：dev / sm86-slim / main は CUDA 13.4.1 (cu134)、v100 (SM70) は CUDA 12.8.1 JIT + PyTorch cu126。",
+    step1Title: "対応ブランチの GHCR イメージを取得（推奨）",
     step1Desc:
-      "Rust HTTP 入口、純 Rust 製 tsuki_l3 エンジン、SM80/SM86 汎用カーネルフォールバックを同梱。",
-    step2Title: "SGLANG_RUST_SERVER=1 で起動",
+      "Rust HTTP 入口、純 Rust tsuki_l3（dev/sm86-slim）、SM80/SM86 または SM70 最適化を同梱。",
+    step2Title: "GPU・トポロジー別に起動コマンドを生成",
     step2Desc:
-      "Rust HTTP サーバーをポート 19080 で起動します。全 --Tsukinokan-Sglang-* オプションは既定で上流動作です。",
+      "起動計算機で PCIe / NUMA またぎ / 2×2 NVLink や --Tsukinokan-Sglang-* を視覚的に設定できます。",
     step3Title: "OpenAI / Anthropic 互換 API に接続",
     step3Desc:
-      "既定ポート 19080 で SSE キープアライブ、ツール呼び出し、推論パーサーをサポートします。",
+      "ポート 19080 で SSE キープアライブ、ツール呼び出し、推論パーサーに対応します。",
     viewDocs: "ドキュメントを見る",
-    pkgLabel: "インストール方法",
-    cudaLabel: "CUDA バージョン",
+    openCalculator: "起動計算機を開く",
+    branchLabel: "ブランチ",
+    pkgLabel: "インストール",
+    cudaLabel: "CUDA 構成",
+    dockerRecommended: "推奨",
     prefillGraphLabel: "Prefill グラフ",
     prefillGraphAuto: "自動 (VRAM別)",
     prefillGraphOff: "オフ",
@@ -265,22 +317,30 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     runCmd: "実行コマンド",
     copy: "コピー",
     copied: "コピーしました",
-    featuresTitle: "Rust HTTP 入口・tsuki_l3・SM80/SM86 カーネル",
+    featuresTitle: "主要コンテンツへすぐ移動",
     featuresSub:
-      "すべての --Tsukinokan-Sglang-* フラグは既定で上流互換のオプトイン設計",
-    feat1Title: "Rust HTTP 入口 (SGLANG_RUST_SERVER=1)",
+      "dev / sm86-slim / v100 / main の実コードと完全同期。独自フラグは既定でオフ",
+    feat1Title: "起動コマンド計算機",
     feat1Desc:
-      "first_chunk 待ちなしで SSE を返し、キープアライブ・web_search 無視・cgroup 自動ワーカーに対応。",
-    feat2Title: "SM80/SM86 汎用演算 & QSA",
+      "GPU・トポロジー・並列度・独自フラグを選び、Docker / CLI / Compose を即時生成します。",
+    feat2Title: "クイックスタート & イメージ表",
     feat2Desc:
-      "共通 FP8 E4M3FN ビットデコード、Marlin MXFP4 SM80+、DSA/GDP フォールバック、融合 Split-KV QSA。",
-    feat3Title: "純 Rust tsuki_l3 L3 エンジン",
+      ":dev、:sm86-slim、:v100、:latest の CUDA / PyTorch 構成とキャッシュ先を比較。",
+    feat3Title: "カスタム CLI リファレンス",
     feat3Desc:
-      "max_gb ハード容量制限、O_DIRECT pread/pwrite、S3-FIFO 置換、BLAKE3 検証、原子 index.snap。",
+      "全 18 個の dev フラグと v100 専用フラグを検索・個別コピー可能。",
+    feat4Title: "モデル別デプロイガイド",
+    feat4Desc:
+      "Mistral 5 / DSA、Qwen4-35B-A3B、Gemma 4、Muse Glimmer、V100 (SM70) をカテゴリ整理。",
     docToc: "ドキュメント目次",
+    docsSearchPlaceholder: "文書・フラグ・モデルを検索...",
+    calcTitle: "起動コマンド計算機",
+    calcSubtitle:
+      "GPU・イメージ・インターコネクト・並列度・--Tsukinokan-Sglang-* を選び、検証済みコマンドを生成します。",
+    calcReset: "リセット",
     blogTitle: "ブログ",
     blogSub:
-      "モデル重み、SM80/SM86 最適化、Rust 入口同期と再現可能なベンチマークのリリースノート。",
+      "イメージ更新、SM80/SM86 最適化、Rust フロントエンド、モデルガイドのリリースノート。",
     launchCmd: "起動コマンド",
     adLabel: "広告",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
@@ -297,23 +357,27 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
   },
   "pt-BR": {
     navHome: "Início",
-    navDoc: "Documentação",
+    navLauncher: "Calculadora",
+    navDoc: "Docs",
     navBlog: "Blog",
-    heroTitle: "Inicie um servidor SM80+ / SM86 em segundos",
+    heroTitle: "Inicie SGLang em SM80+ / SM86 / SM70 em segundos",
     heroSubtitle:
-      "Gere um comando com frontend HTTP em Rust (SGLANG_RUST_SERVER=1) para GPUs Ampere SM80/SM86+ (SM70 via v100).",
-    step1Title: "Baixe a imagem GHCR ou clone o repositório",
+      "Imagens GHCR Docker recomendadas: dev / sm86-slim / main usam CUDA 13.4.1 (cu134) e v100 usa CUDA 12.8.1 JIT + PyTorch cu126.",
+    step1Title: "Baixe a imagem GHCR correspondente (recomendado)",
     step1Desc:
-      "Inclui frontend HTTP Rust, motor tsuki_l3 em Rust puro e fallbacks SM80/SM86.",
-    step2Title: "Inicie com SGLANG_RUST_SERVER=1",
+      "Inclui frontend Rust, tsuki_l3 (dev/sm86-slim) e otimizações SM80/SM86 ou SM70.",
+    step2Title: "Configure topologia e flags opcionais",
     step2Desc:
-      "Executa o servidor Rust na porta 19080; todas as flags --Tsukinokan-Sglang-* mantêm o padrão upstream.",
+      "Use a Calculadora de Inicialização para GPU, PCIe / 2x2 NVLink, TP/EP/DP e flags --Tsukinokan-Sglang-*.",
     step3Title: "Conecte-se à API OpenAI / Anthropic",
     step3Desc:
       "Escuta na porta 19080 com heartbeat SSE opcional, tool calling e parsers de raciocínio.",
     viewDocs: "Ver documentação",
+    openCalculator: "Abrir Calculadora",
+    branchLabel: "Branch",
     pkgLabel: "Instalação",
-    cudaLabel: "Versão do CUDA",
+    cudaLabel: "CUDA",
+    dockerRecommended: "Recomendado",
     prefillGraphLabel: "Gráfico de Prefill",
     prefillGraphAuto: "Auto (VRAM)",
     prefillGraphOff: "Desativado",
@@ -322,22 +386,30 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     runCmd: "Executar comando",
     copy: "Copiar",
     copied: "Copiado",
-    featuresTitle: "Frontend Rust, tsuki_l3 e kernels SM80/SM86",
+    featuresTitle: "Navegue pelo ecossistema Tsukinokan-Sglang",
     featuresSub:
-      "Flags --Tsukinokan-Sglang-* opcionais com comportamento upstream por padrão",
-    feat1Title: "Frontend HTTP Rust (SGLANG_RUST_SERVER=1)",
+      "Sincronizado com dev / sm86-slim / v100 / main — flags opcionais mantêm o padrão upstream",
+    feat1Title: "Calculadora de Inicialização",
     feat1Desc:
-      "Streaming SSE imediato com keepalive, filtro web_search e dimensionamento automático via cgroup.",
-    feat2Title: "Operadores SM80/SM86 e QSA",
+      "Escolha GPU, topologia, paralelismo e flags para gerar Docker, CLI ou Compose.",
+    feat2Title: "Matriz de Imagens e Branches",
     feat2Desc:
-      "Codec FP8 E4M3FN compartilhado, Marlin MXFP4 SM80+, fallbacks DSA/GDP e QSA Split-KV fundido.",
-    feat3Title: "Motor L3 tsuki_l3 em Rust",
+      "Compare :dev, :sm86-slim, :v100 e :latest com versões reais de CUDA e PyTorch.",
+    feat3Title: "Referência Completa de Flags",
     feat3Desc:
-      "Cota rígida max_gb, segmentos pré-alocados, O_DIRECT pread/pwrite, S3-FIFO, BLAKE3 e index.snap.",
+      "Pesquise e copie todas as 18 flags dev e a flag exclusiva v100-py-compat.",
+    feat4Title: "Guias de Modelos",
+    feat4Desc:
+      "Receitas dedicadas para Mistral 5, Qwen4, Gemma 4, Muse Glimmer e V100.",
     docToc: "Documentação",
+    docsSearchPlaceholder: "Buscar docs, flags, modelos...",
+    calcTitle: "Calculadora de Comando",
+    calcSubtitle:
+      "Selecione GPU, imagem, topologia e flags --Tsukinokan-Sglang-* com validação em tempo real.",
+    calcReset: "Redefinir",
     blogTitle: "Blog",
     blogSub:
-      "Notas de versão sobre pesos de modelos, otimizações SM80/SM86 e frontend Rust.",
+      "Notas de versão sobre imagens, kernels SM80/SM86 e frontend Rust.",
     launchCmd: "Comando de inicialização",
     adLabel: "ANÚNCIO",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
@@ -354,23 +426,27 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
   },
   es: {
     navHome: "Inicio",
-    navDoc: "Documentación",
+    navLauncher: "Calculadora",
+    navDoc: "Docs",
     navBlog: "Blog",
-    heroTitle: "Inicia un servidor SM80+ / SM86 en segundos",
+    heroTitle: "Inicia SGLang en SM80+ / SM86 / SM70 en segundos",
     heroSubtitle:
-      "Genera un comando con frontend HTTP en Rust (SGLANG_RUST_SERVER=1) para GPUs Ampere SM80/SM86+ (SM70 en v100).",
-    step1Title: "Descarga la imagen de GHCR o clona el repositorio",
+      "Imágenes Docker GHCR recomendadas: dev / sm86-slim / main usan CUDA 13.4.1 (cu134) y v100 usa CUDA 12.8.1 JIT + PyTorch cu126.",
+    step1Title: "Descarga la imagen GHCR correspondiente (recomendado)",
     step1Desc:
-      "Incluye frontend HTTP Rust, motor tsuki_l3 en Rust puro y fallbacks SM80/SM86.",
-    step2Title: "Inicia con SGLANG_RUST_SERVER=1",
+      "Incluye frontend Rust, tsuki_l3 (dev/sm86-slim) y optimizaciones SM80/SM86 o SM70.",
+    step2Title: "Configura topología y flags opcionales",
     step2Desc:
-      "Ejecuta el servidor Rust en el puerto 19080; todas las flags --Tsukinokan-Sglang-* siguen el comportamiento upstream por defecto.",
+      "Usa la Calculadora para GPU, PCIe / 2x2 NVLink, TP/EP/DP y flags --Tsukinokan-Sglang-*.",
     step3Title: "Conéctate a la API OpenAI / Anthropic",
     step3Desc:
-      "Escucha en el puerto 19080 con keepalive SSE opcional, llamadas a herramientas y parsers de razonamiento.",
+      "Escucha en el puerto 19080 con keepalive SSE opcional, herramientas y parsers de razonamiento.",
     viewDocs: "Ver documentación",
+    openCalculator: "Abrir Calculadora",
+    branchLabel: "Rama",
     pkgLabel: "Instalación",
-    cudaLabel: "Versión de CUDA",
+    cudaLabel: "CUDA",
+    dockerRecommended: "Recomendado",
     prefillGraphLabel: "Gráfico de Prefill",
     prefillGraphAuto: "Auto (VRAM)",
     prefillGraphOff: "Desactivado",
@@ -379,22 +455,30 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     runCmd: "Ejecutar comando",
     copy: "Copiar",
     copied: "Copiado",
-    featuresTitle: "Frontend Rust, tsuki_l3 y kernels SM80/SM86",
+    featuresTitle: "Explora Tsukinokan-Sglang",
     featuresSub:
-      "Controles --Tsukinokan-Sglang-* opcionales con valores upstream por defecto",
-    feat1Title: "Frontend HTTP Rust (SGLANG_RUST_SERVER=1)",
+      "Sincronizado con dev / sm86-slim / v100 / main con comportamiento upstream por defecto",
+    feat1Title: "Calculadora de Comandos",
     feat1Desc:
-      "Streaming SSE inmediato con keepalive, filtrado web_search y workers automáticos por cgroup.",
-    feat2Title: "Operadores SM80/SM86 y QSA",
+      "Elige GPU, imagen, topología y flags para generar Docker, CLI y Compose.",
+    feat2Title: "Matriz de Imágenes",
     feat2Desc:
-      "Códec FP8 E4M3FN compartido, Marlin MXFP4 SM80+, fallbacks DSA/GDP y QSA Split-KV fusionado.",
-    feat3Title: "Motor L3 tsuki_l3 en Rust",
+      "Compara :dev, :sm86-slim, :v100 y :latest con sus stacks reales de CUDA y PyTorch.",
+    feat3Title: "Referencia de Flags",
     feat3Desc:
-      "Cuota rígida max_gb, segmentos preasignados, O_DIRECT pread/pwrite, S3-FIFO, BLAKE3 e index.snap.",
+      "Busca y copia las 18 flags de dev más v100-py-compat.",
+    feat4Title: "Guías de Modelos",
+    feat4Desc:
+      "Recetas para Mistral 5, Qwen4, Gemma 4, Muse Glimmer y V100 (SM70).",
     docToc: "Documentación",
+    docsSearchPlaceholder: "Buscar docs, flags, modelos...",
+    calcTitle: "Calculadora de Inicio",
+    calcSubtitle:
+      "Configura GPU, imagen, topología y flags --Tsukinokan-Sglang-* con validaciones en vivo.",
+    calcReset: "Restablecer",
     blogTitle: "Blog",
     blogSub:
-      "Notas de versión sobre modelos, optimizaciones SM80/SM86 y frontend Rust.",
+      "Notas de versión sobre imágenes, kernels SM80/SM86 y frontend Rust.",
     launchCmd: "Comando de inicio",
     adLabel: "ANUNCIO",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
@@ -411,23 +495,27 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
   },
   id: {
     navHome: "Beranda",
-    navDoc: "Dokumentasi",
+    navLauncher: "Kalkulator",
+    navDoc: "Docs",
     navBlog: "Blog",
-    heroTitle: "Jalankan server SM80+ / SM86 dalam hitungan detik",
+    heroTitle: "Jalankan SGLang di SM80+ / SM86 / SM70 dalam hitungan detik",
     heroSubtitle:
-      "Buat perintah frontend HTTP Rust (SGLANG_RUST_SERVER=1) untuk GPU Ampere SM80/SM86+ (SM70 lewat v100).",
-    step1Title: "Tarik image GHCR atau kloning repositori",
+      "Image Docker GHCR direkomendasikan: dev / sm86-slim / main memakai CUDA 13.4.1 (cu134), v100 memakai CUDA 12.8.1 JIT + PyTorch cu126.",
+    step1Title: "Tarik image GHCR yang sesuai (disarankan)",
     step1Desc:
-      "Menyertakan frontend HTTP Rust, mesin tsuki_l3 Rust murni, dan fallback SM80/SM86.",
-    step2Title: "Jalankan dengan SGLANG_RUST_SERVER=1",
+      "Menyertakan frontend Rust, tsuki_l3 (dev/sm86-slim), dan optimasi SM80/SM86 atau SM70.",
+    step2Title: "Atur topologi & flag opsional",
     step2Desc:
-      "Server Rust berjalan di port 19080; semua flag --Tsukinokan-Sglang-* default mengikuti upstream.",
+      "Gunakan Kalkulator Peluncuran untuk GPU, PCIe / 2x2 NVLink, TP/EP/DP, dan flag --Tsukinokan-Sglang-*.",
     step3Title: "Hubungkan ke API OpenAI / Anthropic",
     step3Desc:
       "Port 19080 dengan heartbeat SSE opsional, tool calling, dan parser penalaran.",
     viewDocs: "Lihat Dokumentasi",
-    pkgLabel: "Metode Instalasi",
-    cudaLabel: "Versi CUDA",
+    openCalculator: "Buka Kalkulator",
+    branchLabel: "Cabang",
+    pkgLabel: "Instalasi",
+    cudaLabel: "CUDA",
+    dockerRecommended: "Disarankan",
     prefillGraphLabel: "Graf Prefill",
     prefillGraphAuto: "Otomatis (VRAM)",
     prefillGraphOff: "Nonaktif",
@@ -436,22 +524,30 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     runCmd: "Perintah jalankan",
     copy: "Salin",
     copied: "Tersalin",
-    featuresTitle: "Frontend Rust, tsuki_l3 & kernel SM80/SM86",
+    featuresTitle: "Navigasi cepat Tsukinokan-Sglang",
     featuresSub:
-      "Opsi --Tsukinokan-Sglang-* opt-in dengan perilaku upstream sebagai bawaan",
-    feat1Title: "Frontend HTTP Rust (SGLANG_RUST_SERVER=1)",
+      "Sinkron dengan dev / sm86-slim / v100 / main dengan bawaan upstream",
+    feat1Title: "Kalkulator Perintah",
     feat1Desc:
-      "Streaming SSE langsung dengan keepalive, filter web_search, dan ukuran worker cgroup otomatis.",
-    feat2Title: "Operator SM80/SM86 & QSA",
+      "Pilih GPU, image, topologi, dan flag untuk menghasilkan Docker, CLI, atau Compose.",
+    feat2Title: "Matriks Image",
     feat2Desc:
-      "Codec FP8 E4M3FN bersama, Marlin MXFP4 SM80+, fallback DSA/GDP, dan QSA Split-KV fusion.",
-    feat3Title: "Mesin L3 tsuki_l3 Rust",
+      "Bandingkan :dev, :sm86-slim, :v100, dan :latest beserta versi CUDA/PyTorch.",
+    feat3Title: "Referensi Flag Lengkap",
     feat3Desc:
-      "Kuota keras max_gb, segmen pra-alokasi, O_DIRECT pread/pwrite, S3-FIFO, BLAKE3, dan index.snap.",
-    docToc: "Daftar Dokumentasi",
+      "Cari dan salin 18 flag dev plus v100-py-compat.",
+    feat4Title: "Panduan Model",
+    feat4Desc:
+      "Panduan Mistral 5, Qwen4, Gemma 4, Muse Glimmer, dan V100 (SM70).",
+    docToc: "Dokumentasi",
+    docsSearchPlaceholder: "Cari docs, flag, model...",
+    calcTitle: "Kalkulator Peluncuran",
+    calcSubtitle:
+      "Pilih GPU, image, topologi, dan flag --Tsukinokan-Sglang-* dengan pemeriksaan otomatis.",
+    calcReset: "Reset",
     blogTitle: "Blog",
     blogSub:
-      "Catatan rilis bobot model, optimasi SM80/SM86, dan frontend Rust.",
+      "Catatan rilis image, kernel SM80/SM86, dan frontend Rust.",
     launchCmd: "Perintah peluncuran",
     adLabel: "IKLAN",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
@@ -468,23 +564,27 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
   },
   ko: {
     navHome: "홈",
+    navLauncher: "계산기",
     navDoc: "문서",
     navBlog: "블로그",
-    heroTitle: "몇 초 만에 SM80+ / SM86 추론 서버 시작",
+    heroTitle: "몇 초 만에 SM80+ / SM86 / SM70 SGLang 실행",
     heroSubtitle:
-      "Ampere SM80/SM86+ GPU용 Rust HTTP 프론트엔드(SGLANG_RUST_SERVER=1) 실행 명령을 생성합니다(SM70은 v100).",
-    step1Title: "GHCR 이미지를 받거나 저장소를 클론하세요",
+      "GHCR Docker 이미지 권장: dev / sm86-slim / main은 CUDA 13.4.1 (cu134), v100은 CUDA 12.8.1 JIT + PyTorch cu126.",
+    step1Title: "브랜치에 맞는 GHCR 이미지 받기(권장)",
     step1Desc:
-      "Rust HTTP 프론트엔드, 순수 Rust tsuki_l3 엔진, SM80/SM86 범용 폴백을 포함합니다.",
-    step2Title: "SGLANG_RUST_SERVER=1로 실행",
+      "Rust HTTP 프론트엔드, tsuki_l3 (dev/sm86-slim), SM80/SM86 또는 SM70 최적화가 포함됩니다.",
+    step2Title: "토폴로지 및 선택 플래그 설정",
     step2Desc:
-      "포트 19080에서 Rust HTTP 서버를 시작합니다. 모든 --Tsukinokan-Sglang-* 플래그는 기본값이 업스트림 동작입니다.",
-    step3Title: "OpenAI / Anthropic 호환 API에 연결",
+      "실행 계산기에서 GPU, PCIe / 2x2 NVLink, TP/EP/DP 및 --Tsukinokan-Sglang-* 옵션을 구성하세요.",
+    step3Title: "OpenAI / Anthropic 호환 API 연결",
     step3Desc:
       "포트 19080에서 선택적 SSE keepalive, 도구 호출, 추론 파서를 지원합니다.",
     viewDocs: "문서 보기",
+    openCalculator: "계산기 열기",
+    branchLabel: "브랜치",
     pkgLabel: "설치 방식",
-    cudaLabel: "CUDA 버전",
+    cudaLabel: "CUDA",
+    dockerRecommended: "권장",
     prefillGraphLabel: "Prefill 그래프",
     prefillGraphAuto: "자동 (VRAM)",
     prefillGraphOff: "끔",
@@ -493,22 +593,30 @@ export const UI_STRINGS: Record<Lang, UIStrings> = {
     runCmd: "실행 명령",
     copy: "복사",
     copied: "복사됨",
-    featuresTitle: "Rust HTTP 프론트엔드, tsuki_l3 & SM80/SM86 커널",
+    featuresTitle: "Tsukinokan-Sglang 빠른 탐색",
     featuresSub:
-      "모든 --Tsukinokan-Sglang-* 플래그는 업스트림 기본 동작의 옵트인 설계",
-    feat1Title: "Rust HTTP 프론트엔드 (SGLANG_RUST_SERVER=1)",
+      "dev / sm86-slim / v100 / main 실제 코드와 동기화, 모든 플래그는 기본 업스트림 동작",
+    feat1Title: "실행 명령 계산기",
     feat1Desc:
-      "first_chunk 대기 없는 SSE 스트리밍, keepalive, web_search 필터링, cgroup 자동 워커 지원.",
-    feat2Title: "범용 SM80/SM86 & QSA 커널",
+      "GPU, 이미지, 토폴로지, 플래그를 선택해 Docker / CLI / Compose 명령을 생성합니다.",
+    feat2Title: "이미지 매트릭스",
     feat2Desc:
-      "공유 FP8 E4M3FN 코덱, Marlin MXFP4 SM80+, DSA/GDP 폴백, 융합 Split-KV QSA.",
-    feat3Title: "순수 Rust tsuki_l3 L3 엔진",
+      ":dev, :sm86-slim, :v100, :latest의 CUDA / PyTorch 구성을 비교합니다.",
+    feat3Title: "커스텀 CLI 레퍼런스",
     feat3Desc:
-      "하드 max_gb 용량 제한, 사전 할당 세그먼트, O_DIRECT pread/pwrite, S3-FIFO, BLAKE3, index.snap.",
+      "18개 dev 플래그와 v100-py-compat을 검색·복사할 수 있습니다.",
+    feat4Title: "모델 배포 가이드",
+    feat4Desc:
+      "Mistral 5, Qwen4, Gemma 4, Muse Glimmer, V100 (SM70) 가이드를 카테고리별로 제공합니다.",
     docToc: "문서 목차",
+    docsSearchPlaceholder: "문서, 플래그, 모델 검색...",
+    calcTitle: "실행 명령 계산기",
+    calcSubtitle:
+      "GPU, 이미지, 토폴로지 및 --Tsukinokan-Sglang-* 플래그를 선택하고 실시간 검증 결과를 확인하세요.",
+    calcReset: "초기화",
     blogTitle: "블로그",
     blogSub:
-      "모델 가중치, SM80/SM86 최적화 및 Rust 프론트엔드 릴리스 노트입니다.",
+      "브랜치 이미지, SM80/SM86 커널 및 Rust 프론트엔드 릴리스 노트입니다.",
     launchCmd: "시작 명령",
     adLabel: "광고",
     footerLeft: "Tsukinokan-Sglang · Apache-2.0",
