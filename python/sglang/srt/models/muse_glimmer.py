@@ -17,6 +17,7 @@ from array import array
 from typing import Iterable, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
 from transformers.vision_utils import (
@@ -811,6 +812,24 @@ class MuseGlimmerVisionRotaryEmbedding(nn.Module):
         return freq.cos(), freq.sin()
 
 
+# Muse Glimmer's ViT reaches ~193k at layer-49 mlp.fc2 (beyond FP16 max 65,504).
+# Under FP16, keep the residual stream and LayerNorms in FP32 and scale fc2's
+# activation by 1/64 before the FP16 Tensor Core GEMM (leaving quantized weights
+# and scales untouched), unscaling and adding bias in FP32.
+_VISION_FC2_SCALE = 64.0
+_VISION_FC2_INV_SCALE = 1.0 / _VISION_FC2_SCALE
+
+
+def _layer_norm_fp32(layer: nn.LayerNorm, x: torch.Tensor) -> torch.Tensor:
+    return F.layer_norm(
+        x,
+        layer.normalized_shape,
+        layer.weight.float(),
+        layer.bias.float(),
+        layer.eps,
+    )
+
+
 class MuseGlimmerVisionMLP(nn.Module):
     def __init__(
         self,
@@ -830,15 +849,28 @@ class MuseGlimmerVisionMLP(nn.Module):
             config.intermediate_size,
             config.hidden_size,
             bias=True,
+            skip_bias_add=True,
             quant_config=quant_config,
             prefix=add_prefix("fc2", prefix),
         )
         self.act = ACT2FN[config.hidden_act]
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, fp32_residual: bool = False
+    ) -> torch.Tensor:
         x, _ = self.fc1(x)
         x = self.act(x)
-        x, _ = self.fc2(x)
+        if fp32_residual:
+            # Scale activation rather than weights to avoid FP16 subnormal loss
+            # on weight_scale_inv; bias is added in FP32 after unscaling.
+            x, bias = self.fc2(x * _VISION_FC2_INV_SCALE)
+            out = x.float() * _VISION_FC2_SCALE
+            if bias is not None:
+                out = out + bias.float()
+            return out
+        x, bias = self.fc2(x)
+        if bias is not None:
+            x = x + bias
         return x
 
 
@@ -874,7 +906,23 @@ class MuseGlimmerVisionEncoderLayer(nn.Module):
         cu_seqlens: torch.Tensor,
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
         forward_metadata: VisionAttentionMetadata,
+        fp32_residual: bool = False,
     ) -> torch.Tensor:
+        if fp32_residual:
+            normed = _layer_norm_fp32(self.norm1, hidden_states).to(
+                self.norm1.weight.dtype
+            )
+            attn_out = self.attn(
+                normed,
+                cu_seqlens=cu_seqlens,
+                position_embeddings=position_embeddings,
+                forward_metadata=forward_metadata,
+            )
+            hidden_states = hidden_states + attn_out.float()
+            normed = _layer_norm_fp32(self.norm2, hidden_states).to(
+                self.norm2.weight.dtype
+            )
+            return hidden_states + self.mlp(normed, fp32_residual=True)
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
@@ -971,7 +1019,11 @@ class MuseGlimmerVisionModel(nn.Module):
     ) -> torch.Tensor:
         pixel_values = pixel_values.to(device=self.device, dtype=self.dtype)
         hidden_states = self.patch_embedder(pixel_values, grid_thw)
-        hidden_states = self.ln_pre(hidden_states)
+        fp32_residual = self.dtype == torch.float16
+        if fp32_residual:
+            hidden_states = _layer_norm_fp32(self.ln_pre, hidden_states.float())
+        else:
+            hidden_states = self.ln_pre(hidden_states)
 
         cu_seqlens = get_vision_cu_seqlens(grid_thw).to(self.device)
         window_index, cu_window_seqlens = get_vision_window_index(
@@ -1015,11 +1067,15 @@ class MuseGlimmerVisionModel(nn.Module):
                 cu_seqlens=cu_seqlens_by_type[attention_type],
                 position_embeddings=position_embeddings,
                 forward_metadata=metadata_by_type[attention_type],
+                fp32_residual=fp32_residual,
             )
         hidden_states = hidden_states.squeeze(0)
 
         hidden_states = hidden_states[permute_inv(window_index)]
-        hidden_states = self.ln_post(hidden_states)
+        if fp32_residual:
+            hidden_states = _layer_norm_fp32(self.ln_post, hidden_states).to(self.dtype)
+        else:
+            hidden_states = self.ln_post(hidden_states)
         return self.pixel_shuffle(hidden_states, grid_thw)
 
 
